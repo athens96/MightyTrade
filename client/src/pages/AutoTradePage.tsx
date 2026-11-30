@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { autotradeApi, PREFILL_KEY, type AutotradeOverview, type Bot, type BotCategory, type BotEvent, type BotInput, type BotMode, type Evaluation } from '../api/autotrade'
+import { autotradeApi, PREFILL_KEY, type AutotradeOverview, type Bot, type BotCategory, type BotEvent, type BotInput, type BotMode, type Evaluation, type ExtractorMeta } from '../api/autotrade'
 import { ApiError } from '../api/client'
 import { marketApi, type MarketRegime } from '../api/market'
 import { quantApi, type PortfolioModelMeta, type StrategyMeta } from '../api/quant'
@@ -85,8 +85,8 @@ function Sparkline({ points, bot }: { points: { date: string; value: number }[];
   )
 }
 
-function BotDetail({ bot, strategies, portfolioModels, onChanged, onDeleted }: {
-  bot: Bot; strategies: StrategyMeta[]; portfolioModels: PortfolioModelMeta[]; onChanged: (b: Bot) => void; onDeleted: () => void
+function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, onDeleted }: {
+  bot: Bot; strategies: StrategyMeta[]; portfolioModels: PortfolioModelMeta[]; extractors: ExtractorMeta[]; onChanged: (b: Bot) => void; onDeleted: () => void
 }) {
   const [events, setEvents] = useState<BotEvent[]>([])
   const [evaluation, setEvaluation] = useState<Evaluation | null>(null)
@@ -102,10 +102,12 @@ function BotDetail({ bot, strategies, portfolioModels, onChanged, onDeleted }: {
   const isRebal = bot.kind === 'rebalance' || bot.kind === 'rotation'
   const isRot = bot.kind === 'rotation'
   const isScalp = bot.kind === 'scalp'
+  const isMultiDt = bot.kind === 'multi_daytrade'
   const isDca = bot.kind === 'dca'
   const isWebhook = bot.kind === 'webhook'
   const meta = !isRebal && !isDca && !isWebhook && !isScalp ? strategies.find((s) => s.id === bot.strategy) : undefined
   const pModel = bot.kind === 'rebalance' ? portfolioModels.find((m) => m.id === bot.model) : undefined
+  const extMeta = isMultiDt || (isScalp && bot.source === 'extractor') ? extractors.find((e) => e.id === bot.extractor) : undefined
 
   const loadEvents = useCallback(() => {
     autotradeApi.bot(bot.id).then((r) => setEvents(r.events)).catch(() => undefined)
@@ -136,21 +138,27 @@ function BotDetail({ bot, strategies, portfolioModels, onChanged, onDeleted }: {
 
   const s = bot.state
   const pos = s.position
-  const unreal = !isRebal && !isScalp && pos.qty && s.last_price ? (s.last_price / pos.entry_price - 1) * 100 : null
+  const unreal = !isRebal && !isScalp && !isMultiDt && pos.qty && s.last_price ? (s.last_price / pos.entry_price - 1) * 100 : null
   const positions = s.positions ?? {}
   const heldSymbols = Object.values(positions).filter((p) => p.qty > 0).length
-  const totalRebalVal = isRebal || isScalp
+  const totalRebalVal = isRebal || isScalp || isMultiDt
     ? (bot.mode === 'paper' ? (s.equity_now ?? bot.capital) : Math.max(bot.capital, s.last_price ?? 0))
     : 0
-  const scheduleNote = isScalp
-    ? `장중 30초마다 조건·체결강도 감시${bot.entry_window_mins ? ` (개장 ${bot.entry_window_mins}분 집중 진입)` : ''} · 마감 10분 전 당일 청산`
-    : bot.strategy === 'closing_bet'
-      ? '장 마감 25분 전 종가베팅 진입 · 다음 날 시초가 청산'
-      : isRebal
-        ? `리밸런싱: ${REBAL_LABEL[bot.rebalance ?? 'monthly'] ?? bot.rebalance}${bot.rebalance === 'drift' ? ` (±${bot.drift_pct}%)` : ''} · 정규장 시작 1분 뒤`
-        : bot.timeframe !== '1d'
-          ? `장중 ${bot.timeframe} 봉 마감마다 실행 · 장 마감 10분 전 당일 강제 청산`
-          : '매일 정규장 시작 1분 뒤 전날 종가 기준으로 판단·실행'
+  const scheduleNote = isMultiDt
+    ? (bot.strategy === 'closing_bet'
+      ? `상위 ${bot.scan_limit ?? 6}종목 추출 → 장 마감 25분 전 최대 ${bot.max_positions ?? 2}종목 종가베팅 · 익일 시초가 청산`
+      : bot.timeframe !== '1d'
+        ? `장중 상위 ${bot.scan_limit ?? 6}종목 ${bot.timeframe} 멀티 스캔 · 최대 ${bot.max_positions ?? 2}종목 동시 운용 · 마감 10분 전 당일 청산`
+        : `장중 상위 ${bot.scan_limit ?? 6}종목 돌파/갭 감시 · 최대 ${bot.max_positions ?? 2}종목 진입 · 익일 시초가 청산`)
+    : isScalp
+      ? `장중 30초마다 조건·체결강도 감시${bot.entry_window_mins ? ` (개장 ${bot.entry_window_mins}분 집중 진입)` : ''} · 마감 10분 전 당일 청산`
+      : bot.strategy === 'closing_bet'
+        ? '장 마감 25분 전 종가베팅 진입 · 다음 날 시초가 청산'
+        : isRebal
+          ? `리밸런싱: ${REBAL_LABEL[bot.rebalance ?? 'monthly'] ?? bot.rebalance}${bot.rebalance === 'drift' ? ` (±${bot.drift_pct}%)` : ''} · 정규장 시작 1분 뒤`
+          : bot.timeframe !== '1d'
+            ? `장중 ${bot.timeframe} 봉 마감마다 실행 · 장 마감 10분 전 당일 강제 청산`
+            : '매일 정규장 시작 1분 뒤 전날 종가 기준으로 판단·실행'
 
   const real = isRealMode(bot.mode)
   const eqNow = s.equity_now ?? (s.equity.length ? s.equity[s.equity.length - 1].value : bot.capital)
@@ -161,12 +169,13 @@ function BotDetail({ bot, strategies, portfolioModels, onChanged, onDeleted }: {
       <div className="account-head">
         <h3>{bot.name}</h3>
         <span className={`cat-badge ${bot.category}`}>{CAT_LABEL[bot.category]}{bot.timeframe !== '1d' ? ` · ${bot.timeframe}` : ''}</span>
+        {isMultiDt && <span className="multi-badge" title="여러 종목 리스트 또는 자동 추출 로직에서 후보군을 동시에 스캔하는 멀티 종목 단타 봇입니다">멀티</span>}
         <span className={`mode-badge ${bot.mode}`}>{MODE_SHORT_LABEL[bot.mode]}</span>
         <span className={`state-badge ${bot.enabled ? 'on' : ''}`}>{bot.enabled ? '켜짐' : '꺼짐'}</span>
         {s.pending_approval && <span className="match-badge" title="1클릭 승인을 기다리는 주문이 있습니다">✋ 승인 대기 ({s.pending_approval.orders.length}건)</span>}
         {s.tripped && <span className="warn-badge" title={s.tripped.reason}>🛑 보호 잠금</span>}
         {!s.tripped && s.cooldown_until && <span className="warn-badge" title={`${s.cooldown_until}까지 손절 후 휴식`}>⏳ 쿨다운 ~{s.cooldown_until}</span>}
-        {!isRebal && !isScalp && (
+        {!isRebal && !isScalp && !isMultiDt && (
           <a className="ext-link" href={investingUrl(bot.market, bot.symbol)} target="_blank" rel="noopener noreferrer" title="Investing.com에서 종목 정보·뉴스 보기">Investing ↗</a>
         )}
         <div className="spacer" />
@@ -209,9 +218,38 @@ function BotDetail({ bot, strategies, portfolioModels, onChanged, onDeleted }: {
         </span>
       </div>
       <p className="muted small">
-        {isScalp ? (
+        {isMultiDt ? (
           <>
-            <b>⚡ 스캘핑 ({bot.source === 'kiwoom_condition' ? `영웅문 조건식 #${bot.condition_seq}${bot.condition_name ? ` ${bot.condition_name}` : ''}` : `주도주 지정: ${(bot.custom_symbols ?? []).join(', ')}`})</b>
+            <b>🔥 멀티 종목 단타 · {meta?.name ?? bot.strategy}</b>
+            {' '}· 추출 로직: <b>{extMeta ? `${extMeta.badge} ${extMeta.name}` : bot.extractor ?? '거래량 폭발'}</b>
+            {bot.extractor === 'custom_list' && bot.custom_symbols?.length ? ` (${bot.custom_symbols.join(', ')})` : ''}
+            {bot.extractor === 'kiwoom_condition' ? ` (#${bot.condition_seq}${bot.condition_name ? ` ${bot.condition_name}` : ''})` : ''}
+            {extMeta?.uses_universe && bot.universe ? ` · 후보군 ${bot.universe}` : ''}
+            {' '}· 상위 {bot.scan_limit ?? 6}종목 감시 · 최대 {bot.max_positions ?? 2}종목 동시 보유 (일 {bot.max_trades_per_day ?? 8}회)
+            {bot.risk && (bot.risk.stop_loss_pct || bot.risk.take_profit_pct || bot.risk.trailing_stop_pct) ? (
+              <>
+                {' '}· 🛡️ 보호막(
+                {[
+                  bot.risk.stop_loss_pct ? `손절 -${bot.risk.stop_loss_pct}%` : '',
+                  bot.risk.take_profit_pct ? `익절 +${bot.risk.take_profit_pct}%` : '',
+                  bot.risk.trailing_stop_pct ? `트레일링 -${bot.risk.trailing_stop_pct}%` : '',
+                ].filter(Boolean).join(' / ')}
+                )
+              </>
+            ) : null}
+            {' '}· 운용 자금 {money(bot, bot.capital)} · {scheduleNote}
+          </>
+        ) : isScalp ? (
+          <>
+            <b>
+              ⚡ 스캘핑 (
+              {bot.source === 'kiwoom_condition'
+                ? `영웅문 조건식 #${bot.condition_seq}${bot.condition_name ? ` ${bot.condition_name}` : ''}`
+                : bot.source === 'extractor'
+                  ? `자동 추출: ${extMeta ? `${extMeta.badge} ${extMeta.name}` : bot.extractor ?? '거래량 폭발'}`
+                  : `주도주 지정: ${(bot.custom_symbols ?? []).join(', ')}`}
+              )
+            </b>
             {' '}· 체결강도 ≥ {bot.min_strength ?? 120}% · 등락 +{bot.min_gain_pct ?? 1}%~+{bot.max_gain_pct ?? 22}%{bot.above_vwap ? ' · VWAP↑' : ''}
             {' '}· 익절 +{bot.take_profit_pct ?? 2}% / 칼손절 -{bot.stop_loss_pct ?? 1}%{bot.trailing_stop_pct ? ` / 트레일링 -${bot.trailing_stop_pct}%` : ''}
             {' '}· 최대 {bot.max_positions ?? 1}종목 (일 {bot.max_trades_per_day ?? 5}회) · 운용 자금 {money(bot, bot.capital)} · {scheduleNote}
@@ -427,10 +465,10 @@ function BotDetail({ bot, strategies, portfolioModels, onChanged, onDeleted }: {
               <b>{heldSymbols ? `${heldSymbols}/${bot.assets?.length ?? bot.top_n ?? 0} 종목` : '미구성'}</b>
               <span className="small muted">최근 리밸런싱 {s.last_rebalance_date ?? '-'}</span>
             </>
-          ) : isScalp ? (
+          ) : isScalp || isMultiDt ? (
             <>
-              <b>{heldSymbols ? `${heldSymbols}/${bot.max_positions ?? 1} 종목` : '관망 중'}</b>
-              <span className="small muted">오늘 매매 {s.today_trades_count ?? 0}/{bot.max_trades_per_day ?? 5}회</span>
+              <b>{heldSymbols ? `${heldSymbols}/${bot.max_positions ?? (isMultiDt ? 2 : 1)} 종목` : '관망 중'}</b>
+              <span className="small muted">오늘 매매 {s.today_trades_count ?? 0}/{bot.max_trades_per_day ?? (isMultiDt ? 8 : 5)}회</span>
             </>
           ) : (
             <>
@@ -529,15 +567,15 @@ function BotDetail({ bot, strategies, portfolioModels, onChanged, onDeleted }: {
           {evaluation.orders.length ? (
             <ul>{evaluation.orders.map((o, i) => <li key={i} className={o.side === 'buy' ? 'up' : 'down'}>{o.text}</li>)}</ul>
           ) : <p className="muted">신호 없음 — 다음 실행 때 주문하지 않습니다.</p>}
-          {!isRebal && !isScalp && (
+          {!isRebal && !isScalp && !isMultiDt && (
             <p className="muted small">현재 보유 {evaluation.position.qty}주 · 최근가 {money(bot, evaluation.last)}{evaluation.today_open ? ` · 오늘 시가 ${money(bot, evaluation.today_open)}` : ''}</p>
           )}
         </div>
       )}
 
-      {isScalp && Object.keys(positions).length > 0 && (
+      {(isScalp || isMultiDt) && Object.keys(positions).length > 0 && (
         <>
-          <h4>⚡ 스캘핑 보유 포지션 ({Object.keys(positions).length}종목)</h4>
+          <h4>{isMultiDt ? '🔥 멀티 단타 보유 포지션' : '⚡ 스캘핑 보유 포지션'} ({Object.keys(positions).length}종목)</h4>
           <div className="trades-wrap">
             <table className="trades left-first">
               <thead>
@@ -564,6 +602,72 @@ function BotDetail({ bot, strategies, portfolioModels, onChanged, onDeleted }: {
         </>
       )}
 
+      {isMultiDt && (() => {
+        const cands = evaluation?.candidates ?? s.last_candidates ?? []
+        return (
+          <>
+            <div className="account-head" style={{ marginTop: 4 }}>
+              <h4 style={{ margin: 0 }}>🔍 추출 후보 &amp; 전략 신호 스캔 ({cands.length}종목)</h4>
+              {s.last_extract_at && (
+                <span className="muted small">
+                  최근 추출: {new Date(s.last_extract_at).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', hour12: false })}
+                </span>
+              )}
+              <div className="spacer" />
+              <button
+                type="button"
+                className="small"
+                disabled={!!busy}
+                title="추출 로직으로 최신 후보 종목을 다시 뽑고 각 종목의 단타 전략 진입 신호를 즉시 점검합니다 (주문 없음)"
+                onClick={() => act('eval', async () => setEvaluation(await autotradeApi.evaluate(bot.id)))}
+              >
+                {busy === 'eval' ? '추출·점검 중…' : '🔍 지금 추출·신호 점검'}
+              </button>
+            </div>
+            {cands.length > 0 ? (
+              <div className="trades-wrap">
+                <table className="trades left-first">
+                  <thead>
+                    <tr><th>종목</th><th>현재가</th><th>등락률</th><th>점수 · 추출 근거</th><th>전략 판정</th></tr>
+                  </thead>
+                  <tbody>
+                    {cands.map((c) => (
+                      <tr key={c.symbol}>
+                        <td>
+                          <b>{c.name !== c.symbol ? `${c.name} (${c.symbol})` : c.symbol}</b>
+                          {c.held && <span className="match-badge">보유 중</span>}
+                        </td>
+                        <td>{c.price > 0 ? money(bot, c.price) : '-'}</td>
+                        <td className={cls(c.change_pct)}>{pct(c.change_pct)}</td>
+                        <td className="small">
+                          <b>{c.score.toFixed(0)}점</b>{' '}
+                          {c.tags && c.tags.length > 0 ? (
+                            <span className="reason-tags" style={{ display: 'inline-flex', verticalAlign: 'middle' }}>
+                              {c.tags.map((tg, idx) => <span key={idx} className="reason-tag">{tg}</span>)}
+                            </span>
+                          ) : (
+                            <span className="muted">{c.extract_reason ?? '-'}</span>
+                          )}
+                        </td>
+                        <td className="small">
+                          {c.signal === 'buy'
+                            ? <span className="up"><b>✓ 매수 신호</b> — {c.signal_reason}</span>
+                            : c.signal === 'sell'
+                              ? <span className="down"><b>↘ 매도 신호</b> — {c.signal_reason}</span>
+                              : <span className="muted">{c.signal_reason ?? c.reject_reason ?? '대기 중'}</span>}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <p className="muted small">위 [🔍 지금 추출·신호 점검] 버튼을 누르면 설정한 추출 로직으로 후보 종목을 뽑아 각 종목의 전략 신호를 한눈에 확인할 수 있습니다.</p>
+            )}
+          </>
+        )
+      })()}
+
       {isScalp && (() => {
         const cands = evaluation?.candidates ?? s.last_candidates ?? []
         if (!cands.length) return null
@@ -581,7 +685,7 @@ function BotDetail({ bot, strategies, portfolioModels, onChanged, onDeleted }: {
                       <td><b>{c.name !== c.symbol ? `${c.name} (${c.symbol})` : c.symbol}</b></td>
                       <td>{money(bot, c.price)}</td>
                       <td className={cls(c.change_pct)}>{pct(c.change_pct)}</td>
-                      <td className={c.strength >= (bot.min_strength ?? 120) ? 'up' : 'muted'}><b>{c.strength.toFixed(0)}%</b></td>
+                      <td className={(c.strength ?? 0) >= (bot.min_strength ?? 120) ? 'up' : 'muted'}><b>{(c.strength ?? 0).toFixed(0)}%</b></td>
                       <td className="small">{c.vwap != null ? `${money(bot, c.vwap)} (${c.above_vwap ? '위' : '아래'})` : '-'}</td>
                       <td className="small muted">{c.spread_pct != null ? `${c.spread_pct.toFixed(2)}%` : '-'}</td>
                       <td className="small">{c.qualified ? <span className="up"><b>✓ 진입 조건 충족</b></span> : <span className="muted">{c.reject_reason ?? '보류'}</span>}</td>
@@ -796,6 +900,7 @@ export default function AutoTradePage() {
   const [selected, setSelected] = useState<string | null>(null)
   const [strategies, setStrategies] = useState<StrategyMeta[]>([])
   const [portfolioModels, setPortfolioModels] = useState<PortfolioModelMeta[]>([])
+  const [extractors, setExtractors] = useState<ExtractorMeta[]>([])
   const [status, setStatus] = useState<{ halted: boolean; scheduler: { running: boolean; last_tick: string | null } } | null>(null)
   const [overview, setOverview] = useState<AutotradeOverview | null>(null)
   const [regimes, setRegimes] = useState<{ KR: MarketRegime; US: MarketRegime } | null>(null)
@@ -813,6 +918,7 @@ export default function AutoTradePage() {
   useEffect(() => {
     quantApi.strategies().then((r) => setStrategies(r.items)).catch(() => undefined)
     quantApi.portfolioModels().then((r) => setPortfolioModels(r.items)).catch(() => undefined)
+    autotradeApi.extractors().then((r) => setExtractors(r.extractors)).catch(() => undefined)
     load()
     const prefill = sessionStorage.getItem(PREFILL_KEY) // from Quant Lab: single or portfolio
     if (prefill) {
@@ -850,12 +956,12 @@ export default function AutoTradePage() {
   const renderBotCard = (b: Bot) => {
     const p = botPnl(b)
     const real = isRealMode(b.mode)
-    const multiKind = b.kind === 'rebalance' || b.kind === 'rotation' || b.kind === 'scalp'
+    const multiKind = b.kind === 'rebalance' || b.kind === 'rotation' || b.kind === 'scalp' || b.kind === 'multi_daytrade'
     const heldCount = multiKind
       ? Object.values(b.state.positions ?? {}).filter((x) => x.qty > 0).length
       : b.state.position.qty
     const heldLabel = multiKind
-      ? (heldCount ? `${heldCount}종목 보유` : '미구성')
+      ? (heldCount ? `${heldCount}종목 보유` : (b.kind === 'scalp' || b.kind === 'multi_daytrade' ? '관망 중' : '미구성'))
       : (heldCount ? `${heldCount}주 보유` : '미보유')
     const eqNow = b.state.equity_now
     const showEq = eqNow != null && (b.mode === 'paper' || botHasRun(b))
@@ -869,6 +975,7 @@ export default function AutoTradePage() {
         <div className="bot-item-top">
           <b className="bot-item-name">{b.name}</b>
           <span className={`cat-badge ${b.category}`}>{CAT_LABEL[b.category]}</span>
+          {b.kind === 'multi_daytrade' && <span className="multi-badge">멀티</span>}
           <span className={`mode-badge ${b.mode}`}>{MODE_SHORT_LABEL[b.mode]}</span>
           {b.state.pending_approval && <span className="match-badge">✋</span>}
         </div>
@@ -1080,7 +1187,7 @@ export default function AutoTradePage() {
           )}
         </aside>
         {current ? (
-          <BotDetail bot={current} strategies={strategies} portfolioModels={portfolioModels} onChanged={upsert}
+          <BotDetail bot={current} strategies={strategies} portfolioModels={portfolioModels} extractors={extractors} onChanged={upsert}
                      onDeleted={() => { setBots((l) => l.filter((x) => x.id !== current.id)); setSelected(null) }} />
         ) : <div className="placeholder muted">봇을 선택하세요.</div>}
       </div>

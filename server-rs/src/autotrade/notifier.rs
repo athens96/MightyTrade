@@ -147,7 +147,7 @@ pub async fn build_daily_briefing_text(
         };
 
         let kind = pub_b["kind"].as_str().unwrap_or("single");
-        let held_desc = if matches!(kind, "rebalance" | "rotation" | "scalp") {
+        let held_desc = if matches!(kind, "rebalance" | "rotation" | "scalp" | "multi_daytrade") {
             let cnt = st
                 .get("positions")
                 .and_then(|v| v.as_object())

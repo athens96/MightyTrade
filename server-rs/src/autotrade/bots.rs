@@ -6,7 +6,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use crate::autotrade::{dca, notifier, protections, rotation, scalp, semi, webhook};
+use crate::autotrade::{dca, extractors, multi_daytrade, notifier, protections, rotation, scalp, semi, webhook};
 use crate::errors::{ApiError, ApiResult};
 use crate::market::models::Market;
 use crate::quant::engine::RiskRules;
@@ -32,6 +32,9 @@ pub fn bot_kind(bot: &Value) -> &str {
 
 pub fn bot_category(bot: &Value) -> &str {
     let k = bot_kind(bot);
+    if k == "multi_daytrade" {
+        return "daytrade";
+    }
     if matches!(k, "rebalance" | "rotation" | "dca" | "webhook" | "scalp") {
         return k;
     }
@@ -93,7 +96,7 @@ pub fn has_open_position(bot: &Value, mode: Option<&str>) -> bool {
         None => vec!["paper", "live"],
     };
     let kind = bot_kind(bot);
-    if matches!(kind, "rebalance" | "rotation" | "scalp") {
+    if matches!(kind, "rebalance" | "rotation" | "scalp" | "multi_daytrade") {
         return modes.iter().any(|m| {
             bot["state"][*m]
                 .get("positions")
@@ -138,7 +141,10 @@ pub fn validate(state: &AppState, body: &Value, existing: Option<&Value>) -> Api
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("single");
-    if !matches!(kind, "single" | "rebalance" | "rotation" | "dca" | "webhook" | "scalp") {
+    if !matches!(
+        kind,
+        "single" | "multi_daytrade" | "rebalance" | "rotation" | "dca" | "webhook" | "scalp"
+    ) {
         return Err(ApiError::code_only(400, "invalid_kind"));
     }
     let market = Market::parse(src.get("market").and_then(|v| v.as_str()).unwrap_or(""))?;
@@ -435,23 +441,205 @@ pub fn validate(state: &AppState, body: &Value, existing: Option<&Value>) -> Api
         }));
     }
 
+    if kind == "multi_daytrade" {
+        let sid = src.get("strategy").and_then(|v| v.as_str()).unwrap_or("");
+        let spec = get_spec(sid).ok_or_else(|| ApiError::code_only(400, "unknown_strategy"))?;
+        if spec.category != "daytrade" {
+            return Err(ApiError::bad_request(
+                "daytrade_strategy_required",
+                "멀티 종목 단타 봇은 단타 전략(실전 분봉·종가베팅·변동성돌파 등)만 선택할 수 있습니다",
+            ));
+        }
+        let empty_obj = json!({});
+        let strat = (spec.build)(src.get("params").filter(|v| v.is_object()).unwrap_or(&empty_obj))
+            .map_err(|e| ApiError::bad_request("invalid_params", e))?;
+        let params = strat.params_json();
+
+        let extractor_id = src
+            .get("extractor")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("volume_surge");
+        let ext_meta = extractors::get_extractor(extractor_id).ok_or_else(|| {
+            ApiError::bad_request("unknown_extractor", "알 수 없는 종목 추출 로직입니다")
+        })?;
+        if ext_meta.kr_only && m != "KR" {
+            return Err(ApiError::bad_request(
+                "kr_only_extractor",
+                format!("'{}' 추출 로직은 국내(KR) 시장 전용입니다", ext_meta.name),
+            ));
+        }
+
+        let universe = src
+            .get("universe")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| extractors::default_universe(m));
+        if ext_meta.uses_universe && !screener::is_valid_universe(m, universe) {
+            return Err(ApiError::bad_request(
+                "unknown_universe",
+                "알 수 없는 후보 종목 묶음입니다",
+            ));
+        }
+
+        let condition_seq = src
+            .get("condition_seq")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let condition_name = take_chars(
+            src.get("condition_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim(),
+            40,
+        );
+        let custom_syms: Vec<String> = match src.get("custom_symbols") {
+            Some(Value::String(s)) => SPLIT_RE
+                .split(s)
+                .map(|x| x.trim().to_uppercase())
+                .filter(|x| !x.is_empty())
+                .collect(),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(|x| x.trim().to_uppercase())
+                .filter(|x| !x.is_empty())
+                .collect(),
+            _ => vec![],
+        };
+
+        if extractor_id == "kiwoom_condition" && condition_seq.is_empty() {
+            return Err(ApiError::bad_request(
+                "condition_required",
+                "연동할 영웅문 조건검색식을 선택하세요",
+            ));
+        }
+        if extractor_id == "custom_list" || (ext_meta.uses_universe && universe == "custom") {
+            if custom_syms.len() < 2 || custom_syms.len() > 20 {
+                return Err(ApiError::bad_request(
+                    "invalid_symbols",
+                    "직접 지정 종목 리스트는 2 ~ 20개 범위로 입력하세요",
+                ));
+            }
+            for sym in &custom_syms {
+                if !market.validate_symbol(sym) {
+                    return Err(ApiError::bad_request(
+                        "invalid_symbol",
+                        format!("{sym}: 선택한 시장({m})의 올바른 종목 코드가 아닙니다"),
+                    ));
+                }
+            }
+        }
+
+        let scan_limit = as_f64(src.get("scan_limit")).unwrap_or(6.0) as i64;
+        let max_positions = as_f64(src.get("max_positions")).unwrap_or(2.0) as i64;
+        let max_trades_per_day = as_f64(src.get("max_trades_per_day")).unwrap_or(8.0) as i64;
+        if !(2..=15).contains(&scan_limit) {
+            return Err(ApiError::bad_request(
+                "out_of_range",
+                "후보 감시 종목 수는 2 ~ 15개 범위여야 합니다",
+            ));
+        }
+        if !(1..=5).contains(&max_positions) || !(1..=30).contains(&max_trades_per_day) {
+            return Err(ApiError::bad_request(
+                "out_of_range",
+                "동시 보유 종목 수(1~5) 및 하루 최대 매매 횟수(1~30) 범위를 확인하세요",
+            ));
+        }
+
+        let risk = RiskRules::from_value(src.get("risk"))
+            .map_err(|e| ApiError::bad_request("invalid_risk", e))?
+            .to_value();
+        let guard = protections::validate_guard(src.get("guard"))?;
+        let mt_cfg = market_timing::validate_market_timing(src.get("market_timing"), m)?;
+
+        let sym_label = if extractor_id == "custom_list" {
+            custom_syms.join(",")
+        } else if extractor_id == "kiwoom_condition" {
+            format!("COND:{condition_seq}")
+        } else if extractor_id == "my_watchlist" {
+            format!("WATCHLIST:TOP{scan_limit}")
+        } else {
+            format!("EXT:{extractor_id}:{universe}:TOP{scan_limit}")
+        };
+        let default_name = format!("멀티단타 · {} ({})", spec.name, ext_meta.badge);
+        let name = take_chars(
+            src.get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&default_name),
+            60,
+        );
+        return Ok(json!({
+            "kind": "multi_daytrade",
+            "category": "daytrade",
+            "timeframe": spec.timeframe,
+            "name": name,
+            "market": m,
+            "symbol": sym_label,
+            "strategy": spec.id,
+            "params": params,
+            "extractor": extractor_id,
+            "universe": universe,
+            "custom_symbols": custom_syms,
+            "condition_seq": condition_seq,
+            "condition_name": condition_name,
+            "scan_limit": scan_limit,
+            "max_positions": max_positions,
+            "max_trades_per_day": max_trades_per_day,
+            "risk": risk,
+            "guard": guard,
+            "market_timing": mt_cfg,
+            "capital": capital,
+        }));
+    }
+
     if kind == "scalp" {
         let source = src
             .get("source")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or(if m == "KR" { "kiwoom_condition" } else { "watchlist" });
-        if !matches!(source, "kiwoom_condition" | "watchlist") {
+        if !matches!(source, "kiwoom_condition" | "watchlist" | "extractor") {
             return Err(ApiError::bad_request(
                 "invalid_scalp_source",
-                "스캘핑 후보 소스는 영웅문 조건검색식(kiwoom_condition) 또는 직접 지정 목록(watchlist)이어야 합니다",
+                "스캘핑 후보 소스는 영웅문 조건검색식, 직접 지정 목록, 또는 자동 종목 추출기여야 합니다",
             ));
         }
         if source == "kiwoom_condition" && m != "KR" {
             return Err(ApiError::bad_request(
                 "kr_only_condition",
-                "영웅문 조건검색식 연동은 국내(KR) 시장 전용입니다 (미국 주식은 직접 지정 목록을 사용하세요)",
+                "영웅문 조건검색식 연동은 국내(KR) 시장 전용입니다 (미국 주식은 직접 지정 목록 또는 추출기를 사용하세요)",
             ));
+        }
+        let extractor_id = src
+            .get("extractor")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("volume_surge");
+        let universe = src
+            .get("universe")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| extractors::default_universe(m));
+        if source == "extractor" {
+            let ext_meta = extractors::get_extractor(extractor_id).ok_or_else(|| {
+                ApiError::bad_request("unknown_extractor", "알 수 없는 종목 추출 로직입니다")
+            })?;
+            if ext_meta.kr_only && m != "KR" {
+                return Err(ApiError::bad_request(
+                    "kr_only_extractor",
+                    format!("'{}' 추출 로직은 국내(KR) 시장 전용입니다", ext_meta.name),
+                ));
+            }
+            if ext_meta.uses_universe && !screener::is_valid_universe(m, universe) {
+                return Err(ApiError::bad_request(
+                    "unknown_universe",
+                    "알 수 없는 후보 종목 묶음입니다",
+                ));
+            }
         }
         let condition_seq = src
             .get("condition_seq")
@@ -538,6 +726,8 @@ pub fn validate(state: &AppState, body: &Value, existing: Option<&Value>) -> Api
         let mt_cfg = market_timing::validate_market_timing(src.get("market_timing"), m)?;
         let sym_label = if source == "kiwoom_condition" {
             format!("COND:{condition_seq}")
+        } else if source == "extractor" {
+            format!("EXT:{extractor_id}:{universe}")
         } else {
             custom_syms.join(",")
         };
@@ -547,6 +737,11 @@ pub fn validate(state: &AppState, body: &Value, existing: Option<&Value>) -> Api
             } else {
                 format!("스캘핑 · 조건식 #{condition_seq}")
             }
+        } else if source == "extractor" {
+            let ext_lbl = extractors::get_extractor(extractor_id)
+                .map(|e| e.badge)
+                .unwrap_or(extractor_id);
+            format!("스캘핑 · {ext_lbl} ({m})")
         } else {
             format!("스캘핑 · {} ({m})", custom_syms.first().cloned().unwrap_or_default())
         };
@@ -565,6 +760,8 @@ pub fn validate(state: &AppState, body: &Value, existing: Option<&Value>) -> Api
             "market": m,
             "symbol": sym_label,
             "source": source,
+            "extractor": extractor_id,
+            "universe": universe,
             "condition_seq": condition_seq,
             "condition_name": condition_name,
             "custom_symbols": custom_syms,
@@ -698,6 +895,8 @@ pub fn create(state: &AppState, uid: &str, body: &Value) -> ApiResult<Value> {
     let kind = fields["kind"].as_str().unwrap_or("single").to_string();
     let init_st = if kind == "scalp" {
         (scalp::empty_state(cap), scalp::empty_state(cap))
+    } else if kind == "multi_daytrade" {
+        (multi_daytrade::empty_state(cap), multi_daytrade::empty_state(cap))
     } else if kind == "rebalance" || kind == "rotation" {
         (empty_rebalance_state(cap), empty_rebalance_state(cap))
     } else {
@@ -782,7 +981,7 @@ pub fn state_equity_and_invested(bot: &Value, ledger: &str) -> (f64, f64) {
     let st = &bot["state"][ledger];
     let cap = bot["capital"].as_f64().unwrap_or(0.0);
     let kind = bot_kind(bot);
-    if matches!(kind, "rebalance" | "rotation" | "scalp") {
+    if matches!(kind, "rebalance" | "rotation" | "scalp" | "multi_daytrade") {
         let positions = st.get("positions").and_then(|v| v.as_object());
         let last_prices = st.get("last_prices").and_then(|v| v.as_object());
         let mut pos_val = 0.0;
@@ -980,7 +1179,7 @@ pub fn public(bot: &Value) -> Value {
         json!(if is_paper { "virtual" } else { "real" }),
     );
 
-    if matches!(kind, "rebalance" | "rotation" | "scalp") {
+    if matches!(kind, "rebalance" | "rotation" | "scalp" | "multi_daytrade") {
         let positions = st.get("positions").cloned().unwrap_or_else(|| json!({}));
         let last_prices = st.get("last_prices").cloned().unwrap_or_else(|| json!({}));
         let mut total_qty = 0i64;
@@ -1007,11 +1206,12 @@ pub fn public(bot: &Value) -> Value {
             "target_weights": st.get("target_weights").cloned().unwrap_or_else(|| json!({})),
             "selected_picks": st.get("selected_picks").cloned().unwrap_or_else(|| json!([])),
             "last_candidates": st.get("last_candidates").cloned().unwrap_or_else(|| json!([])),
+            "last_extract_at": st.get("last_extract_at").cloned().unwrap_or(Value::Null),
             "today_trades_count": st.get("today_trades_count").cloned().unwrap_or_else(|| json!(0)),
             "last_prices": last_prices,
             "last_price": pos_val,
             "rebalances": tail_slice(st.get("rebalances"), 30),
-            "trades": if kind == "scalp" { tail_slice(st.get("trades"), 50) } else { json!([]) },
+            "trades": if matches!(kind, "scalp" | "multi_daytrade") { tail_slice(st.get("trades"), 50) } else { json!([]) },
             "equity": tail_slice(st.get("equity"), 400),
             "tripped": st.get("tripped").cloned().unwrap_or(Value::Null),
             "cooldown_until": st.get("cooldown_until").cloned().unwrap_or(Value::Null),

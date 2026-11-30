@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
 use crate::account::toss_account::account_client;
-use crate::autotrade::{bots, executor, protections};
+use crate::autotrade::{bots, executor, extractors, protections};
 use crate::errors::ApiResult;
 use crate::integrations::kiwoom::{parse_kiwoom_abs, parse_kiwoom_signed, strip_kr_prefix};
 use crate::market::{self, extras::normalize, models::{Interval, Market}};
@@ -165,6 +165,8 @@ impl ScoredCandidate {
 
 struct ScalpCfg {
     source: String,
+    extractor: String,
+    universe: String,
     condition_seq: String,
     custom_symbols: Vec<String>,
     min_strength: f64,
@@ -180,11 +182,24 @@ struct ScalpCfg {
 }
 
 fn cfg_of(bot: &Value) -> ScalpCfg {
+    let m = bot["market"].as_str().unwrap_or("KR");
     ScalpCfg {
         source: bot
             .get("source")
             .and_then(|v| v.as_str())
             .unwrap_or("watchlist")
+            .to_string(),
+        extractor: bot
+            .get("extractor")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("volume_surge")
+            .to_string(),
+        universe: bot
+            .get("universe")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| extractors::default_universe(m))
             .to_string(),
         condition_seq: bot
             .get("condition_seq")
@@ -253,6 +268,34 @@ async fn discover_raw_candidates(state: &AppState, bot: &Value, cfg: &ScalpCfg) 
         }
         out.truncate(MAX_CANDIDATES_SCAN);
         return Ok(out);
+    }
+
+    if cfg.source == "extractor" {
+        let market = Market::parse(bot["market"].as_str().unwrap_or("KR"))?;
+        let req = extractors::ExtractRequest {
+            market,
+            extractor: cfg.extractor.clone(),
+            universe: Some(cfg.universe.clone()),
+            custom_symbols: cfg.custom_symbols.clone(),
+            condition_seq: if cfg.condition_seq.is_empty() {
+                None
+            } else {
+                Some(cfg.condition_seq.clone())
+            },
+            limit: MAX_CANDIDATES_SCAN,
+            force_refresh: false,
+        };
+        let picked = extractors::extract_candidates(state, uid, &req).await?;
+        return Ok(picked
+            .into_iter()
+            .map(|c| RawCandidate {
+                symbol: c.symbol,
+                name: c.name,
+                price_hint: if c.price > 0.0 { Some(c.price) } else { None },
+                change_pct_hint: Some(c.change_pct),
+                strength_hint: c.strength_hint,
+            })
+            .collect());
     }
 
     Ok(cfg
@@ -1130,6 +1173,8 @@ mod tests {
     fn exit_rules_trigger_stop_tp_and_trailing() {
         let cfg = ScalpCfg {
             source: "watchlist".to_string(),
+            extractor: "volume_surge".to_string(),
+            universe: "kr_all_150".to_string(),
             condition_seq: "".to_string(),
             custom_symbols: vec![],
             min_strength: 120.0,

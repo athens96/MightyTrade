@@ -377,6 +377,16 @@ button.danger:not(:disabled) { background: #3a1517; }
 .trades tr.funding-table-group.virtual td { background: rgba(56, 139, 253, 0.11); color: #79c0ff; border-top: 1px solid rgba(56, 139, 253, 0.3); }
 .trades tr.funding-row-real td:first-child { border-left: 3px solid rgba(240, 136, 62, 0.65); }
 .trades tr.funding-row-virtual td:first-child { border-left: 3px solid rgba(56, 139, 253, 0.55); }
+
+/* Multi-Symbol Daytrade & Stock Extractors (MT-29) */
+.multi-badge { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-weight: 700; color: #ffb74d; background: rgba(240, 136, 62, 0.16); border: 1px solid rgba(240, 136, 62, 0.45); white-space: nowrap; }
+.dt-mode-switch { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 10px; }
+.dt-mode-switch button { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 8px 10px; border-radius: 8px; background: #0f1319; border: 1px solid #262c36; text-align: left; }
+.dt-mode-switch button b { font-size: 13px; color: #e6edf3; }
+.dt-mode-switch button.active { background: rgba(240, 136, 62, 0.14); border-color: #f0883e; box-shadow: inset 0 0 0 1px rgba(240, 136, 62, 0.25); }
+.dt-mode-switch button.active b { color: #ffd8a8; }
+.extractor-preview-box { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: #0f1319; border: 1px solid #2a3340; }
+.extractor-preview-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .panel ul { margin: 4px 0; padding-left: 18px; }
 .live-panel { border-color: #6e2a27; }
 .bot-log { max-height: 280px; overflow-y: auto; border: 1px solid #21262d; border-radius: 8px; font-size: 12px; }
@@ -783,6 +793,7 @@ main { min-width: 0; }
   .funding-filter-bar { display: grid; grid-template-columns: 1fr; gap: 6px; }
   .fund-tab { justify-content: space-between; width: 100%; padding: 7px 10px; font-size: 12.5px; }
   .funding-split { grid-template-columns: 1fr; gap: 10px; }
+  .dt-mode-switch { grid-template-columns: 1fr; }
   .funding-kpi > b { font-size: 18px; }
   .autotrade-body { display: flex; flex-direction: column; gap: 12px; }
   .bot-list { position: static; max-height: none; flex-direction: column; gap: 10px; overflow: visible; padding-right: 0; }

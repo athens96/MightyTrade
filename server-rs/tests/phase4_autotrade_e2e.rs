@@ -542,4 +542,148 @@ async fn autotrade_all_6_bot_categories_protections_semi_webhook_killswitch() {
         .await;
     assert_eq!(st, StatusCode::OK, "resume failed: {res_r}");
     assert_eq!(res_r["halted"], false);
+
+    // 10. Multi-symbol daytrade bot + 9 stock extractors E2E (MT-29)
+    let (st, ext_meta) = c.req("GET", "/api/autotrade/extractors", None).await;
+    assert_eq!(st, StatusCode::OK, "extractors meta failed: {ext_meta}");
+    assert_eq!(ext_meta["extractors"].as_array().unwrap().len(), 9);
+
+    for (ext_id, mkt, uni) in [
+        ("volume_surge", "KR", "kr_all_150"),
+        ("volatility_expansion", "KR", "kr_kospi_120"),
+        ("gap_movers", "US", "us_nasdaq_50"),
+        ("closing_leaders", "KR", "kr_all_150"),
+        ("oversold_rebound", "US", "us_sp100"),
+        ("smart_money_surge", "KR", "kr_all_150"),
+    ] {
+        let (st, pv) = c
+            .req(
+                "POST",
+                "/api/autotrade/extractors/preview",
+                Some(json!({ "market": mkt, "extractor": ext_id, "universe": uni, "limit": 5 })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "extractor preview {ext_id} failed: {pv}");
+        assert!(!pv["items"].as_array().unwrap().is_empty(), "empty items for {ext_id}");
+    }
+
+    // KR-only extractor rejected on US market
+    let (st, _) = c
+        .req(
+            "POST",
+            "/api/autotrade/extractors/preview",
+            Some(json!({ "market": "US", "extractor": "smart_money_surge", "limit": 5 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Custom list & watchlist previews
+    let (st, pv_custom) = c
+        .req(
+            "POST",
+            "/api/autotrade/extractors/preview",
+            Some(json!({
+                "market": "KR",
+                "extractor": "custom_list",
+                "custom_symbols": "005930, 000660, 035420",
+                "limit": 5
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pv_custom["items"].as_array().unwrap().len(), 3);
+
+    // Create & evaluate & run multi_daytrade (intraday 5m + custom_list)
+    let (st, b_mdt) = c
+        .req(
+            "POST",
+            "/api/autotrade/bots",
+            Some(json!({
+                "kind": "multi_daytrade",
+                "market": "KR",
+                "strategy": "vwap_pullback",
+                "extractor": "custom_list",
+                "custom_symbols": ["005930", "000660", "035420"],
+                "scan_limit": 5,
+                "max_positions": 2,
+                "max_trades_per_day": 6,
+                "risk": { "stop_loss_pct": 1.5, "take_profit_pct": 3.0, "trailing_stop_pct": 1.0 },
+                "capital": 4000000
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "create multi_daytrade failed: {b_mdt}");
+    assert_eq!(b_mdt["bot"]["kind"], "multi_daytrade");
+    assert_eq!(b_mdt["bot"]["category"], "daytrade");
+    assert_eq!(b_mdt["bot"]["timeframe"], "5m");
+    let mdt_id = b_mdt["bot"]["id"].as_str().unwrap().to_string();
+
+    let (st, mdt_eval) = c
+        .req("POST", &format!("/api/autotrade/bots/{mdt_id}/evaluate"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "evaluate multi_daytrade failed: {mdt_eval}");
+    assert_eq!(mdt_eval["candidates"].as_array().unwrap().len(), 3);
+
+    let (st, mdt_run) = c
+        .req("POST", &format!("/api/autotrade/bots/{mdt_id}/run"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "run multi_daytrade failed: {mdt_run}");
+    assert!(!mdt_run["bot"]["state"]["last_candidates"].as_array().unwrap().is_empty());
+
+    let (st, _) = c
+        .req("POST", &format!("/api/autotrade/bots/{mdt_id}/reset"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Create & evaluate multi_daytrade (closing_bet + volume_surge extractor)
+    let (st, b_mdt_cb) = c
+        .req(
+            "POST",
+            "/api/autotrade/bots",
+            Some(json!({
+                "kind": "multi_daytrade",
+                "market": "KR",
+                "strategy": "closing_bet",
+                "extractor": "closing_leaders",
+                "universe": "kr_all_150",
+                "scan_limit": 4,
+                "max_positions": 2,
+                "capital": 3000000
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "create closing_bet multi_daytrade failed: {b_mdt_cb}");
+    let mdt_cb_id = b_mdt_cb["bot"]["id"].as_str().unwrap().to_string();
+    let (st, cb_eval) = c
+        .req("POST", &format!("/api/autotrade/bots/{mdt_cb_id}/evaluate"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "evaluate closing_bet multi_daytrade failed: {cb_eval}");
+    assert!(!cb_eval["candidates"].as_array().unwrap().is_empty());
+
+    // Scalp bot also works with new algorithmic extractor source
+    let (st, b_scalp_ext) = c
+        .req(
+            "POST",
+            "/api/autotrade/bots",
+            Some(json!({
+                "kind": "scalp",
+                "market": "KR",
+                "source": "extractor",
+                "extractor": "volatility_expansion",
+                "universe": "kr_all_150",
+                "capital": 2000000
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "create extractor scalp bot failed: {b_scalp_ext}");
+    let scalp_ext_id = b_scalp_ext["bot"]["id"].as_str().unwrap().to_string();
+    let (st, sc_eval) = c
+        .req("POST", &format!("/api/autotrade/bots/{scalp_ext_id}/evaluate"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "evaluate extractor scalp failed: {sc_eval}");
+
+    // Overview cleanly accounts for all 9 bots (6 prior + 2 multi_daytrade + 1 extractor scalp)
+    let (st, ov2) = c.req("GET", "/api/autotrade/overview", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ov2["total_bots"], 9);
 }

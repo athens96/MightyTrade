@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::time::Duration as StdDuration;
 
 use crate::account::toss_account::{account_client, HIGH_VALUE_KRW};
-use crate::autotrade::{bots, dca, protections, rebalance, rotation, scalp, webhook};
+use crate::autotrade::{bots, dca, multi_daytrade, protections, rebalance, rotation, scalp, webhook};
 use crate::errors::{ApiError, ApiResult};
 use crate::market::{self, extras::normalize, models::{Candle, Interval, Market}};
 use crate::quant::data::cost_defaults;
@@ -47,12 +47,16 @@ pub fn is_scalp(bot: &Value) -> bool {
     bots::bot_kind(bot) == "scalp"
 }
 
+pub fn is_multi_daytrade(bot: &Value) -> bool {
+    bots::bot_kind(bot) == "multi_daytrade"
+}
+
 pub fn is_closing_bet(bot: &Value) -> bool {
     bots::bot_kind(bot) == "single" && bot.get("strategy").and_then(|v| v.as_str()) == Some("closing_bet")
 }
 
 pub fn is_intraday(bot: &Value) -> bool {
-    if is_scalp(bot) {
+    if is_scalp(bot) || is_multi_daytrade(bot) {
         return true;
     }
     if is_rebalance(bot) || is_rotation(bot) || is_dca(bot) || is_webhook(bot) {
@@ -337,6 +341,9 @@ pub async fn preview(state: &AppState, bot: &Value, today: &str) -> ApiResult<Va
     }
     if is_scalp(bot) {
         return scalp::preview(state, bot, today).await;
+    }
+    if is_multi_daytrade(bot) {
+        return multi_daytrade::preview(state, bot, today).await;
     }
     if is_closing_bet(bot) {
         let (_, past_bars, tb, mut strat) = load(state, bot, today).await?;
@@ -902,7 +909,7 @@ pub async fn reconcile_live(state: &AppState, bot: &mut Value, today: &str) -> A
     if is_rotation(bot) {
         return rotation::reconcile_live(state, bot, today).await;
     }
-    if is_scalp(bot) {
+    if is_scalp(bot) || is_multi_daytrade(bot) {
         return scalp::reconcile_live(state, bot, today).await;
     }
     let pending = bot["state"]["live"]["pending"]

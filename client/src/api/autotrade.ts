@@ -1,26 +1,84 @@
 import { api } from './client'
-import type { MarketTimingRules, PortfolioAsset, RebalanceMode, RiskRules } from './quant'
+import type { MarketTimingRules, PortfolioAsset, RebalanceMode, RiskRules, ScreenerUniverseMeta } from './quant'
 import type { Interval, Market } from './types'
 
-export type BotKind = 'single' | 'rebalance' | 'rotation' | 'dca' | 'webhook' | 'scalp'
+export type BotKind = 'single' | 'multi_daytrade' | 'rebalance' | 'rotation' | 'dca' | 'webhook' | 'scalp'
 export type BotCategory = 'swing' | 'daytrade' | 'rebalance' | 'rotation' | 'dca' | 'webhook' | 'scalp'
 export type RotationCadence = 'weekly' | 'biweekly' | 'monthly'
 export type DcaCadence = 'daily' | 'weekly' | 'biweekly' | 'monthly'
-export type ScalpSource = 'kiwoom_condition' | 'watchlist'
+export type ScalpSource = 'kiwoom_condition' | 'watchlist' | 'extractor'
+
+export interface ExtractorMeta {
+  id: string
+  name: string
+  badge: string
+  kind: 'manual' | 'watchlist' | 'kiwoom' | 'algorithmic'
+  summary: string
+  description: string
+  uses_universe: boolean
+  kr_only: boolean
+  recommended_strategies: string[]
+}
+
+export interface ExtractedStock {
+  symbol: string
+  name: string
+  price: number
+  change_pct: number
+  gap_pct?: number | null
+  vol_ratio?: number | null
+  atr_pct?: number | null
+  rsi2?: number | null
+  ibs?: number | null
+  strength_hint?: number | null
+  score: number
+  qualified: boolean
+  reason: string
+  tags: string[]
+}
+
+export interface ExtractorPreviewResponse {
+  market: Market
+  extractor: string
+  extractor_name: string
+  universe: string
+  count: number
+  items: ExtractedStock[]
+}
+
+export interface MultiDaytradeCandidate {
+  symbol: string
+  name: string
+  price: number
+  change_pct: number
+  score: number
+  extract_reason: string
+  tags: string[]
+  signal: 'buy' | 'sell' | 'watch' | 'skip'
+  signal_reason: string
+  qualified: boolean
+  reject_reason: string | null
+  held: boolean
+}
 
 export interface ScalpCandidate {
   symbol: string
   name: string
   price: number
   change_pct: number
-  strength: number
-  spread_pct: number | null
-  bid_ask_ratio: number | null
-  vwap: number | null
-  above_vwap: boolean
+  strength?: number
+  spread_pct?: number | null
+  bid_ask_ratio?: number | null
+  vwap?: number | null
+  above_vwap?: boolean
   qualified: boolean
   reject_reason: string | null
   score: number
+  extract_reason?: string
+  tags?: string[]
+  signal?: 'buy' | 'sell' | 'watch' | 'skip'
+  signal_reason?: string
+  held?: boolean
 }
 
 export interface DcaStats {
@@ -109,6 +167,8 @@ export interface Bot {
   peak_mult?: number
   webhook_secret_hint?: string
   source?: ScalpSource
+  extractor?: string
+  scan_limit?: number
   condition_seq?: string
   condition_name?: string
   min_strength?: number
@@ -137,6 +197,7 @@ export interface Bot {
     target_weights?: Record<string, number>
     selected_picks?: { symbol: string; name: string; rank: number; score: number }[]
     last_candidates?: ScalpCandidate[]
+    last_extract_at?: string | null
     today_trades_count?: number
     last_prices?: Record<string, number>
     last_rebalance_date?: string | null
@@ -206,6 +267,8 @@ export interface BotInput {
   peak_mult?: number
   webhook_secret_hint?: string
   source?: ScalpSource
+  extractor?: string
+  scan_limit?: number
   condition_seq?: string
   condition_name?: string
   min_strength?: number
@@ -313,6 +376,15 @@ export interface AutotradeOverview {
 export const autotradeApi = {
   status: () => api<{ halted: boolean; scheduler: { running: boolean; last_tick: string | null; error: string | null } }>('/autotrade/status'),
   overview: () => api<AutotradeOverview>('/autotrade/overview'),
+  extractors: () => api<{ extractors: ExtractorMeta[]; universes: Record<Market, ScreenerUniverseMeta[]> }>('/autotrade/extractors'),
+  previewExtractor: (body: {
+    market: Market
+    extractor: string
+    universe?: string
+    custom_symbols?: string[] | string
+    condition_seq?: string
+    limit?: number
+  }) => api<ExtractorPreviewResponse>('/autotrade/extractors/preview', { method: 'POST', json: body }),
   halt: () => api<{ halted: boolean; cancelled: number }>('/autotrade/halt', { method: 'POST' }),
   resume: (otp_code: string) => api<{ halted: boolean }>('/autotrade/resume', { method: 'POST', json: { otp_code } }),
   bots: () => api<{ items: Bot[] }>('/autotrade/bots'),

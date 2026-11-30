@@ -10,8 +10,11 @@ use serde_json::{json, Value};
 
 use crate::auth::extractors::AuthUser;
 use crate::auth::otp;
-use crate::autotrade::{analytics, bots, executor, protections, scalp, scheduler, semi, webhook};
+use crate::autotrade::{
+    analytics, bots, executor, extractors, multi_daytrade, protections, scalp, scheduler, semi, webhook,
+};
 use crate::errors::{ApiError, ApiResult};
+use crate::market::models::Market;
 use crate::state::AppState;
 use crate::trading::orders as trading;
 use crate::users::{credentials, repository as users};
@@ -22,6 +25,8 @@ pub fn router() -> Router<AppState> {
         .route("/halt", post(halt))
         .route("/resume", post(resume))
         .route("/overview", get(overview))
+        .route("/extractors", get(list_extractors))
+        .route("/extractors/preview", post(preview_extractor))
         .route("/bots", get(list_bots).post(create_bot))
         .route("/bots/{bot_id}", get(get_bot).put(update_bot).delete(delete_bot))
         .route("/bots/{bot_id}/enable", post(enable_bot))
@@ -116,6 +121,75 @@ async fn overview(State(state): State<AppState>, AuthUser(user): AuthUser) -> Js
     Json(analytics::build_overview(&state, uid))
 }
 
+async fn list_extractors(AuthUser(_user): AuthUser) -> Json<Value> {
+    Json(extractors::metadata_json())
+}
+
+async fn preview_extractor(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    body: Option<Json<Value>>,
+) -> ApiResult<Json<Value>> {
+    let uid = user["id"].as_str().unwrap_or("");
+    let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let market = Market::parse(body.get("market").and_then(|v| v.as_str()).unwrap_or("KR"))?;
+    let extractor = body
+        .get("extractor")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("volume_surge")
+        .to_string();
+    let universe = body
+        .get("universe")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let condition_seq = body
+        .get("condition_seq")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let custom_symbols: Vec<String> = match body.get("custom_symbols") {
+        Some(Value::String(s)) => s
+            .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+            .map(|x| x.trim().to_uppercase())
+            .filter(|x| !x.is_empty())
+            .collect(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|x| x.trim().to_uppercase())
+            .filter(|x| !x.is_empty())
+            .collect(),
+        _ => vec![],
+    };
+    let limit = body
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(8)
+        .clamp(1, 20) as usize;
+
+    let req = extractors::ExtractRequest {
+        market,
+        extractor: extractor.clone(),
+        universe: universe.clone(),
+        custom_symbols,
+        condition_seq,
+        limit,
+        force_refresh: true,
+    };
+    let items = extractors::extract_candidates(&state, uid, &req).await?;
+    let meta = extractors::get_extractor(&extractor);
+    Ok(Json(json!({
+        "market": market.as_str(),
+        "extractor": extractor,
+        "extractor_name": meta.map(|m| m.name).unwrap_or(&extractor),
+        "universe": universe.unwrap_or_else(|| extractors::default_universe(market.as_str()).to_string()),
+        "count": items.len(),
+        "items": items.iter().map(|i| i.to_json()).collect::<Vec<_>>(),
+    })))
+}
+
 async fn list_bots(State(state): State<AppState>, AuthUser(user): AuthUser) -> Json<Value> {
     let uid = user["id"].as_str().unwrap_or("");
     let items: Vec<Value> = bots::list_for(&state, uid)
@@ -168,6 +242,7 @@ async fn update_bot(
         "rebalance" => &["market", "model", "assets"],
         "rotation" => &["market", "preset", "universe"],
         "scalp" => &["market", "source", "condition_seq"],
+        "multi_daytrade" => &["market", "strategy"],
         "dca" | "webhook" => &["market", "symbol"],
         _ => &["market", "symbol", "strategy"],
     };
@@ -371,6 +446,8 @@ async fn run_bot_now(
         })?;
     let res = if executor::is_scalp(&bot) {
         scalp::run_intraday(&state, &mut bot, &sess.0, now, sess.1, sess.2).await?
+    } else if executor::is_multi_daytrade(&bot) {
+        multi_daytrade::run_step(&state, &mut bot, &sess.0, now, sess.1, sess.2, true).await?
     } else if executor::is_closing_bet(&bot) {
         executor::run_closing_bet(&state, &mut bot, &sess.0, now, sess.1, sess.2, true).await?
     } else if executor::is_intraday(&bot) {
@@ -437,6 +514,8 @@ async fn reset_bot(
     let kind = bots::bot_kind(&bot);
     bot["state"]["paper"] = if kind == "scalp" {
         scalp::empty_state(cap)
+    } else if kind == "multi_daytrade" {
+        multi_daytrade::empty_state(cap)
     } else if kind == "rebalance" || kind == "rotation" {
         bots::empty_rebalance_state(cap)
     } else {

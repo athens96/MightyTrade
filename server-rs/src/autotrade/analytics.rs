@@ -248,7 +248,7 @@ fn bot_symbols(bot: &Value) -> Vec<String> {
         }
         return out;
     }
-    if kind == "scalp" {
+    if matches!(kind, "scalp" | "multi_daytrade") {
         let st = bots::state(bot);
         let mut out = Vec::new();
         if let Some(pos) = st.get("positions").and_then(|v| v.as_object()) {
@@ -285,6 +285,18 @@ fn bot_symbols(bot: &Value) -> Vec<String> {
 
 fn next_schedule_label(bot: &Value) -> String {
     let kind = bots::bot_kind(bot);
+    if kind == "multi_daytrade" {
+        let max_p = bot.get("max_positions").and_then(|v| v.as_u64()).unwrap_or(2);
+        let scan_n = bot.get("scan_limit").and_then(|v| v.as_u64()).unwrap_or(6);
+        if bot.get("strategy").and_then(|v| v.as_str()) == Some("closing_bet") {
+            return format!("상위 {scan_n}종목 추출 → 마감 25분 전 최대 {max_p}종목 종가베팅 · 익일 시초가 청산");
+        }
+        let tf = bots::bot_timeframe(bot);
+        if tf != "1d" {
+            return format!("장중 상위 {scan_n}종목 {tf} 멀티 스캔 · 최대 {max_p}종목 동시 운용 · 마감 10분 전 청산");
+        }
+        return format!("장중 상위 {scan_n}종목 돌파/갭 감시 · 최대 {max_p}종목 진입 · 익일 시초가 청산");
+    }
     if kind == "scalp" {
         let win = bot.get("entry_window_mins").and_then(|v| v.as_i64()).unwrap_or(90);
         return if win > 0 {

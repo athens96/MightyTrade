@@ -1,9 +1,20 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import type { Bot, BotCategory, BotInput, DcaCadence, RotationCadence, ScalpSource } from '../../api/autotrade'
+import {
+  autotradeApi,
+  type Bot,
+  type BotCategory,
+  type BotInput,
+  type DcaCadence,
+  type ExtractorMeta,
+  type ExtractorPreviewResponse,
+  type RotationCadence,
+  type ScalpSource,
+} from '../../api/autotrade'
 import { brokerApi, type KiwoomConditionItem } from '../../api/broker'
 import { marketApi } from '../../api/market'
 import { quantApi, type MarketTimingMode, type PortfolioAsset, type PortfolioModelMeta, type PortfolioRole, type RebalanceMode, type ScreenerPresetMeta, type ScreenerUniverseMeta, type StrategyMeta } from '../../api/quant'
 import type { Market, WatchItem } from '../../api/types'
+import { priceFormatter } from '../chart/format'
 import { getParamHint } from '../../lib/paramHints'
 import { StrategyGuideBox } from '../GuideBox'
 
@@ -46,6 +57,9 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
               : initial?.category ?? strategies.find((s) => s.id === initial?.strategy)?.category ?? 'swing')
 
   const [category, setCategory] = useState<BotCategory>(initialCat)
+  const [daytradeMode, setDaytradeMode] = useState<'single' | 'multi'>(
+    bot?.kind === 'multi_daytrade' || initial?.kind === 'multi_daytrade' ? 'multi' : 'single',
+  )
   const [market, setMarket] = useState<Market>(initial?.market ?? (initialCat === 'rebalance' ? 'US' : 'KR'))
   const [symbol, setSymbol] = useState(initial?.symbol ?? '')
   const [strategy, setStrategy] = useState(
@@ -113,6 +127,25 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
   const [kwConditions, setKwConditions] = useState<KiwoomConditionItem[]>([])
   const [kwCondLoading, setKwCondLoading] = useState(false)
   const [kwCondErr, setKwCondErr] = useState('')
+  const [extractors, setExtractors] = useState<ExtractorMeta[]>([])
+  const [extUniverses, setExtUniverses] = useState<Record<Market, ScreenerUniverseMeta[]>>({ KR: [], US: [] })
+  const [dtExtractor, setDtExtractor] = useState(initial?.extractor ?? bot?.extractor ?? 'volume_surge')
+  const [dtUniverse, setDtUniverse] = useState(
+    initial?.universe ?? bot?.universe ?? ((initial?.market ?? 'KR') === 'KR' ? 'kr_all_150' : 'us_nasdaq_50'),
+  )
+  const [dtCustom, setDtCustom] = useState(
+    Array.isArray(initial?.custom_symbols)
+      ? initial.custom_symbols.join(', ')
+      : typeof initial?.custom_symbols === 'string'
+        ? initial.custom_symbols
+        : bot?.custom_symbols?.join(', ') ?? '',
+  )
+  const [dtScanLimit, setDtScanLimit] = useState(initial?.scan_limit ?? bot?.scan_limit ?? 6)
+  const [dtMaxPos, setDtMaxPos] = useState(initial?.max_positions ?? bot?.max_positions ?? 2)
+  const [dtMaxTrades, setDtMaxTrades] = useState(initial?.max_trades_per_day ?? bot?.max_trades_per_day ?? 8)
+  const [extPreview, setExtPreview] = useState<ExtractorPreviewResponse | null>(null)
+  const [extPreviewBusy, setExtPreviewBusy] = useState(false)
+  const [extPreviewErr, setExtPreviewErr] = useState('')
   const [capital, setCapital] = useState(initial?.capital ?? (market === 'KR' ? 1_000_000 : 1_000))
   const [name, setName] = useState(initial?.name ?? '')
   const [watch, setWatch] = useState<WatchItem[]>([])
@@ -120,7 +153,7 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
   const [busy, setBusy] = useState(false)
 
   const holding = !!bot && (
-    bot.kind === 'rebalance' || bot.kind === 'rotation' || bot.kind === 'scalp'
+    bot.kind === 'rebalance' || bot.kind === 'rotation' || bot.kind === 'scalp' || bot.kind === 'multi_daytrade'
       ? Object.values(bot.state.positions ?? {}).some((p) => p.qty > 0)
       : bot.state.position.qty > 0
   )
@@ -131,6 +164,10 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
       setRotPresets(r.presets)
       setRotUniverses(r.universes)
     }).catch(() => undefined)
+    autotradeApi.extractors().then((r) => {
+      setExtractors(r.extractors)
+      setExtUniverses(r.universes)
+    }).catch(() => undefined)
   }, [])
 
   const isRebal = category === 'rebalance'
@@ -138,6 +175,32 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
   const isDca = category === 'dca'
   const isWebhook = category === 'webhook'
   const isScalp = category === 'scalp'
+  const isMultiDt = category === 'daytrade' && daytradeMode === 'multi'
+  const activeExtMeta = extractors.find((e) => e.id === dtExtractor)
+  const scalpAlgoExtractors = extractors.filter((e) => e.kind === 'algorithmic' || e.kind === 'watchlist')
+  const activeScalpExtMeta = extractors.find((e) => e.id === dtExtractor)
+
+  const runExtractorPreview = async (forScalp = false) => {
+    setExtPreviewBusy(true)
+    setExtPreviewErr('')
+    try {
+      const extId = forScalp ? dtExtractor : dtExtractor
+      const customRaw = forScalp ? scalpCustom : dtCustom
+      const r = await autotradeApi.previewExtractor({
+        market,
+        extractor: extId,
+        universe: dtUniverse,
+        custom_symbols: customRaw,
+        condition_seq: scalpCondSeq || undefined,
+        limit: forScalp ? 5 : dtScanLimit,
+      })
+      setExtPreview(r)
+    } catch (e) {
+      setExtPreviewErr((e as Error).message)
+    } finally {
+      setExtPreviewBusy(false)
+    }
+  }
 
   const loadKiwoomConditions = async () => {
     setKwCondLoading(true)
@@ -157,10 +220,13 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
   }
 
   useEffect(() => {
-    if (isScalp && scalpSource === 'kiwoom_condition' && market === 'KR' && kwConditions.length === 0 && !kwCondLoading) {
+    const needsKw =
+      (isScalp && scalpSource === 'kiwoom_condition') ||
+      (isMultiDt && dtExtractor === 'kiwoom_condition')
+    if (needsKw && market === 'KR' && kwConditions.length === 0 && !kwCondLoading) {
       void loadKiwoomConditions()
     }
-  }, [isScalp, scalpSource, market])
+  }, [isScalp, scalpSource, isMultiDt, dtExtractor, market])
   const catStrategies = strategies.filter((s) => s.category === (category === 'daytrade' ? 'daytrade' : 'swing'))
   const meta = catStrategies.find((s) => s.id === strategy) ?? catStrategies[0]
   const pModel = portfolioModels.find((m) => m.id === modelId) ?? portfolioModels[0]
@@ -184,6 +250,7 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
 
   const switchMarket = (nextMarket: Market) => {
     setMarket(nextMarket)
+    setExtPreview(null)
     if (!bot) {
       setCapital(nextMarket === 'KR' ? 1_000_000 : 1_000)
       setDcaBaseAmt(nextMarket === 'KR' ? 100_000 : 100)
@@ -191,8 +258,12 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
     if (isRebal && pModel && !holding) setAssets(pModel.presets[nextMarket] ?? [])
     if (!holding) {
       setRotUniverse(nextMarket === 'KR' ? 'kr_all_150' : 'us_sp100')
+      setDtUniverse(nextMarket === 'KR' ? 'kr_all_150' : 'us_nasdaq_50')
       if (nextMarket !== 'KR' && rotPreset === 'smart_money') setRotPreset('momentum_quality')
-      if (nextMarket !== 'KR' && scalpSource === 'kiwoom_condition') setScalpSource('watchlist')
+      if (nextMarket !== 'KR' && scalpSource === 'kiwoom_condition') setScalpSource('extractor')
+      if (nextMarket !== 'KR' && (dtExtractor === 'kiwoom_condition' || dtExtractor === 'smart_money_surge')) {
+        setDtExtractor('volume_surge')
+      }
     }
   }
 
@@ -223,9 +294,14 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
           name: name || undefined,
           market,
           source: scalpSource,
+          extractor: scalpSource === 'extractor' ? dtExtractor : undefined,
+          universe: scalpSource === 'extractor' ? dtUniverse : undefined,
           condition_seq: scalpSource === 'kiwoom_condition' ? scalpCondSeq : undefined,
           condition_name: scalpSource === 'kiwoom_condition' ? scalpCondName : undefined,
-          custom_symbols: scalpSource === 'watchlist' ? scalpCustom : undefined,
+          custom_symbols:
+            scalpSource === 'watchlist' || (scalpSource === 'extractor' && dtUniverse === 'custom')
+              ? scalpCustom
+              : undefined,
           min_strength: scalpMinStrength,
           min_gain_pct: scalpMinGain,
           max_gain_pct: scalpMaxGain,
@@ -236,6 +312,40 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
           max_positions: scalpMaxPos,
           max_trades_per_day: scalpMaxTrades,
           entry_window_mins: scalpWindowMins,
+          guard,
+          market_timing: {
+            mode: mtMode,
+            benchmark: mtBench || (market === 'KR' ? '069500' : 'SPY'),
+            ma_short: 20,
+            ma_long: 60,
+          },
+          capital,
+        })
+      } else if (isMultiDt) {
+        if (!meta) return
+        const full = Object.fromEntries(meta.params.map((p) => [p.key, value(p.key, p.default)]))
+        await onSubmit({
+          kind: 'multi_daytrade',
+          name: name || undefined,
+          market,
+          strategy: meta.id,
+          params: full,
+          extractor: dtExtractor,
+          universe: dtUniverse,
+          custom_symbols:
+            dtExtractor === 'custom_list' || (activeExtMeta?.uses_universe && dtUniverse === 'custom')
+              ? dtCustom
+              : undefined,
+          condition_seq: dtExtractor === 'kiwoom_condition' ? scalpCondSeq : undefined,
+          condition_name: dtExtractor === 'kiwoom_condition' ? scalpCondName : undefined,
+          scan_limit: dtScanLimit,
+          max_positions: dtMaxPos,
+          max_trades_per_day: dtMaxTrades,
+          risk: {
+            stop_loss_pct: stopLossPct || 0,
+            take_profit_pct: takeProfitPct || 0,
+            trailing_stop_pct: trailingStopPct || 0,
+          },
           guard,
           market_timing: {
             mode: mtMode,
@@ -352,12 +462,20 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
   const canSubmit = isScalp
     ? (scalpSource === 'kiwoom_condition'
       ? !!scalpCondSeq.trim()
-      : scalpCustom.split(/[\s,;]+/).filter(Boolean).length >= 1)
-    : isRot
-      ? (rotUniverse !== 'custom' || rotCustom.split(/[\s,;]+/).filter(Boolean).length >= 2)
-      : isRebal
-        ? assets.length >= 2 && assets.every((a) => a.symbol.trim())
-        : !!symbol.trim()
+      : scalpSource === 'extractor'
+        ? (dtUniverse !== 'custom' || scalpCustom.split(/[\s,;]+/).filter(Boolean).length >= 2)
+        : scalpCustom.split(/[\s,;]+/).filter(Boolean).length >= 1)
+    : isMultiDt
+      ? (dtExtractor === 'kiwoom_condition'
+        ? !!scalpCondSeq.trim()
+        : dtExtractor === 'custom_list' || (activeExtMeta?.uses_universe && dtUniverse === 'custom')
+          ? dtCustom.split(/[\s,;]+/).filter(Boolean).length >= 2
+          : true)
+      : isRot
+        ? (rotUniverse !== 'custom' || rotCustom.split(/[\s,;]+/).filter(Boolean).length >= 2)
+        : isRebal
+          ? assets.length >= 2 && assets.every((a) => a.symbol.trim())
+          : !!symbol.trim()
 
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
@@ -383,6 +501,33 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
           </div>
         )}
 
+        {!bot && category === 'daytrade' && (
+          <div className="dt-mode-switch" role="tablist" aria-label="단타 대상 방식">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={daytradeMode === 'single'}
+              className={daytradeMode === 'single' ? 'active' : ''}
+              title="종목 1개만 정해 집중 단타를 수행합니다"
+              onClick={() => { setDaytradeMode('single'); setExtPreview(null) }}
+            >
+              <b>🎯 단일 종목 단타</b>
+              <span className="small muted">종목 1개 집중 감시</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={daytradeMode === 'multi'}
+              className={daytradeMode === 'multi' ? 'active' : ''}
+              title="여러 종목 리스트나 자동 종목 추출 로직(거래량 폭발·변동성·시초갭·종가베팅·과매도·쌍끌이 등)으로 후보군을 뽑아 동시에 단타를 수행합니다"
+              onClick={() => { setDaytradeMode('multi'); setExtPreview(null) }}
+            >
+              <b>🔥 멀티 종목 단타 (리스트 · 자동 추출)</b>
+              <span className="small muted">여러 종목 동시 스캔 · 9종 추출 로직</span>
+            </button>
+          </div>
+        )}
+
         <div className="modal-grid">
           <label title="봇이 거래할 시장(국내 KRX 또는 미국 나스닥·뉴욕)을 선택합니다 (보유 수량이 있을 때는 변경 불가)">
             <span>시장</span>
@@ -397,7 +542,7 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
             </select>
           </label>
 
-          {!isRebal && !isRot && !isScalp && (
+          {!isRebal && !isRot && !isScalp && !isMultiDt && (
             <>
               <label title="봇이 감시하고 매매할 종목 코드(예: 005930, AAPL)를 입력하거나 관심종목에서 고릅니다">
                 <span>종목 코드</span>
@@ -476,18 +621,163 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
             </>
           )}
 
+          {isMultiDt && (
+            <>
+              <label title="추출된 여러 종목에 동시에 적용할 단타 매매 전략을 선택합니다">
+                <span>단타 매매 전략</span>
+                <select
+                  value={meta?.id ?? strategy}
+                  disabled={holding}
+                  onChange={(e) => { setStrategy(e.target.value); setParams({}) }}
+                >
+                  {catStrategies.map((s) => (
+                    <option key={s.id} value={s.id}>{s.name}{s.timeframe !== '1d' ? ` (${s.timeframe})` : ''}</option>
+                  ))}
+                </select>
+              </label>
+
+              <label title="여러 종목 리스트를 직접 넣거나, 거래량 폭발·변동성 확대·시초가 갭·종가베팅·과매도 반등·외국인/기관 쌍끌이 등 자동 추출 로직을 선택합니다">
+                <span>🔍 종목 추출 로직</span>
+                <select
+                  value={dtExtractor}
+                  onChange={(e) => { setDtExtractor(e.target.value); setExtPreview(null) }}
+                >
+                  {extractors.map((ext) => (
+                    <option key={ext.id} value={ext.id} disabled={ext.kr_only && market !== 'KR'}>
+                      {ext.badge} · {ext.name}
+                    </option>
+                  ))}
+                  {extractors.length === 0 && <option value="volume_surge">🔥 거래량 폭발 · 대금 급증 주도주</option>}
+                </select>
+              </label>
+
+              {activeExtMeta?.uses_universe && (
+                <label title="추출 로직이 스캔할 대상 종목 묶음(코스피/코스닥 150, 미국 나스닥 50 등)을 선택합니다">
+                  <span>추출 대상 시장 묶음</span>
+                  <select
+                    value={dtUniverse}
+                    onChange={(e) => { setDtUniverse(e.target.value); setExtPreview(null) }}
+                  >
+                    {(extUniverses[market] ?? rotUniverses[market] ?? []).map((u) => (
+                      <option key={u.id} value={u.id}>{u.name}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
+              {(dtExtractor === 'custom_list' || (activeExtMeta?.uses_universe && dtUniverse === 'custom')) && (
+                <label title="단타로 감시할 여러 종목 코드를 쉼표로 구분해 입력합니다 (2~20개)">
+                  <span>
+                    단타 종목 리스트 (2~20개){' '}
+                    {watch.some((w) => w.market === market) && (
+                      <button
+                        type="button"
+                        className="link small"
+                        title="시세/차트에 저장해 둔 내 관심종목 코드를 한 번에 채워 넣습니다"
+                        onClick={() => {
+                          const syms = watch.filter((w) => w.market === market).map((w) => w.symbol).slice(0, 20)
+                          setDtCustom(syms.join(', '))
+                        }}
+                      >
+                        ⭐ 관심종목 불러오기
+                      </button>
+                    )}
+                  </span>
+                  <input
+                    value={dtCustom}
+                    onChange={(e) => setDtCustom(e.target.value.toUpperCase())}
+                    placeholder={market === 'KR' ? '005930, 000660, 012450, 042700' : 'NVDA, TSLA, AAPL, AMD, PLTR'}
+                  />
+                </label>
+              )}
+
+              {dtExtractor === 'kiwoom_condition' && (
+                <label title="PC 영웅문4 HTS에 서버 저장해 둔 조건검색식을 선택합니다">
+                  <span>
+                    영웅문 조건검색식{' '}
+                    <button
+                      type="button"
+                      className="link small"
+                      disabled={kwCondLoading}
+                      onClick={() => void loadKiwoomConditions()}
+                    >
+                      {kwCondLoading ? '불러오는 중…' : '새로고침'}
+                    </button>
+                  </span>
+                  {kwConditions.length > 0 ? (
+                    <select
+                      value={scalpCondSeq}
+                      onChange={(e) => {
+                        const seq = e.target.value
+                        setScalpCondSeq(seq)
+                        const hit = kwConditions.find((c) => c.seq === seq)
+                        setScalpCondName(hit?.name ?? '')
+                      }}
+                    >
+                      {kwConditions.map((c) => (
+                        <option key={c.seq} value={c.seq}>#{c.seq} {c.name}</option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      value={scalpCondSeq}
+                      placeholder="조건식 번호(예: 0) 또는 위 새로고침"
+                      onChange={(e) => setScalpCondSeq(e.target.value)}
+                    />
+                  )}
+                  {kwCondErr && <span className="error small">{kwCondErr}</span>}
+                </label>
+              )}
+
+              <label title="추출 로직이 뽑은 상위 몇 개 종목의 차트를 장중에 실시간 감시할지 정합니다 (기본 6개, 2~15개)">
+                <span>후보 감시 종목 수</span>
+                <input
+                  type="number"
+                  min={2}
+                  max={15}
+                  step={1}
+                  value={dtScanLimit}
+                  onChange={(e) => setDtScanLimit(Math.max(2, Math.min(15, Math.floor(Number(e.target.value)))))}
+                />
+              </label>
+              <label title="운용 자금을 이 개수만큼 균등 분할해 동시에 들고 있을 최대 종목 수입니다 (1~5종목)">
+                <span>동시 최대 보유 종목 수</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={5}
+                  step={1}
+                  value={dtMaxPos}
+                  onChange={(e) => setDtMaxPos(Math.max(1, Math.min(5, Math.floor(Number(e.target.value)))))}
+                />
+              </label>
+              <label title="과매매와 수수료 누적을 막기 위한 하루 최대 진입 횟수입니다 (1~30회)">
+                <span>하루 최대 매매 횟수</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={30}
+                  step={1}
+                  value={dtMaxTrades}
+                  onChange={(e) => setDtMaxTrades(Math.max(1, Math.min(30, Math.floor(Number(e.target.value)))))}
+                />
+              </label>
+            </>
+          )}
+
           {isScalp && (
             <>
-              <label title="실시간 스캘핑 후보 종목을 어디서 가져올지 고릅니다 (키움 연결 시 영웅문 HTS 조건검색식 실시간 포착 가능)">
+              <label title="실시간 스캘핑 후보 종목을 어디서 가져올지 고릅니다 (영웅문 조건검색식 · 자동 종목 추출기 · 직접 지정 목록)">
                 <span>후보 종목 소스</span>
                 <select
                   value={scalpSource}
                   disabled={holding}
-                  onChange={(e) => setScalpSource(e.target.value as ScalpSource)}
+                  onChange={(e) => { setScalpSource(e.target.value as ScalpSource); setExtPreview(null) }}
                 >
                   <option value="kiwoom_condition" disabled={market !== 'KR'}>
                     🟣 영웅문 HTS 조건검색식 (키움 국내 전용)
                   </option>
+                  <option value="extractor">🔥 자동 종목 추출 로직 (거래량폭발·변동성·갭·쌍끌이)</option>
                   <option value="watchlist">📋 직접 지정 주도주 목록 (토스·키움 공용)</option>
                 </select>
               </label>
@@ -530,6 +820,45 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
                   )}
                   {kwCondErr && <span className="error small">{kwCondErr}</span>}
                 </label>
+              ) : scalpSource === 'extractor' ? (
+                <>
+                  <label title="스캘핑 후보 종목을 자동으로 뽑아줄 추출 로직을 선택합니다">
+                    <span>🔍 종목 추출 로직</span>
+                    <select
+                      value={dtExtractor}
+                      onChange={(e) => { setDtExtractor(e.target.value); setExtPreview(null) }}
+                    >
+                      {scalpAlgoExtractors.map((ext) => (
+                        <option key={ext.id} value={ext.id} disabled={ext.kr_only && market !== 'KR'}>
+                          {ext.badge} · {ext.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {activeScalpExtMeta?.uses_universe && (
+                    <label title="추출 로직이 스캔할 대상 종목 묶음을 선택합니다">
+                      <span>추출 대상 시장 묶음</span>
+                      <select
+                        value={dtUniverse}
+                        onChange={(e) => { setDtUniverse(e.target.value); setExtPreview(null) }}
+                      >
+                        {(extUniverses[market] ?? rotUniverses[market] ?? []).map((u) => (
+                          <option key={u.id} value={u.id}>{u.name}</option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  {activeScalpExtMeta?.uses_universe && dtUniverse === 'custom' && (
+                    <label title="추출 후보로 비교할 종목 코드를 쉼표로 입력하세요 (2~20개)">
+                      <span>직접 입력 종목 (쉼표 구분)</span>
+                      <input
+                        value={scalpCustom}
+                        onChange={(e) => setScalpCustom(e.target.value.toUpperCase())}
+                        placeholder={market === 'KR' ? '005930, 000660, 042700' : 'NVDA, TSLA, AAPL, AMD'}
+                      />
+                    </label>
+                  )}
+                </>
               ) : (
                 <label title="장중 체결강도와 호가를 감시할 주도주 종목 코드를 쉼표로 구분해 입력합니다 (최대 15개)">
                   <span>감시 주도주 코드 (쉼표 구분)</span>
@@ -782,9 +1111,76 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
           <label title="봇 목록에서 구분하기 쉬운 별명을 입력합니다 (비워두면 전략과 종목 이름으로 자동 지정됩니다)">
             <span>이름 <span className="muted small">(선택)</span></span>
             <input value={name} title="봇 목록에서 구분하기 쉬운 별명을 입력합니다 (비워두면 자동 생성)" onChange={(e) => setName(e.target.value)}
-                   placeholder={isRebal ? (pModel ? `${pModel.name} (${market})` : '') : (meta ? `${meta.name} · ${symbol}` : '')} />
+                   placeholder={
+                     isRebal
+                       ? (pModel ? `${pModel.name} (${market})` : '')
+                       : isMultiDt
+                         ? (meta ? `멀티단타 · ${meta.name}` : '')
+                         : (meta ? `${meta.name} · ${symbol}` : '')
+                   } />
           </label>
         </div>
+
+        {(isMultiDt || (isScalp && scalpSource === 'extractor')) && (
+          <div className="extractor-preview-box">
+            <div className="extractor-preview-head">
+              <div>
+                <b>{activeExtMeta?.badge ?? '🔍'} {activeExtMeta?.name ?? '종목 추출 로직'}</b>
+                {activeExtMeta?.summary && <p className="muted small" style={{ margin: '2px 0 0' }}>{activeExtMeta.summary}</p>}
+              </div>
+              <button
+                type="button"
+                className="small"
+                disabled={extPreviewBusy}
+                title="지금 설정한 추출 로직으로 어떤 종목들이 뽑히는지 실시간으로 미리 확인합니다"
+                onClick={() => void runExtractorPreview(isScalp)}
+              >
+                {extPreviewBusy ? '추출 중…' : '🔍 추출 종목 미리보기'}
+              </button>
+            </div>
+            {extPreviewErr && <p className="error small" style={{ margin: '4px 0 0' }}>{extPreviewErr}</p>}
+            {extPreview && (
+              <div className="trades-wrap" style={{ marginTop: 8, maxHeight: 200 }}>
+                <table className="trades left-first">
+                  <thead>
+                    <tr>
+                      <th>종목</th>
+                      <th>현재가</th>
+                      <th>등락</th>
+                      <th>점수</th>
+                      <th>추출 근거</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {extPreview.items.map((it) => (
+                      <tr key={it.symbol}>
+                        <td>
+                          <b>{it.name !== it.symbol ? `${it.name} (${it.symbol})` : it.symbol}</b>
+                          {it.qualified && <span className="match-badge">적합</span>}
+                        </td>
+                        <td>{it.price > 0 ? priceFormatter(market)(it.price) : '-'}</td>
+                        <td className={it.change_pct > 0 ? 'up' : it.change_pct < 0 ? 'down' : 'muted'}>
+                          {it.price > 0 ? `${it.change_pct > 0 ? '+' : ''}${it.change_pct.toFixed(2)}%` : '-'}
+                        </td>
+                        <td><b>{it.score.toFixed(0)}</b></td>
+                        <td className="small">
+                          <div className="reason-tags">
+                            {it.tags.map((tg, idx) => (
+                              <span key={idx} className="reason-tag">{tg}</span>
+                            ))}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                    {extPreview.items.length === 0 && (
+                      <tr><td colSpan={5} className="muted small">추출된 후보 종목이 없습니다.</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
 
         {!isRebal && !isRot && !isDca && !isScalp && (
           <fieldset className="costs" style={{ marginTop: 10 }}>

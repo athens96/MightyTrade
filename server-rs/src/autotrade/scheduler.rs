@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::time::{interval, Duration as TokioDuration};
 
-use crate::autotrade::{bots, executor, notifier, scalp, semi};
+use crate::autotrade::{bots, executor, multi_daytrade, notifier, scalp, semi};
 use crate::errors::ApiResult;
 use crate::market::extras;
 use crate::state::AppState;
@@ -285,6 +285,17 @@ async fn step(
                 return Ok(());
             }
             let _ = scalp::run_intraday(state, bot, date, now, start, end).await?;
+            if let Some(m) = bot["state"][&sk].as_object_mut() {
+                m.remove("last_error");
+            }
+            return Ok(());
+        }
+
+        if executor::is_multi_daytrade(bot) {
+            if now < start + open_delay || recent(last_err_at.as_deref(), err_backoff, now) {
+                return Ok(());
+            }
+            let _ = multi_daytrade::run_step(state, bot, date, now, start, end, false).await?;
             if let Some(m) = bot["state"][&sk].as_object_mut() {
                 m.remove("last_error");
             }
