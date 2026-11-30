@@ -5,6 +5,7 @@ import {
   type BotCategory,
   type BotInput,
   type DcaCadence,
+  type ExtractMode,
   type ExtractorMeta,
   type ExtractorPreviewResponse,
   type RotationCadence,
@@ -144,6 +145,10 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
   const [dtMaxPos, setDtMaxPos] = useState(initial?.max_positions ?? bot?.max_positions ?? 2)
   const [dtMaxTrades, setDtMaxTrades] = useState(initial?.max_trades_per_day ?? bot?.max_trades_per_day ?? 8)
   const [useNoiseK, setUseNoiseK] = useState(initial?.use_noise_k ?? bot?.use_noise_k ?? false)
+  const [extractMode, setExtractMode] = useState<ExtractMode>(
+    initial?.extract_mode ?? bot?.extract_mode ?? ((initial?.strategy ?? bot?.strategy) === 'vol_breakout' ? 'daily' : 'intraday'),
+  )
+  const [lockedSymbols, setLockedSymbols] = useState<string[]>(initial?.locked_symbols ?? bot?.locked_symbols ?? [])
   const [extPreview, setExtPreview] = useState<ExtractorPreviewResponse | null>(null)
   const [extPreviewBusy, setExtPreviewBusy] = useState(false)
   const [extPreviewErr, setExtPreviewErr] = useState('')
@@ -181,21 +186,29 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
   const scalpAlgoExtractors = extractors.filter((e) => e.kind === 'algorithmic' || e.kind === 'watchlist')
   const activeScalpExtMeta = extractors.find((e) => e.id === dtExtractor)
 
-  const runExtractorPreview = async (forScalp = false) => {
+  const runExtractorPreview = async (
+    forScalp = false,
+    overrides?: { extractor?: string; universe?: string; limit?: number; lockResult?: boolean },
+  ) => {
     setExtPreviewBusy(true)
     setExtPreviewErr('')
     try {
-      const extId = forScalp ? dtExtractor : dtExtractor
+      const extId = overrides?.extractor ?? dtExtractor
+      const uniId = overrides?.universe ?? dtUniverse
       const customRaw = forScalp ? scalpCustom : dtCustom
+      const lim = overrides?.limit ?? (forScalp ? 5 : dtScanLimit)
       const r = await autotradeApi.previewExtractor({
         market,
         extractor: extId,
-        universe: dtUniverse,
+        universe: uniId,
         custom_symbols: customRaw,
         condition_seq: scalpCondSeq || undefined,
-        limit: forScalp ? 5 : dtScanLimit,
+        limit: lim,
       })
       setExtPreview(r)
+      if (!forScalp && (overrides?.lockResult || extractMode === 'once') && extId !== 'custom_list') {
+        setLockedSymbols(r.items.map((it) => it.symbol))
+      }
     } catch (e) {
       setExtPreviewErr((e as Error).message)
     } finally {
@@ -252,6 +265,7 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
   const switchMarket = (nextMarket: Market) => {
     setMarket(nextMarket)
     setExtPreview(null)
+    setLockedSymbols([])
     if (!bot) {
       setCapital(nextMarket === 'KR' ? 1_000_000 : 1_000)
       setDcaBaseAmt(nextMarket === 'KR' ? 100_000 : 100)
@@ -331,6 +345,13 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
           market,
           strategy: meta.id,
           use_noise_k: meta.id === 'vol_breakout' ? useNoiseK : undefined,
+          extract_mode: dtExtractor === 'custom_list' ? undefined : extractMode,
+          locked_symbols:
+            dtExtractor === 'custom_list'
+              ? undefined
+              : extractMode === 'once'
+                ? lockedSymbols
+                : [],
           params: full,
           extractor: dtExtractor,
           universe: dtUniverse,
@@ -529,31 +550,67 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
                 <span className="small muted">여러 종목 동시 스캔 · 10종 추출 로직</span>
               </button>
             </div>
-            <button
-              type="button"
-              className="larry-preset-btn"
-              title="래리 윌리엄스 변동성 돌파에 가장 유리한 저노이즈 주도주를 자동 추출해 종목별 동적 노이즈 K로 여러 종목에 분산 진입하는 추천 설정을 한 번에 채웁니다"
-              onClick={() => {
-                setDaytradeMode('multi')
-                setStrategy('vol_breakout')
-                setParams({ k: 0.5, ma_filter: 5 })
-                setUseNoiseK(true)
-                setDtExtractor('larry_low_noise')
-                setDtScanLimit(8)
-                setDtMaxPos(3)
-                setDtMaxTrades(6)
-                setStopLossPct(3)
-                setExtPreview(null)
-              }}
-            >
-              <div>
-                <b>⚡ 래리 윌리엄스 멀티 변동성 돌파 추천 세팅 (1클릭 적용)</b>
+            <div className="larry-preset-card">
+              <div className="larry-preset-head">
+                <b>⚡ 래리 윌리엄스 멀티 변동성 돌파 추천 세팅</b>
                 <span className="small muted">
                   저노이즈 최적주 자동 추출 · 종목별 동적 노이즈 K · 상위 8종목 감시 / 최대 3종목 분산 · 손절 -3%
                 </span>
               </div>
-              <span className="larry-preset-cta">바로 채우기 →</span>
-            </button>
+              <div className="larry-preset-actions">
+                <button
+                  type="button"
+                  className={
+                    isMultiDt && (meta?.id ?? strategy) === 'vol_breakout' && dtExtractor === 'larry_low_noise' && extractMode === 'daily'
+                      ? 'active'
+                      : ''
+                  }
+                  title="매일 장이 열리면 그날 기준 저노이즈 변동성 돌파 최적주를 하루 1회 새로 추출해 운용합니다"
+                  onClick={() => {
+                    setDaytradeMode('multi')
+                    setStrategy('vol_breakout')
+                    setParams({ k: 0.5, ma_filter: 5 })
+                    setUseNoiseK(true)
+                    setDtExtractor('larry_low_noise')
+                    setExtractMode('daily')
+                    setLockedSymbols([])
+                    setDtScanLimit(8)
+                    setDtMaxPos(3)
+                    setDtMaxTrades(6)
+                    setStopLossPct(3)
+                    setExtPreview(null)
+                  }}
+                >
+                  <b>📅 매일 새로 추출로 적용</b>
+                  <span className="small muted">매일 아침 새 최적주 자동 갱신</span>
+                </button>
+                <button
+                  type="button"
+                  className={
+                    isMultiDt && (meta?.id ?? strategy) === 'vol_breakout' && dtExtractor === 'larry_low_noise' && extractMode === 'once'
+                      ? 'active'
+                      : ''
+                  }
+                  title="지금 처음 추출한 저노이즈 최적주 목록을 고정해 두고, 직접 바꾸기 전까지 매일 같은 종목으로만 계속 운용합니다"
+                  onClick={() => {
+                    setDaytradeMode('multi')
+                    setStrategy('vol_breakout')
+                    setParams({ k: 0.5, ma_filter: 5 })
+                    setUseNoiseK(true)
+                    setDtExtractor('larry_low_noise')
+                    setExtractMode('once')
+                    setDtScanLimit(8)
+                    setDtMaxPos(3)
+                    setDtMaxTrades(6)
+                    setStopLossPct(3)
+                    void runExtractorPreview(false, { extractor: 'larry_low_noise', limit: 8, lockResult: true })
+                  }}
+                >
+                  <b>📌 처음 추출 종목 유지로 적용</b>
+                  <span className="small muted">최초 추출 종목 고정 · 계속 운용</span>
+                </button>
+              </div>
+            </div>
           </>
         )}
 
@@ -684,7 +741,7 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
                 <span>🔍 종목 추출 로직</span>
                 <select
                   value={dtExtractor}
-                  onChange={(e) => { setDtExtractor(e.target.value); setExtPreview(null) }}
+                  onChange={(e) => { setDtExtractor(e.target.value); setLockedSymbols([]); setExtPreview(null) }}
                 >
                   {extractors.map((ext) => (
                     <option key={ext.id} value={ext.id} disabled={ext.kr_only && market !== 'KR'}>
@@ -695,12 +752,32 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
                 </select>
               </label>
 
+              {dtExtractor !== 'custom_list' && (
+                <label title="추출한 후보 종목을 매일 새로 바꿀지, 처음 추출한 종목을 고정해 계속 운용할지, 아니면 장중 실시간으로 갱신할지 고릅니다">
+                  <span>후보 종목 갱신 방식</span>
+                  <select
+                    value={extractMode}
+                    onChange={(e) => {
+                      const next = e.target.value as ExtractMode
+                      setExtractMode(next)
+                      if (next === 'once' && lockedSymbols.length === 0) {
+                        void runExtractorPreview(false, { lockResult: true })
+                      }
+                    }}
+                  >
+                    <option value="daily">📅 매일 새로 추출 (하루 1회 자동 갱신)</option>
+                    <option value="once">📌 처음 추출한 종목으로 계속 유지 (고정)</option>
+                    <option value="intraday">🔄 장중 실시간 재추출 (매 스캔마다 갱신)</option>
+                  </select>
+                </label>
+              )}
+
               {activeExtMeta?.uses_universe && (
                 <label title="추출 로직이 스캔할 대상 종목 묶음(코스피/코스닥 150, 미국 나스닥 50 등)을 선택합니다">
                   <span>추출 대상 시장 묶음</span>
                   <select
                     value={dtUniverse}
-                    onChange={(e) => { setDtUniverse(e.target.value); setExtPreview(null) }}
+                    onChange={(e) => { setDtUniverse(e.target.value); setLockedSymbols([]); setExtPreview(null) }}
                   >
                     {(extUniverses[market] ?? rotUniverses[market] ?? []).map((u) => (
                       <option key={u.id} value={u.id}>{u.name}</option>
@@ -1177,12 +1254,54 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
                 type="button"
                 className="small"
                 disabled={extPreviewBusy}
-                title="지금 설정한 추출 로직으로 어떤 종목들이 뽑히는지 실시간으로 미리 확인합니다"
-                onClick={() => void runExtractorPreview(isScalp)}
+                title={
+                  isMultiDt && extractMode === 'once'
+                    ? '지금 추출한 종목으로 고정 목록을 새로 채웁니다'
+                    : '지금 설정한 추출 로직으로 어떤 종목들이 뽑히는지 실시간으로 미리 확인합니다'
+                }
+                onClick={() => void runExtractorPreview(isScalp, { lockResult: isMultiDt && extractMode === 'once' })}
               >
-                {extPreviewBusy ? '추출 중…' : '🔍 추출 종목 미리보기'}
+                {extPreviewBusy
+                  ? '추출 중…'
+                  : isMultiDt && extractMode === 'once'
+                    ? '🔄 지금 추출해서 종목 고정'
+                    : '🔍 추출 종목 미리보기'}
               </button>
             </div>
+            {isMultiDt && dtExtractor !== 'custom_list' && extractMode === 'once' && (
+              <div className="locked-symbols-bar">
+                <div className="small">
+                  <b>📌 고정 운용 종목 ({lockedSymbols.length}개)</b>{' '}
+                  <span className="muted">
+                    {lockedSymbols.length > 0
+                      ? '— 이 종목들로 매일 계속 운용합니다 (상세 화면에서 언제든 다시 추출 가능)'
+                      : '— 지금 추출하거나 그대로 만들면 첫 점검·실행 시 자동으로 추출해 고정됩니다'}
+                  </span>
+                </div>
+                {lockedSymbols.length > 0 && (
+                  <div className="locked-chips">
+                    {lockedSymbols.map((sym) => {
+                      const hit = extPreview?.items.find((it) => it.symbol === sym)
+                      return (
+                        <span key={sym} className="locked-chip">
+                          {hit && hit.name !== sym ? `${hit.name} (${sym})` : sym}
+                          {lockedSymbols.length > 1 && (
+                            <button
+                              type="button"
+                              className="locked-chip-x"
+                              title="고정 목록에서 이 종목을 뺍니다"
+                              onClick={() => setLockedSymbols((prev) => prev.filter((x) => x !== sym))}
+                            >
+                              ×
+                            </button>
+                          )}
+                        </span>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
             {extPreviewErr && <p className="error small" style={{ margin: '4px 0 0' }}>{extPreviewErr}</p>}
             {extPreview && (
               <div className="trades-wrap" style={{ marginTop: 8, maxHeight: 200 }}>

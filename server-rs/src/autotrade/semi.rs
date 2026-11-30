@@ -63,7 +63,11 @@ pub async fn stage_from_scheduler(
     }
 
     let _ = executor::reconcile_live(state, bot, today).await;
-    let pv = executor::preview(state, bot, today).await?;
+    let pv = if is_mdt {
+        crate::autotrade::multi_daytrade::preview_mut(state, bot, today, false).await?
+    } else {
+        executor::preview(state, bot, today).await?
+    };
     if is_intra && !is_scalp && !is_mdt {
         let (_, bars, _, _) = executor::load_intraday(state, bot).await?;
         let bar_time = *bars.time.last().unwrap_or(&0);

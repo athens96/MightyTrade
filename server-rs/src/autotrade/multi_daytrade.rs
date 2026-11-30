@@ -58,6 +58,7 @@ fn round_n(v: f64, dec: i32) -> f64 {
 struct MultiCfg {
     strategy_id: String,
     use_noise_k: bool,
+    extract_mode: String, // "daily" | "once" | "intraday"
     extractor: String,
     universe: String,
     custom_symbols: Vec<String>,
@@ -70,16 +71,28 @@ struct MultiCfg {
 
 fn cfg_of(bot: &Value) -> MultiCfg {
     let m = bot["market"].as_str().unwrap_or("KR");
+    let strategy_id = bot
+        .get("strategy")
+        .and_then(|v| v.as_str())
+        .unwrap_or("vwap_pullback")
+        .to_string();
+    let default_mode = if strategy_id == "vol_breakout" {
+        "daily"
+    } else {
+        "intraday"
+    };
     MultiCfg {
-        strategy_id: bot
-            .get("strategy")
-            .and_then(|v| v.as_str())
-            .unwrap_or("vwap_pullback")
-            .to_string(),
+        strategy_id,
         use_noise_k: bot
             .get("use_noise_k")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
+        extract_mode: bot
+            .get("extract_mode")
+            .and_then(|v| v.as_str())
+            .filter(|s| matches!(*s, "daily" | "once" | "intraday"))
+            .unwrap_or(default_mode)
+            .to_string(),
         extractor: bot
             .get("extractor")
             .and_then(|v| v.as_str())
@@ -696,7 +709,67 @@ async fn evaluate_symbol_strategy(
     ev
 }
 
-async fn extract_for_bot(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockTarget {
+    None,
+    Permanent,
+    Daily,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CandidateAction {
+    UseLocked(Vec<String>),
+    FreshExtract(LockTarget),
+}
+
+/// Pure policy decision for `extract_mode`:
+/// - `once`: keep the initially extracted symbols until the user triggers `force_reextract`
+/// - `daily`: extract once per trading day (`today`) and lock that basket for the whole day
+/// - `intraday` (or `custom_list`): always run live extraction directly
+pub fn select_candidate_action(
+    extract_mode: &str,
+    extractor_id: &str,
+    locked_symbols: &[String],
+    daily_locked_date: Option<&str>,
+    daily_locked_symbols: &[String],
+    today: &str,
+    force_reextract: bool,
+) -> CandidateAction {
+    if extractor_id == "custom_list" {
+        return CandidateAction::FreshExtract(LockTarget::None);
+    }
+    match extract_mode {
+        "once" => {
+            if !force_reextract && !locked_symbols.is_empty() {
+                CandidateAction::UseLocked(locked_symbols.to_vec())
+            } else {
+                CandidateAction::FreshExtract(LockTarget::Permanent)
+            }
+        }
+        "daily" => {
+            if !force_reextract && daily_locked_date == Some(today) && !daily_locked_symbols.is_empty() {
+                CandidateAction::UseLocked(daily_locked_symbols.to_vec())
+            } else {
+                CandidateAction::FreshExtract(LockTarget::Daily)
+            }
+        }
+        _ => CandidateAction::FreshExtract(LockTarget::None),
+    }
+}
+
+fn read_str_vec(bot: &Value, key: &str) -> Vec<String> {
+    bot.get(key)
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_uppercase()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn extract_for_bot_raw(
     state: &AppState,
     bot: &Value,
     cfg: &MultiCfg,
@@ -718,6 +791,101 @@ async fn extract_for_bot(
         force_refresh,
     };
     extractors::extract_candidates(state, uid, &req).await
+}
+
+async fn score_locked_symbols(
+    state: &AppState,
+    bot: &Value,
+    cfg: &MultiCfg,
+    locked_syms: &[String],
+    force_refresh: bool,
+) -> ApiResult<Vec<ExtractedStock>> {
+    let uid = bot["user_id"].as_str().unwrap_or("");
+    let market = Market::parse(bot["market"].as_str().unwrap_or("KR"))?;
+    let uses_uni = extractors::get_extractor(&cfg.extractor).is_some_and(|e| e.uses_universe);
+    let mut items = if uses_uni {
+        let req = ExtractRequest {
+            market,
+            extractor: cfg.extractor.clone(),
+            universe: Some("custom".to_string()),
+            custom_symbols: locked_syms.to_vec(),
+            condition_seq: None,
+            limit: locked_syms.len().max(1),
+            force_refresh,
+        };
+        extractors::extract_candidates(state, uid, &req).await.unwrap_or_default()
+    } else {
+        vec![]
+    };
+
+    let present: HashSet<String> = items.iter().map(|i| i.symbol.clone()).collect();
+    let missing: Vec<String> = locked_syms
+        .iter()
+        .filter(|s| !present.contains(*s))
+        .cloned()
+        .collect();
+    if !missing.is_empty() {
+        let fb_req = ExtractRequest {
+            market,
+            extractor: "custom_list".to_string(),
+            universe: None,
+            custom_symbols: missing,
+            condition_seq: None,
+            limit: locked_syms.len().max(1),
+            force_refresh: false,
+        };
+        if let Ok(extra) = extractors::extract_candidates(state, uid, &fb_req).await {
+            items.extend(extra);
+        }
+    }
+    Ok(items)
+}
+
+async fn resolve_candidates_for_bot(
+    state: &AppState,
+    bot: &mut Value,
+    cfg: &MultiCfg,
+    today: &str,
+    force_reextract: bool,
+) -> ApiResult<(Vec<ExtractedStock>, LockTarget)> {
+    let locked_syms = read_str_vec(bot, "locked_symbols");
+    let daily_syms = read_str_vec(bot, "daily_locked_symbols");
+    let daily_date = bot.get("daily_locked_date").and_then(|v| v.as_str()).map(|s| s.to_string());
+
+    match select_candidate_action(
+        &cfg.extract_mode,
+        &cfg.extractor,
+        &locked_syms,
+        daily_date.as_deref(),
+        &daily_syms,
+        today,
+        force_reextract,
+    ) {
+        CandidateAction::UseLocked(syms) => {
+            let items = score_locked_symbols(state, bot, cfg, &syms, false).await?;
+            Ok((items, LockTarget::None))
+        }
+        CandidateAction::FreshExtract(target) => {
+            let items = extract_for_bot_raw(state, bot, cfg, force_reextract || target != LockTarget::None).await?;
+            let syms: Vec<String> = items.iter().map(|i| i.symbol.clone()).collect();
+            if !syms.is_empty() {
+                match target {
+                    LockTarget::Permanent => {
+                        bot["locked_symbols"] = json!(syms);
+                        bot["locked_at"] = json!(now_iso());
+                        return Ok((items, LockTarget::Permanent));
+                    }
+                    LockTarget::Daily => {
+                        bot["daily_locked_date"] = json!(today);
+                        bot["daily_locked_symbols"] = json!(syms);
+                        return Ok((items, LockTarget::Daily));
+                    }
+                    LockTarget::None => {}
+                }
+            }
+            Ok((items, LockTarget::None))
+        }
+    }
 }
 
 async fn check_market_timing_info(state: &AppState, bot: &Value, today: &str) -> (f64, String, Option<Value>) {
@@ -743,13 +911,27 @@ async fn check_market_timing_info(state: &AppState, bot: &Value, today: &str) ->
     (scale, format!("{mode}:{reg}"), Some(snap))
 }
 
-/// Preview (dry-run) for UI '지금 점검' and semi-auto staging.
+/// Read-only preview wrapper for callers that only hold `&Value`.
 pub async fn preview(state: &AppState, bot: &Value, today: &str) -> ApiResult<Value> {
-    let uid = bot["user_id"].as_str().unwrap_or("");
+    let mut cloned = bot.clone();
+    preview_mut(state, &mut cloned, today, false).await
+}
+
+/// Preview (dry-run) for UI '지금 점검', semi-auto staging, and manual '후보 종목 다시 추출'.
+/// Persists newly locked (`once`) or daily-locked (`daily`) candidate symbols onto `bot`.
+pub async fn preview_mut(
+    state: &AppState,
+    bot: &mut Value,
+    today: &str,
+    force_reextract: bool,
+) -> ApiResult<Value> {
+    let uid = bot["user_id"].as_str().unwrap_or("").to_string();
     let market = Market::parse(bot["market"].as_str().unwrap_or("KR"))?;
+    let mode = bot["mode"].as_str().unwrap_or("paper").to_string();
+    let sk = bots::state_key(&mode).to_string();
     let cfg = cfg_of(bot);
-    let st = bots::state(bot);
-    let held = open_positions_vec(st);
+    let st = bots::state(bot).clone();
+    let held = open_positions_vec(&st);
     let held_map: HashMap<String, HeldPos> = held.iter().cloned().map(|h| (h.symbol.clone(), h)).collect();
 
     let (mt_scale, mt_tag, mt_snap) = check_market_timing_info(state, bot, today).await;
@@ -761,7 +943,7 @@ pub async fn preview(state: &AppState, bot: &Value, today: &str) -> ApiResult<Va
 
     // 1. Evaluate all held positions (risk stop/TP/trailing + strategy exit)
     for hp in &held {
-        let (px, chg, _) = current_price_and_change(state, uid, market, &hp.symbol, hp.entry_price, 0.0).await;
+        let (px, chg, _) = current_price_and_change(state, &uid, market, &hp.symbol, hp.entry_price, 0.0).await;
         total_pos_val += hp.qty * px;
         let eff_pk = hp.peak_price.max(px);
         if exit_all_bear {
@@ -820,8 +1002,8 @@ pub async fn preview(state: &AppState, bot: &Value, today: &str) -> ApiResult<Va
         evals.push(ev);
     }
 
-    // 2. Extract candidate basket & evaluate strategy across every non-held candidate
-    let extracted = extract_for_bot(state, bot, &cfg, true).await?;
+    // 2. Resolve candidate basket per extract_mode (daily / once / intraday) & evaluate
+    let (extracted, lock_updated) = resolve_candidates_for_bot(state, bot, &cfg, today, force_reextract).await?;
     let stopped_set: HashSet<String> = if st.get("stopped_today_date").and_then(|v| v.as_str()) == Some(today) {
         st.get("stopped_today")
             .and_then(|v| v.as_array())
@@ -875,6 +1057,27 @@ pub async fn preview(state: &AppState, bot: &Value, today: &str) -> ApiResult<Va
         .unwrap_or_else(|| bot["capital"].as_f64().unwrap_or(0.0));
     let cand_json: Vec<Value> = evals.iter().map(|e| e.to_json()).collect();
 
+    if lock_updated != LockTarget::None || force_reextract {
+        bot["state"][&sk]["last_candidates"] = Value::Array(cand_json.clone());
+        bot["state"][&sk]["last_extract_at"] = json!(now_iso());
+        let sym_csv = extracted
+            .iter()
+            .map(|c| c.symbol.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let msg = if force_reextract {
+            format!("[멀티단타] 수동 재추출 완료 ({}종목): {sym_csv}", extracted.len())
+        } else if lock_updated == LockTarget::Permanent {
+            format!("[멀티단타] 최초 추출 종목 {}개 고정 완료: {sym_csv}", extracted.len())
+        } else {
+            format!("[멀티단타] 오늘({today}) 후보 종목 {}개 새로 추출 완료: {sym_csv}", extracted.len())
+        };
+        if bot.get("id").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()) {
+            bots::log(state, bot, "config", &msg, "info", None).await;
+            bots::save(state, bot);
+        }
+    }
+
     Ok(json!({
         "date": today,
         "bar_date": Utc::now().format("%Y-%m-%d %H:%M").to_string(),
@@ -884,6 +1087,10 @@ pub async fn preview(state: &AppState, bot: &Value, today: &str) -> ApiResult<Va
         "today_open": Value::Null,
         "last": total_pos_val,
         "market_regime": mt_snap,
+        "extract_mode": cfg.extract_mode,
+        "locked_symbols": bot.get("locked_symbols").cloned().unwrap_or_else(|| json!([])),
+        "daily_locked_date": bot.get("daily_locked_date").cloned().unwrap_or(Value::Null),
+        "daily_locked_symbols": bot.get("daily_locked_symbols").cloned().unwrap_or_else(|| json!([])),
         "candidates": cand_json,
         "orders": orders,
     }))
@@ -1272,7 +1479,22 @@ pub async fn run_step(
         now < session_end - Duration::minutes(15)
     };
 
-    let extracted = extract_for_bot(state, bot, &cfg, force_manual).await.unwrap_or_default();
+    let (extracted, lock_updated) = resolve_candidates_for_bot(state, bot, &cfg, today, false)
+        .await
+        .unwrap_or_else(|_| (vec![], LockTarget::None));
+    if lock_updated != LockTarget::None && !extracted.is_empty() {
+        let sym_csv = extracted
+            .iter()
+            .map(|c| c.symbol.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let msg = if lock_updated == LockTarget::Permanent {
+            format!("[멀티단타] 최초 추출 종목 {}개 고정 완료: {sym_csv}", extracted.len())
+        } else {
+            format!("[멀티단타] 오늘({today}) 후보 종목 {}개 새로 추출 완료: {sym_csv}", extracted.len())
+        };
+        bots::log(state, bot, "config", &msg, "info", None).await;
+    }
     let stopped_set: HashSet<String> = bot["state"][&sk]["stopped_today"]
         .as_array()
         .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
@@ -1439,5 +1661,50 @@ mod tests {
         let (k_hi, _) = compute_vol_breakout_trigger(10_000.0, 1_000.0, 0.5, Some(0.99), true);
         assert!((k_lo - 0.25).abs() < 1e-9);
         assert!((k_hi - 0.85).abs() < 1e-9);
+    }
+
+    #[test]
+    fn extract_mode_policy_handles_once_daily_intraday_and_force_refresh() {
+        let locked = vec!["005930".to_string(), "000660".to_string()];
+        let daily = vec!["035420".to_string(), "005380".to_string()];
+
+        // 1. `once`: empty -> fresh extract & lock permanently; once locked -> reuse even on a new day
+        assert_eq!(
+            select_candidate_action("once", "larry_low_noise", &[], None, &[], "2026-12-01", false),
+            CandidateAction::FreshExtract(LockTarget::Permanent)
+        );
+        assert_eq!(
+            select_candidate_action("once", "larry_low_noise", &locked, None, &[], "2026-12-02", false),
+            CandidateAction::UseLocked(locked.clone())
+        );
+        // Manual re-extract overrides lock and refreshes permanently
+        assert_eq!(
+            select_candidate_action("once", "larry_low_noise", &locked, None, &[], "2026-12-02", true),
+            CandidateAction::FreshExtract(LockTarget::Permanent)
+        );
+
+        // 2. `daily`: same day -> reuse today's locked list; next trading day -> extract fresh & lock daily
+        assert_eq!(
+            select_candidate_action("daily", "larry_low_noise", &[], Some("2026-12-01"), &daily, "2026-12-01", false),
+            CandidateAction::UseLocked(daily.clone())
+        );
+        assert_eq!(
+            select_candidate_action("daily", "larry_low_noise", &[], Some("2026-12-01"), &daily, "2026-12-02", false),
+            CandidateAction::FreshExtract(LockTarget::Daily)
+        );
+        assert_eq!(
+            select_candidate_action("daily", "larry_low_noise", &[], Some("2026-12-01"), &daily, "2026-12-01", true),
+            CandidateAction::FreshExtract(LockTarget::Daily)
+        );
+
+        // 3. `intraday` & `custom_list`: always fresh without locking
+        assert_eq!(
+            select_candidate_action("intraday", "volume_surge", &locked, Some("2026-12-01"), &daily, "2026-12-01", false),
+            CandidateAction::FreshExtract(LockTarget::None)
+        );
+        assert_eq!(
+            select_candidate_action("once", "custom_list", &locked, None, &[], "2026-12-01", false),
+            CandidateAction::FreshExtract(LockTarget::None)
+        );
     }
 }

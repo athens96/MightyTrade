@@ -35,6 +35,7 @@ pub fn router() -> Router<AppState> {
         .route("/bots/{bot_id}/approve", post(approve_bot_order))
         .route("/bots/{bot_id}/skip", post(skip_bot_order))
         .route("/bots/{bot_id}/evaluate", post(evaluate_bot))
+        .route("/bots/{bot_id}/refresh-candidates", post(refresh_bot_candidates))
         .route("/bots/{bot_id}/run", post(run_bot_now))
         .route("/bots/{bot_id}/webhook-secret", post(manage_webhook_secret))
         .route("/bots/{bot_id}/reset", post(reset_bot))
@@ -416,11 +417,43 @@ async fn evaluate_bot(
     Path(bot_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let uid = user["id"].as_str().unwrap_or("");
-    let bot = bots::get(&state, uid, &bot_id)?;
+    let mut bot = bots::get(&state, uid, &bot_id)?;
     need_toss(&state, uid)?;
-    let market = bot["market"].as_str().unwrap_or("KR");
-    let td = scheduler::target_date(&state, uid, market, Utc::now()).await?;
+    let market = bot["market"].as_str().unwrap_or("KR").to_string();
+    let td = scheduler::target_date(&state, uid, &market, Utc::now()).await?;
+    if executor::is_multi_daytrade(&bot) {
+        let mut ev = multi_daytrade::preview_mut(&state, &mut bot, &td, false).await?;
+        let fresh = bots::get(&state, uid, &bot_id).unwrap_or(bot);
+        if let Some(obj) = ev.as_object_mut() {
+            obj.insert("bot".to_string(), bots::public(&fresh));
+        }
+        return Ok(Json(ev));
+    }
     Ok(Json(executor::preview(&state, &bot, &td).await?))
+}
+
+async fn refresh_bot_candidates(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(bot_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let uid = user["id"].as_str().unwrap_or("");
+    let mut bot = bots::get(&state, uid, &bot_id)?;
+    if !executor::is_multi_daytrade(&bot) {
+        return Err(ApiError::bad_request(
+            "multi_daytrade_only",
+            "후보 종목 재추출은 멀티 종목 단타 봇에서만 사용할 수 있습니다",
+        ));
+    }
+    need_toss(&state, uid)?;
+    let market = bot["market"].as_str().unwrap_or("KR").to_string();
+    let td = scheduler::target_date(&state, uid, &market, Utc::now()).await?;
+    let ev = multi_daytrade::preview_mut(&state, &mut bot, &td, true).await?;
+    let fresh = bots::get(&state, uid, &bot_id).unwrap_or(bot);
+    Ok(Json(json!({
+        "bot": bots::public(&fresh),
+        "evaluation": ev,
+    })))
 }
 
 async fn run_bot_now(

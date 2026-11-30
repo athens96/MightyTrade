@@ -7,6 +7,7 @@ export type BotCategory = 'swing' | 'daytrade' | 'rebalance' | 'rotation' | 'dca
 export type RotationCadence = 'weekly' | 'biweekly' | 'monthly'
 export type DcaCadence = 'daily' | 'weekly' | 'biweekly' | 'monthly'
 export type ScalpSource = 'kiwoom_condition' | 'watchlist' | 'extractor'
+export type ExtractMode = 'daily' | 'once' | 'intraday'
 
 export interface ExtractorMeta {
   id: string
@@ -179,6 +180,11 @@ export interface Bot {
   webhook_secret_hint?: string
   source?: ScalpSource
   extractor?: string
+  extract_mode?: ExtractMode
+  locked_symbols?: string[]
+  locked_at?: string | null
+  daily_locked_date?: string | null
+  daily_locked_symbols?: string[]
   use_noise_k?: boolean
   scan_limit?: number
   condition_seq?: string
@@ -250,6 +256,11 @@ export interface Evaluation {
   last: number
   current_weights?: Record<string, number>
   target_weights?: Record<string, number>
+  extract_mode?: ExtractMode
+  locked_symbols?: string[]
+  daily_locked_date?: string | null
+  daily_locked_symbols?: string[]
+  bot?: Bot
   candidates?: ScalpCandidate[]
   orders: { side: string; kind: string; symbol?: string; text: string }[]
   planned_orders?: { side: string; kind: string; symbol?: string; text: string }[]
@@ -280,6 +291,11 @@ export interface BotInput {
   webhook_secret_hint?: string
   source?: ScalpSource
   extractor?: string
+  extract_mode?: ExtractMode
+  locked_symbols?: string[]
+  locked_at?: string | null
+  daily_locked_date?: string | null
+  daily_locked_symbols?: string[]
   use_noise_k?: boolean
   scan_limit?: number
   condition_seq?: string
@@ -420,6 +436,8 @@ export const autotradeApi = {
       json: { secret, action, reason: '화면 모의 신호 테스트' },
     }),
   evaluate: (id: string) => api<Evaluation>(`/autotrade/bots/${id}/evaluate`, { method: 'POST' }),
+  refreshCandidates: (id: string) =>
+    api<{ bot: Bot; evaluation: Evaluation }>(`/autotrade/bots/${id}/refresh-candidates`, { method: 'POST' }),
   run: (id: string) => api<{ result: unknown; bot: Bot }>(`/autotrade/bots/${id}/run`, { method: 'POST' }),
   reset: (id: string) => api<{ bot: Bot }>(`/autotrade/bots/${id}/reset`, { method: 'POST' }),
 }

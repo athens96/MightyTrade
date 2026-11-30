@@ -2,6 +2,20 @@
 
 이 프로젝트의 주요 변경 사항은 [Semantic Versioning](https://semver.org/lang/ko/) 규칙에 따라 기록됩니다.
 
+## [0.6.2] - 2026-12-01
+
+### Added
+- **래리 윌리엄스 멀티 변동성 돌파 후보 종목 갱신 방식 선택 — 매일 새로 추출 vs 처음 추출 종목 유지 (`MT-31`)**:
+  - **후보 종목 갱신 방식 (`extract_mode`: `daily` | `once` | `intraday`, `bots.rs`, `multi_daytrade.rs`, `semi.rs`)**:
+    - `📅 매일 새로 추출 (daily)`: 매 거래일 최초 실행 시 1회 자동 추출(`daily_locked_date`, `daily_locked_symbols`)해 당일 장중엔 흔들림 없이 감시하고 다음 거래일에 자동 갱신(변동성 돌파 기본값).
+    - `📌 처음 추출한 종목으로 계속 유지 (once)`: 최초 추출한 종목 리스트(`locked_symbols`, `locked_at`)를 봇에 영구 고정해 직접 변경·재추출하기 전까지 매일 같은 종목들로 꾸준히 운용(모의→반자동→실거래 전환 시에도 유지).
+    - `🔄 장중 실시간 재추출 (intraday)`: 장중 거래량·급등 변화에 맞춰 매 스캔마다 후보군 실시간 교체.
+  - **수동 후보 재추출 API (`POST /api/autotrade/bots/{bot_id}/refresh-candidates`, `routes.rs`)**:
+    - `once`·`daily` 모드 봇에서 사용자가 원할 때 언제든 최신 기준으로 후보 종목을 다시 추출해 갱신 가능.
+  - **프론트엔드 UI (`BotForm.tsx`, `AutoTradePage.tsx`, `autotrade.ts`, `styles.css`)**:
+    - 단타봇 생성 창의 래리 윌리엄스 추천 세팅 카드를 **`📅 매일 새로 추출로 적용`** / **`📌 처음 추출 종목 유지로 적용`** 2종 선택 버튼으로 개편하고, 고정 모드 선택 시 즉시 추출 종목 칩 미리보기·개별 제외·재추출 지원.
+    - 봇 상세 화면에 현재 갱신 방식 배지, 고정/당일 추출 종목 목록, **`🔄 후보 종목 다시 추출`** 버튼 추가.
+
 ## [0.6.1] - 2026-12-01
 
 ### Added & Improved

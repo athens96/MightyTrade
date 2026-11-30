@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { autotradeApi, PREFILL_KEY, type AutotradeOverview, type Bot, type BotCategory, type BotEvent, type BotInput, type BotMode, type Evaluation, type ExtractorMeta } from '../api/autotrade'
+import { autotradeApi, PREFILL_KEY, type AutotradeOverview, type Bot, type BotCategory, type BotEvent, type BotInput, type BotMode, type Evaluation, type ExtractMode, type ExtractorMeta } from '../api/autotrade'
 import { ApiError } from '../api/client'
 import { marketApi, type MarketRegime } from '../api/market'
 import { quantApi, type PortfolioModelMeta, type StrategyMeta } from '../api/quant'
@@ -24,6 +24,11 @@ import {
 const CAT_LABEL: Record<BotCategory, string> = { swing: '스윙', daytrade: '단타', scalp: '스캘핑', rebalance: '리밸런싱', rotation: '순환매', dca: '적립식', webhook: '웹훅' }
 const MODE_LABEL: Record<BotMode, string> = { paper: '모의', semi: '승인 후 주문', live: '실거래' }
 const REBAL_LABEL: Record<string, string> = { daily: '매일', weekly: '매주', biweekly: '격주(2주)', monthly: '매월 초', quarterly: '분기 초', yearly: '매년 초', drift: '비중 편차 이탈' }
+const EXTRACT_MODE_LABEL: Record<ExtractMode, string> = {
+  daily: '📅 매일 새로 추출',
+  once: '📌 처음 추출 종목 유지',
+  intraday: '🔄 장중 실시간 재추출',
+}
 
 const money = (b: Bot, v: number | null | undefined) =>
   v == null ? '-' : `${priceFormatter(b.market)(v)}${b.market === 'KR' ? '원' : ' USD'}`
@@ -227,6 +232,13 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
                 : <> · 고정 K={bot.params?.k ?? 0.5}</>
             )}
             {' '}· 추출 로직: <b>{extMeta ? `${extMeta.badge} ${extMeta.name}` : bot.extractor ?? '거래량 폭발'}</b>
+            {bot.extractor !== 'custom_list' && (
+              <>
+                {' '}· <b>{EXTRACT_MODE_LABEL[bot.extract_mode ?? (bot.strategy === 'vol_breakout' ? 'daily' : 'intraday')]}</b>
+                {bot.extract_mode === 'once' && bot.locked_symbols?.length ? ` (${bot.locked_symbols.length}종목 고정)` : ''}
+                {bot.extract_mode === 'daily' && bot.daily_locked_date ? ` (${bot.daily_locked_date} 추출)` : ''}
+              </>
+            )}
             {bot.extractor === 'custom_list' && bot.custom_symbols?.length ? ` (${bot.custom_symbols.join(', ')})` : ''}
             {bot.extractor === 'kiwoom_condition' ? ` (#${bot.condition_seq}${bot.condition_name ? ` ${bot.condition_name}` : ''})` : ''}
             {extMeta?.uses_universe && bot.universe ? ` · 후보군 ${bot.universe}` : ''}
@@ -528,7 +540,11 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
         <button
           disabled={!!busy}
           title="실제 주문은 절대 보내지 않고, 최신 시세 기준으로 매수·매도·리밸런싱 신호가 떴는지만 안전하게 확인합니다"
-          onClick={() => act('eval', async () => setEvaluation(await autotradeApi.evaluate(bot.id)))}
+          onClick={() => act('eval', async () => {
+            const ev = await autotradeApi.evaluate(bot.id)
+            setEvaluation(ev)
+            return ev.bot ? { bot: ev.bot } : undefined
+          })}
         >
           {busy === 'eval' ? '점검 중…' : '지금 점검 (주문 없음)'}
         </button>
@@ -610,6 +626,9 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
       {isMultiDt && (() => {
         const cands = evaluation?.candidates ?? s.last_candidates ?? []
         const isVolBreakout = bot.strategy === 'vol_breakout'
+        const effExtMode: ExtractMode = bot.extract_mode ?? (isVolBreakout ? 'daily' : 'intraday')
+        const activeLocked = effExtMode === 'once' ? (bot.locked_symbols ?? []) : effExtMode === 'daily' ? (bot.daily_locked_symbols ?? []) : []
+        const showRefreshBtn = bot.extractor !== 'custom_list' && (effExtMode === 'once' || effExtMode === 'daily')
         return (
           <>
             <div className="account-head" style={{ marginTop: 4 }}>
@@ -624,16 +643,71 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
                 </span>
               )}
               <div className="spacer" />
+              {showRefreshBtn && (
+                <button
+                  type="button"
+                  className="small"
+                  disabled={!!busy}
+                  title={
+                    effExtMode === 'once'
+                      ? '고정해 둔 후보 종목을 지금 최신 기준으로 새로 추출해 교체합니다 (이미 보유 중인 종목은 유지)'
+                      : '오늘 추출된 후보 종목을 지금 최신 기준으로 다시 추출해 갱신합니다 (주문 없음)'
+                  }
+                  onClick={() => act('refresh', async () => {
+                    const r = await autotradeApi.refreshCandidates(bot.id)
+                    setEvaluation(r.evaluation)
+                    return { bot: r.bot }
+                  })}
+                >
+                  {busy === 'refresh' ? '재추출 중…' : '🔄 후보 종목 다시 추출'}
+                </button>
+              )}
               <button
                 type="button"
                 className="small"
                 disabled={!!busy}
-                title="추출 로직으로 최신 후보 종목을 다시 뽑고 각 종목의 단타 전략 진입 신호를 즉시 점검합니다 (주문 없음)"
-                onClick={() => act('eval', async () => setEvaluation(await autotradeApi.evaluate(bot.id)))}
+                title="현재 설정된 후보 종목의 최신 시세와 전략 진입 신호를 즉시 점검합니다 (주문 없음)"
+                onClick={() => act('eval', async () => {
+                  const ev = await autotradeApi.evaluate(bot.id)
+                  setEvaluation(ev)
+                  return ev.bot ? { bot: ev.bot } : undefined
+                })}
               >
-                {busy === 'eval' ? '추출·점검 중…' : '🔍 지금 추출·신호 점검'}
+                {busy === 'eval' ? '점검 중…' : '🔍 지금 신호 점검'}
               </button>
             </div>
+            {bot.extractor !== 'custom_list' && (effExtMode === 'once' || effExtMode === 'daily') && (
+              <div className="locked-symbols-bar" style={{ marginBottom: 8 }}>
+                <div className="small">
+                  <b>{EXTRACT_MODE_LABEL[effExtMode]}</b>
+                  {effExtMode === 'once' ? (
+                    <span className="muted">
+                      {activeLocked.length > 0
+                        ? ` · 고정 종목 ${activeLocked.length}개${bot.locked_at ? ` (${new Date(bot.locked_at).toLocaleDateString('ko-KR')} 고정)` : ''} — 직접 다시 추출하기 전까지 이 종목들로만 계속 운용합니다`
+                        : ' · 아직 고정된 종목이 없습니다. [🔍 지금 신호 점검] 또는 첫 실행 시 자동으로 추출해 고정됩니다.'}
+                    </span>
+                  ) : (
+                    <span className="muted">
+                      {activeLocked.length > 0 && bot.daily_locked_date
+                        ? ` · ${bot.daily_locked_date} 추출 완료 (${activeLocked.length}종목) — 오늘은 이 종목으로 감시하고 내일 새로 추출합니다`
+                        : ' · 매일 첫 점검·실행 시 하루 1회 새 후보군을 자동 추출해 당일 동안 감시합니다.'}
+                    </span>
+                  )}
+                </div>
+                {activeLocked.length > 0 && (
+                  <div className="locked-chips">
+                    {activeLocked.map((sym) => {
+                      const hit = cands.find((x) => x.symbol === sym)
+                      return (
+                        <span key={sym} className="locked-chip">
+                          {hit && hit.name !== sym ? `${hit.name} (${sym})` : sym}
+                        </span>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
             {cands.length > 0 ? (
               <div className="trades-wrap">
                 {isVolBreakout ? (

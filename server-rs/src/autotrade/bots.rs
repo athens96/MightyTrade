@@ -4,6 +4,7 @@ use chrono::Utc;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 use crate::autotrade::{dca, extractors, multi_daytrade, notifier, protections, rotation, scalp, semi, webhook};
@@ -558,6 +559,92 @@ pub fn validate(state: &AppState, body: &Value, existing: Option<&Value>) -> Api
             .get("use_noise_k")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let default_extract_mode = if spec.id == "vol_breakout" {
+            "daily"
+        } else {
+            "intraday"
+        };
+        let extract_mode = src
+            .get("extract_mode")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_extract_mode);
+        if !matches!(extract_mode, "daily" | "once" | "intraday") {
+            return Err(ApiError::bad_request(
+                "invalid_extract_mode",
+                "후보 종목 갱신 방식은 daily(매일 새로 추출) · once(처음 추출 종목 유지) · intraday(장중 실시간) 중 하나여야 합니다",
+            ));
+        }
+
+        let parse_sym_list = |v: Option<&Value>| -> Vec<String> {
+            let raw: Vec<String> = match v {
+                Some(Value::String(s)) => SPLIT_RE
+                    .split(s)
+                    .map(|x| x.trim().to_uppercase())
+                    .filter(|x| !x.is_empty())
+                    .collect(),
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .map(|x| x.trim().to_uppercase())
+                    .filter(|x| !x.is_empty())
+                    .collect(),
+                _ => vec![],
+            };
+            let mut seen = HashSet::new();
+            raw.into_iter()
+                .filter(|s| seen.insert(s.clone()))
+                .take(20)
+                .collect()
+        };
+
+        let source_changed = existing.is_some_and(|ex| {
+            ex.get("market").and_then(|v| v.as_str()) != Some(m)
+                || ex.get("extractor").and_then(|v| v.as_str()) != Some(extractor_id)
+                || ex.get("universe").and_then(|v| v.as_str()) != Some(universe)
+                || ex.get("condition_seq").and_then(|v| v.as_str()).unwrap_or("") != condition_seq.as_str()
+        });
+        let explicit_locked = body.get("locked_symbols").is_some();
+        let locked_symbols: Vec<String> = if source_changed && !explicit_locked {
+            vec![]
+        } else {
+            parse_sym_list(src.get("locked_symbols"))
+        };
+        for sym in &locked_symbols {
+            if !market.validate_symbol(sym) {
+                return Err(ApiError::bad_request(
+                    "invalid_symbol",
+                    format!("{sym}: 고정 후보 종목 코드가 선택한 시장({m}) 형식과 맞지 않습니다"),
+                ));
+            }
+        }
+        let prev_locked: Vec<String> = existing
+            .map(|ex| parse_sym_list(ex.get("locked_symbols")))
+            .unwrap_or_default();
+        let locked_at: Value = if locked_symbols.is_empty() {
+            Value::Null
+        } else if locked_symbols == prev_locked {
+            existing
+                .and_then(|ex| ex.get("locked_at"))
+                .filter(|v| v.is_string())
+                .cloned()
+                .unwrap_or_else(|| json!(now_iso()))
+        } else {
+            json!(now_iso())
+        };
+        let (daily_locked_date, daily_locked_symbols): (Value, Vec<String>) = if source_changed {
+            (Value::Null, vec![])
+        } else {
+            (
+                existing
+                    .and_then(|ex| ex.get("daily_locked_date"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                existing
+                    .map(|ex| parse_sym_list(ex.get("daily_locked_symbols")))
+                    .unwrap_or_default(),
+            )
+        };
 
         let sym_label = if extractor_id == "custom_list" {
             custom_syms.join(",")
@@ -586,6 +673,11 @@ pub fn validate(state: &AppState, body: &Value, existing: Option<&Value>) -> Api
             "strategy": spec.id,
             "params": params,
             "use_noise_k": use_noise_k,
+            "extract_mode": extract_mode,
+            "locked_symbols": locked_symbols,
+            "locked_at": locked_at,
+            "daily_locked_date": daily_locked_date,
+            "daily_locked_symbols": daily_locked_symbols,
             "extractor": extractor_id,
             "universe": universe,
             "custom_symbols": custom_syms,

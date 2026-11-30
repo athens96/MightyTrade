@@ -714,6 +714,7 @@ async fn autotrade_all_6_bot_categories_protections_semi_webhook_killswitch() {
         .await;
     assert_eq!(st, StatusCode::OK, "create vol_breakout multi_daytrade failed: {b_mdt_vb}");
     assert_eq!(b_mdt_vb["bot"]["use_noise_k"], true);
+    assert_eq!(b_mdt_vb["bot"]["extract_mode"], "daily");
     let mdt_vb_id = b_mdt_vb["bot"]["id"].as_str().unwrap().to_string();
 
     let (st, vb_eval) = c
@@ -722,6 +723,14 @@ async fn autotrade_all_6_bot_categories_protections_semi_webhook_killswitch() {
     assert_eq!(st, StatusCode::OK, "evaluate vol_breakout multi_daytrade failed: {vb_eval}");
     let vb_cands = vb_eval["candidates"].as_array().unwrap();
     assert!(!vb_cands.is_empty());
+    assert!(
+        vb_eval["daily_locked_date"].as_str().is_some(),
+        "daily mode should lock date on first evaluate: {vb_eval}"
+    );
+    assert!(
+        !vb_eval["daily_locked_symbols"].as_array().unwrap().is_empty(),
+        "daily mode should persist daily_locked_symbols"
+    );
     let first_vb = &vb_cands[0];
     assert!(first_vb["today_open"].as_f64().unwrap_or(0.0) > 0.0, "today_open missing: {first_vb}");
     assert!(first_vb["trigger_price"].as_f64().unwrap_or(0.0) > 0.0, "trigger_price missing: {first_vb}");
@@ -747,8 +756,68 @@ async fn autotrade_all_6_bot_categories_protections_semi_webhook_killswitch() {
     let fixed_k = vb_eval_fixed["candidates"][0]["applied_k"].as_f64().unwrap_or(0.0);
     assert!((fixed_k - 0.5).abs() < 1e-6, "expected fixed k=0.5, got {fixed_k}");
 
-    // Overview cleanly accounts for all 10 bots (6 prior + 3 multi_daytrade + 1 extractor scalp)
+    // MT-31: `extract_mode: "once"` keeps initially locked symbols until manual refresh-candidates
+    let (st, b_mdt_once) = c
+        .req(
+            "POST",
+            "/api/autotrade/bots",
+            Some(json!({
+                "kind": "multi_daytrade",
+                "market": "KR",
+                "strategy": "vol_breakout",
+                "use_noise_k": true,
+                "extract_mode": "once",
+                "locked_symbols": ["005930", "000660"],
+                "extractor": "larry_low_noise",
+                "universe": "kr_all_150",
+                "scan_limit": 5,
+                "max_positions": 2,
+                "capital": 4000000
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "create once-locked vol_breakout failed: {b_mdt_once}");
+    assert_eq!(b_mdt_once["bot"]["extract_mode"], "once");
+    assert_eq!(b_mdt_once["bot"]["locked_symbols"], json!(["005930", "000660"]));
+    assert!(b_mdt_once["bot"]["locked_at"].as_str().is_some());
+    let mdt_once_id = b_mdt_once["bot"]["id"].as_str().unwrap().to_string();
+
+    let (st, once_eval) = c
+        .req("POST", &format!("/api/autotrade/bots/{mdt_once_id}/evaluate"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let once_syms: Vec<&str> = once_eval["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["symbol"].as_str())
+        .collect();
+    assert_eq!(once_syms.len(), 2, "once mode must strictly use the 2 locked symbols: {once_syms:?}");
+    assert!(once_syms.contains(&"005930") && once_syms.contains(&"000660"));
+
+    // Manual refresh-candidates re-extracts fresh top-5 and overwrites locked_symbols
+    let (st, once_ref) = c
+        .req("POST", &format!("/api/autotrade/bots/{mdt_once_id}/refresh-candidates"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "refresh-candidates failed: {once_ref}");
+    assert!(once_ref["bot"]["locked_symbols"].as_array().unwrap().len() >= 3);
+    assert_eq!(
+        once_ref["evaluation"]["candidates"].as_array().unwrap().len(),
+        once_ref["bot"]["locked_symbols"].as_array().unwrap().len()
+    );
+
+    // Invalid extract_mode is cleanly rejected
+    let (st, _) = c
+        .req(
+            "PUT",
+            &format!("/api/autotrade/bots/{mdt_once_id}"),
+            Some(json!({ "extract_mode": "invalid_mode" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Overview cleanly accounts for all 11 bots (6 prior + 4 multi_daytrade + 1 extractor scalp)
     let (st, ov2) = c.req("GET", "/api/autotrade/overview", None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(ov2["total_bots"], 10);
+    assert_eq!(ov2["total_bots"], 11);
 }
