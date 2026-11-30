@@ -759,6 +759,10 @@ pub fn all_enabled(state: &AppState) -> Vec<Value> {
     })
 }
 
+pub fn is_real_mode(mode: &str) -> bool {
+    matches!(mode, "live" | "semi")
+}
+
 pub fn state_key(mode: &str) -> &'static str {
     if mode == "paper" {
         "paper"
@@ -770,6 +774,71 @@ pub fn state_key(mode: &str) -> &'static str {
 pub fn state(bot: &Value) -> &Value {
     let m = bot.get("mode").and_then(|v| v.as_str()).unwrap_or("paper");
     &bot["state"][state_key(m)]
+}
+
+/// Computes `(current_equity, invested_market_value)` for a bot's `paper` or `live` ledger.
+/// Single source of truth shared across `bots::public`, `analytics`, and `notifier`.
+pub fn state_equity_and_invested(bot: &Value, ledger: &str) -> (f64, f64) {
+    let st = &bot["state"][ledger];
+    let cap = bot["capital"].as_f64().unwrap_or(0.0);
+    let kind = bot_kind(bot);
+    if matches!(kind, "rebalance" | "rotation" | "scalp") {
+        let positions = st.get("positions").and_then(|v| v.as_object());
+        let last_prices = st.get("last_prices").and_then(|v| v.as_object());
+        let mut pos_val = 0.0;
+        let mut unrealized = 0.0;
+        if let Some(m) = positions {
+            for (sym, p) in m {
+                let q = p.get("qty").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let ep = p.get("entry_price").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let px = last_prices
+                    .and_then(|lp| lp.get(sym))
+                    .and_then(|v| v.as_f64())
+                    .filter(|&x| x > 0.0)
+                    .unwrap_or(ep);
+                pos_val += q * px;
+                if q > 0.0 && ep > 0.0 {
+                    unrealized += q * (px - ep);
+                }
+            }
+        }
+        let eq = if ledger == "paper" {
+            st.get("cash").and_then(|v| v.as_f64()).unwrap_or(cap) + pos_val
+        } else {
+            st.get("equity")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.last())
+                .and_then(|e| e.get("value"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or_else(|| {
+                    cap + st.get("realized").and_then(|v| v.as_f64()).unwrap_or(0.0) + unrealized
+                })
+        };
+        return (eq, pos_val);
+    }
+
+    let pos = &st["position"];
+    let qty = pos.get("qty").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let ep = pos.get("entry_price").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let px = st
+        .get("last_price")
+        .and_then(|v| v.as_f64())
+        .filter(|&x| x > 0.0)
+        .unwrap_or(ep);
+    let pos_val = qty * px;
+    let eq = if ledger == "paper" {
+        st.get("cash").and_then(|v| v.as_f64()).unwrap_or(cap) + pos_val
+    } else {
+        st.get("equity")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.last())
+            .and_then(|e| e.get("value"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or_else(|| {
+                cap + st.get("realized").and_then(|v| v.as_f64()).unwrap_or(0.0) + qty * (px - ep)
+            })
+    };
+    (eq, pos_val)
 }
 
 pub fn record_live_slippage(
@@ -900,7 +969,16 @@ pub fn public(bot: &Value) -> Value {
 
     let st = state(bot);
     let pending_app = semi::active_proposal(st, None);
-    let is_paper = bot.get("mode").and_then(|v| v.as_str()) == Some("paper");
+    let mode = bot.get("mode").and_then(|v| v.as_str()).unwrap_or("paper");
+    let is_paper = mode == "paper";
+    let cap = bot.get("capital").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let (eq_now, inv_now) = state_equity_and_invested(bot, state_key(mode));
+    let round2 = |v: f64| (v * 100.0).round() / 100.0;
+
+    out.insert(
+        "funding".to_string(),
+        json!(if is_paper { "virtual" } else { "real" }),
+    );
 
     if matches!(kind, "rebalance" | "rotation" | "scalp") {
         let positions = st.get("positions").cloned().unwrap_or_else(|| json!({}));
@@ -937,6 +1015,9 @@ pub fn public(bot: &Value) -> Value {
             "equity": tail_slice(st.get("equity"), 400),
             "tripped": st.get("tripped").cloned().unwrap_or(Value::Null),
             "cooldown_until": st.get("cooldown_until").cloned().unwrap_or(Value::Null),
+            "equity_now": round2(eq_now),
+            "invested_now": round2(inv_now),
+            "pnl_now": round2(eq_now - cap),
         });
         if is_paper {
             let cash = st.get("cash").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -964,6 +1045,9 @@ pub fn public(bot: &Value) -> Value {
         "equity": tail_slice(st.get("equity"), 400),
         "tripped": st.get("tripped").cloned().unwrap_or(Value::Null),
         "cooldown_until": st.get("cooldown_until").cloned().unwrap_or(Value::Null),
+        "equity_now": round2(eq_now),
+        "invested_now": round2(inv_now),
+        "pnl_now": round2(eq_now - cap),
     });
     if kind == "dca" {
         st_out["dca_stats"] = dca::public_dca_stats(st);

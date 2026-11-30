@@ -53,6 +53,7 @@ export interface BotRebalanceLog {
 }
 
 export type BotMode = 'paper' | 'semi' | 'live'
+export type BotFunding = 'real' | 'virtual'
 
 export interface PendingApprovalOrder {
   symbol: string
@@ -126,6 +127,7 @@ export interface Bot {
   market_timing?: MarketTimingRules
   capital: number
   mode: BotMode
+  funding?: BotFunding
   enabled: boolean
   created_at: string
   updated_at: string
@@ -150,6 +152,8 @@ export interface Bot {
     dca_stats?: DcaStats
     cash?: number
     equity_now?: number
+    invested_now?: number
+    pnl_now?: number
   }
 }
 
@@ -234,9 +238,15 @@ export interface LedgerMarketSummary {
 export interface LedgerGroupSummary {
   bots: number
   enabled: number
+  live_bots?: number
+  semi_bots?: number
+  paper_bots?: number
+  pending_approvals?: number
+  tripped?: number
   capital_krw: number
   equity_krw: number
   invested_krw: number
+  cash_krw?: number
   pnl_krw: number
   return_pct: number
   kr_share_pct: number

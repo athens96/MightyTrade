@@ -119,41 +119,35 @@ pub async fn build_daily_briefing_text(
 
     let unit = if market == "KR" { "원" } else { "USD" };
     let m_label = if market == "KR" { "국내(KRX)" } else { "미국(US)" };
-    let mut lines = vec![format!(
-        "📅 {session_date} {m_label} 장 마감 일일 브리핑 (가동 봇 {}개)",
-        enabled_bots.len()
-    )];
-    let mut total_cap = 0.0;
-    let mut total_eq = 0.0;
+    let fmt_diff = |diff: f64| -> String {
+        if market == "KR" {
+            format!("{diff:+.0}{unit}")
+        } else {
+            format!("{diff:+.2} {unit}")
+        }
+    };
+
+    let mut real_cap = 0.0;
+    let mut real_eq = 0.0;
+    let mut real_lines: Vec<String> = Vec::new();
+    let mut paper_cap = 0.0;
+    let mut paper_eq = 0.0;
+    let mut paper_lines: Vec<String> = Vec::new();
 
     for b in &enabled_bots {
         let pub_b = bots::public(b);
         let st = &pub_b["state"];
         let cap = b["capital"].as_f64().unwrap_or(0.0);
         let mode = b["mode"].as_str().unwrap_or("paper");
-        let eq_val = if mode == "paper" {
-            st.get("equity_now").and_then(|v| v.as_f64())
-        } else {
-            None
-        }
-        .or_else(|| {
-            st.get("equity")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.last())
-                .and_then(|e| e.get("value"))
-                .and_then(|v| v.as_f64())
-        })
-        .unwrap_or(cap);
+        let (eq_val, _) = bots::state_equity_and_invested(b, bots::state_key(mode));
         let pnl_pct = if cap > 0.0 {
             (eq_val / cap - 1.0) * 100.0
         } else {
             0.0
         };
-        total_cap += cap;
-        total_eq += eq_val;
 
         let kind = pub_b["kind"].as_str().unwrap_or("single");
-        let held_desc = if kind == "rebalance" || kind == "rotation" {
+        let held_desc = if matches!(kind, "rebalance" | "rotation" | "scalp") {
             let cnt = st
                 .get("positions")
                 .and_then(|v| v.as_object())
@@ -191,25 +185,53 @@ pub async fn build_daily_briefing_text(
             }
         }
         let mode_str = match mode {
-            "paper" => "모의",
-            "semi" => "반자동",
-            _ => "실거래",
+            "paper" => "가상·모의",
+            "semi" => "실제·반자동",
+            _ => "실제·실거래",
         };
         let bname = b["name"].as_str().unwrap_or("");
-        lines.push(format!(
-            "• [{mode_str}] {bname}: {pnl_pct:+.2}% ({held_desc}){next_hint}"
-        ));
+        let row = format!("• [{mode_str}] {bname}: {pnl_pct:+.2}% ({held_desc}){next_hint}");
+        if bots::is_real_mode(mode) {
+            real_cap += cap;
+            real_eq += eq_val;
+            real_lines.push(row);
+        } else {
+            paper_cap += cap;
+            paper_eq += eq_val;
+            paper_lines.push(row);
+        }
     }
 
-    if total_cap > 0.0 {
-        let tot_pct = (total_eq / total_cap - 1.0) * 100.0;
-        let diff = total_eq - total_cap;
-        let fmt_diff = if market == "KR" {
-            format!("{diff:+.0}{unit}")
+    let mut lines = vec![format!(
+        "📅 {session_date} {m_label} 장 마감 일일 브리핑 (실제 {}개 · 가상 {}개)",
+        real_lines.len(),
+        paper_lines.len()
+    )];
+    if !real_lines.is_empty() {
+        let pct = if real_cap > 0.0 {
+            (real_eq / real_cap - 1.0) * 100.0
         } else {
-            format!("{diff:+.2} {unit}")
+            0.0
         };
-        lines.insert(1, format!("합산 성과: {fmt_diff} ({tot_pct:+.2}%)"));
+        lines.push(format!(
+            "💰 실제 자금 (실거래·반자동 {}개): {} ({pct:+.2}%)",
+            real_lines.len(),
+            fmt_diff(real_eq - real_cap)
+        ));
+        lines.extend(real_lines);
+    }
+    if !paper_lines.is_empty() {
+        let pct = if paper_cap > 0.0 {
+            (paper_eq / paper_cap - 1.0) * 100.0
+        } else {
+            0.0
+        };
+        lines.push(format!(
+            "🧪 가상 자금 (모의 {}개): {} ({pct:+.2}%)",
+            paper_lines.len(),
+            fmt_diff(paper_eq - paper_cap)
+        ));
+        lines.extend(paper_lines);
     }
     Some(lines.join("\n"))
 }

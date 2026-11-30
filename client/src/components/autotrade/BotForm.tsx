@@ -737,8 +737,17 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
             </>
           )}
 
-          <label title="이 봇 하나에 맡길 최대 운용 금액입니다 (계좌 전체 현금이 아니라 이 한도 안에서만 주문 수량을 계산합니다)">
-            <span>운용 자금 ({market === 'KR' ? '원' : 'USD'}) <span className="muted small">· 이 봇의 최대 자금</span></span>
+          <label title={bot ? (bot.mode === 'paper' ? '모의투자에서 이 봇에 배정할 가상 원금입니다 (실제 계좌와 무관)' : '이 봇 하나에 맡길 실제 계좌 최대 운용 금액입니다 (이 한도 안에서만 주문 수량을 계산합니다)') : '이 봇 하나에 맡길 최대 운용 금액입니다. 새로 만든 봇은 안전한 가상 금액(모의 모드)으로 시작합니다.'}>
+            <span>
+              {bot
+                ? bot.mode === 'paper'
+                  ? `🧪 가상 운용 자금 (${market === 'KR' ? '원' : 'USD'})`
+                  : `💰 실제 운용 자금 (${market === 'KR' ? '원' : 'USD'})`
+                : `운용 자금 (${market === 'KR' ? '원' : 'USD'})`}{' '}
+              <span className="muted small">
+                {bot ? (bot.mode === 'paper' ? '· 모의 원금' : '· 실제 계좌 한도') : '· 처음엔 가상(모의)으로 시작'}
+              </span>
+            </span>
             <input
               type="number"
               min={1}

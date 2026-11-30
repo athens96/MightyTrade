@@ -11,6 +11,15 @@ import { FeatureGuideBox, StrategyGuideBox } from '../components/GuideBox'
 import UnlockBar from '../components/trading/UnlockBar'
 import { investingUrl } from '../lib/externalLinks'
 import { FEATURE_GUIDES } from '../lib/featureGuides'
+import {
+  filterByFunding,
+  isRealMode,
+  MODE_DETAIL_LABEL,
+  MODE_SHORT_LABEL,
+  splitByFunding,
+  summarizeFundingCapital,
+  type FundingFilter,
+} from '../lib/botFunding'
 
 const CAT_LABEL: Record<BotCategory, string> = { swing: '스윙', daytrade: '단타', scalp: '스캘핑', rebalance: '리밸런싱', rotation: '순환매', dca: '적립식', webhook: '웹훅' }
 const MODE_LABEL: Record<BotMode, string> = { paper: '모의', semi: '승인 후 주문', live: '실거래' }
@@ -21,9 +30,23 @@ const money = (b: Bot, v: number | null | undefined) =>
 const pct = (v: number | null | undefined) => (v == null ? '-' : `${v > 0 ? '+' : ''}${v.toFixed(2)}%`)
 const cls = (v: number | null | undefined) => (!v ? '' : v > 0 ? 'up' : 'down')
 
+function botHasRun(b: Bot): boolean {
+  const s = b.state
+  return !!(
+    s.last_run_date ||
+    s.equity.length ||
+    s.trades.length ||
+    (s.rebalances?.length ?? 0) > 0 ||
+    s.position.qty > 0 ||
+    Object.values(s.positions ?? {}).some((p) => p.qty > 0)
+  )
+}
+
 function botPnl(b: Bot): number | null {
   const s = b.state
+  if (b.capital <= 0) return null
   if (b.mode === 'paper') return s.equity_now != null ? (s.equity_now / b.capital - 1) * 100 : null
+  if (s.equity_now != null && botHasRun(b)) return (s.equity_now / b.capital - 1) * 100
   const last = s.equity[s.equity.length - 1]
   return last ? (last.value / b.capital - 1) * 100 : null
 }
@@ -31,7 +54,11 @@ function botPnl(b: Bot): number | null {
 /** Equity over trading days (single series: the title names it). Hover shows the value. */
 function Sparkline({ points, bot }: { points: { date: string; value: number }[]; bot: Bot }) {
   const [hover, setHover] = useState<number | null>(null)
-  if (points.length < 2) return <p className="muted small">실행 기록이 쌓이면 자산 추이가 표시됩니다.</p>
+  const real = isRealMode(bot.mode)
+  const stroke = real ? '#f0883e' : '#4fc3f7'
+  if (points.length < 2) {
+    return <p className="muted small">실행 기록이 쌓이면 {real ? '실제' : '가상(모의)'} 자산 추이가 표시됩니다.</p>
+  }
   const W = 600, H = 120, P = 6
   const vals = points.map((p) => p.value)
   const lo = Math.min(...vals), hi = Math.max(...vals)
@@ -41,16 +68,18 @@ function Sparkline({ points, bot }: { points: { date: string; value: number }[];
   const h = hover ?? points.length - 1
   return (
     <div className="svg-chart">
-      <div className="small muted">자산 추이 · {points[h].date} <b className="plain">{money(bot, points[h].value)}</b></div>
-      <svg className="spark" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" role="img" aria-label="봇 자산 추이"
+      <div className="small muted">
+        {real ? '💰 실제 자산 추이' : '🧪 가상(모의) 자산 추이'} · {points[h].date} <b className="plain">{money(bot, points[h].value)}</b>
+      </div>
+      <svg className="spark" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" role="img" aria-label={real ? '봇 실제 자산 추이' : '봇 가상 자산 추이'}
            onMouseMove={(e) => {
              const r = (e.currentTarget as SVGSVGElement).getBoundingClientRect()
              setHover(Math.round((((e.clientX - r.left) / r.width) * W - P) / ((W - 2 * P) / (points.length - 1))))
            }}
            onMouseLeave={() => setHover(null)}>
         <line x1={P} x2={W - P} y1={y(bot.capital)} y2={y(bot.capital)} className="axis-zero" />
-        <path d={d} fill="none" stroke="#4fc3f7" strokeWidth={2} />
-        <circle cx={x(h)} cy={y(points[h].value)} r={4} fill="#4fc3f7" stroke="#111418" strokeWidth={2} />
+        <path d={d} fill="none" stroke={stroke} strokeWidth={2.2} strokeDasharray={real ? undefined : '5 3'} />
+        <circle cx={x(h)} cy={y(points[h].value)} r={4} fill={stroke} stroke="#111418" strokeWidth={2} />
       </svg>
     </div>
   )
@@ -123,12 +152,16 @@ function BotDetail({ bot, strategies, portfolioModels, onChanged, onDeleted }: {
           ? `장중 ${bot.timeframe} 봉 마감마다 실행 · 장 마감 10분 전 당일 강제 청산`
           : '매일 정규장 시작 1분 뒤 전날 종가 기준으로 판단·실행'
 
+  const real = isRealMode(bot.mode)
+  const eqNow = s.equity_now ?? (s.equity.length ? s.equity[s.equity.length - 1].value : bot.capital)
+  const pnlPct = botPnl(bot)
+
   return (
-    <section className="bot-detail">
+    <section className={`bot-detail ${real ? 'detail-real' : 'detail-virtual'}`}>
       <div className="account-head">
         <h3>{bot.name}</h3>
         <span className={`cat-badge ${bot.category}`}>{CAT_LABEL[bot.category]}{bot.timeframe !== '1d' ? ` · ${bot.timeframe}` : ''}</span>
-        <span className={`mode-badge ${bot.mode}`}>{MODE_LABEL[bot.mode]}</span>
+        <span className={`mode-badge ${bot.mode}`}>{MODE_SHORT_LABEL[bot.mode]}</span>
         <span className={`state-badge ${bot.enabled ? 'on' : ''}`}>{bot.enabled ? '켜짐' : '꺼짐'}</span>
         {s.pending_approval && <span className="match-badge" title="1클릭 승인을 기다리는 주문이 있습니다">✋ 승인 대기 ({s.pending_approval.orders.length}건)</span>}
         {s.tripped && <span className="warn-badge" title={s.tripped.reason}>🛑 보호 잠금</span>}
@@ -140,11 +173,40 @@ function BotDetail({ bot, strategies, portfolioModels, onChanged, onDeleted }: {
         <button
           onClick={() => act('toggle', () => (bot.enabled ? autotradeApi.disable(bot.id) : autotradeApi.enable(bot.id)))}
           disabled={!!busy}
-          title={bot.enabled ? '이 봇의 스케줄 자동 실행을 멈춥니다 (이미 보유 중인 주식은 그대로 유지)' : bot.mode === 'live' ? '주의: 켜면 정해진 스케줄마다 내 토스증권 계좌로 실제 자동 주문이 나갑니다' : '정해진 시각마다 가상 자금으로 모의 자동매매를 실행하도록 켭니다'}
+          title={
+            bot.enabled
+              ? '이 봇의 스케줄 자동 실행을 멈춥니다 (이미 보유 중인 주식은 그대로 유지)'
+              : bot.mode === 'live'
+                ? '주의: 켜면 정해진 스케줄마다 내 증권사 계좌로 실제 자동 주문이 나갑니다'
+                : bot.mode === 'semi'
+                  ? '켜면 정해진 시각마다 매매 신호를 점검하고 1클릭 승인 주문서를 준비합니다 (승인 시 실제 계좌 주문)'
+                  : '정해진 시각마다 가상 자금으로 모의 자동매매를 실행하도록 켭니다'
+          }
           className={bot.enabled ? '' : bot.mode === 'live' ? 'danger' : 'primary'}
         >
-          {bot.enabled ? '끄기' : bot.mode === 'live' ? '켜기 (실제 주문)' : '켜기'}
+          {bot.enabled ? '끄기' : bot.mode === 'live' ? '켜기 (실제 주문)' : bot.mode === 'semi' ? '켜기 (반자동)' : '켜기 (모의)'}
         </button>
+      </div>
+      <div className={`funding-banner ${bot.mode === 'live' ? 'real-live' : bot.mode === 'semi' ? 'real-semi' : 'virtual'}`}>
+        <div className="funding-banner-main">
+          <b>
+            {bot.mode === 'live'
+              ? '💰 실제 금액 · 실거래 (완전자동)'
+              : bot.mode === 'semi'
+                ? '💰 실제 금액 · 승인 후 주문 (반자동)'
+                : '🧪 가상 금액 · 모의투자 (실제 주문 없음)'}
+          </b>
+          <span className="small">
+            {bot.mode === 'live'
+              ? `배정 한도 ${money(bot, bot.capital)} 안에서 내 실제 증권사 계좌로 자동 주문이 실행됩니다.`
+              : bot.mode === 'semi'
+                ? `신호 발생 시 주문서를 준비하며, 내가 1클릭 승인할 때만 실제 계좌 자금(${money(bot, bot.capital)})으로 주문합니다.`
+                : `연습용 가상 원금 ${money(bot, bot.capital)}으로만 계산합니다. 내 실제 증권사 계좌 잔고에는 전혀 영향이 없습니다.`}
+          </span>
+        </div>
+        <span className="funding-banner-amt small">
+          {real ? '실제 원금' : '가상 원금'} <b>{money(bot, bot.capital)}</b>
+        </span>
       </div>
       <p className="muted small">
         {isScalp ? (
@@ -359,7 +421,7 @@ function BotDetail({ bot, strategies, portfolioModels, onChanged, onDeleted }: {
 
       <div className="stat-tiles">
         <div className="stat-tile">
-          <span className="muted small">보유</span>
+          <span className="muted small">{real ? '💰 실제 보유' : '🧪 가상 보유'}</span>
           {isRebal ? (
             <>
               <b>{heldSymbols ? `${heldSymbols}/${bot.assets?.length ?? bot.top_n ?? 0} 종목` : '미구성'}</b>
@@ -377,10 +439,17 @@ function BotDetail({ bot, strategies, portfolioModels, onChanged, onDeleted }: {
             </>
           )}
         </div>
-        <div className="stat-tile">
-          <span className="muted small">{bot.mode === 'paper' ? '모의 평가자산' : '봇 손익 (자금 대비)'}</span>
-          <b className={cls(botPnl(bot))}>{pct(botPnl(bot))}</b>
-          {bot.mode === 'paper' && <span className="small">{money(bot, s.equity_now)} · 현금 {money(bot, s.cash)}</span>}
+        <div className={`stat-tile ${real ? 'tile-real' : 'tile-virtual'}`}>
+          <span className="muted small">{real ? '💰 실제 평가자산 (자금 대비)' : '🧪 가상 평가자산 (모의)'}</span>
+          <b className={cls(pnlPct)}>{pct(pnlPct)}</b>
+          <span className="small">
+            {money(bot, eqNow)}
+            {bot.mode === 'paper'
+              ? ` · 현금 ${money(bot, s.cash)}`
+              : s.invested_now
+                ? ` · 투입 ${money(bot, s.invested_now)}`
+                : ` · 원금 ${money(bot, bot.capital)}`}
+          </span>
         </div>
         <div className="stat-tile">
           <span className="muted small">마지막 실행</span>
@@ -394,11 +463,7 @@ function BotDetail({ bot, strategies, portfolioModels, onChanged, onDeleted }: {
               <b>{(s.rebalances ?? []).length}회</b>
               <span className="small muted">{REBAL_LABEL[bot.rebalance ?? 'monthly']}</span>
             </>
-          ) : isWebhook ? (
-          <>
-            {bot.symbol} · <b>외부 신호 웹훅 봇 (TradingView 연동)</b> · 토큰 {bot.webhook_secret_hint ?? '설정됨'} · 운용 자금 {money(bot, bot.capital)} · 외부 웹훅 신호 수신 즉시 실행
-          </>
-        ) : isDca ? (
+          ) : isDca ? (
             <>
               <b>{s.dca_stats?.steps ?? 0}회 적립</b>
               <span className="small muted">
@@ -664,7 +729,7 @@ function BotDetail({ bot, strategies, portfolioModels, onChanged, onDeleted }: {
 
       {isRebal ? (
         <>
-          <h4>리밸런싱 기록 ({bot.mode === 'paper' ? '모의' : '실거래'})</h4>
+          <h4>리밸런싱 기록 ({MODE_DETAIL_LABEL[bot.mode]})</h4>
           <div className="trades-wrap">
             <table className="trades left-first">
               <thead><tr><th>날짜</th><th>사유</th><th>목표 비중</th><th>주문</th></tr></thead>
@@ -684,7 +749,7 @@ function BotDetail({ bot, strategies, portfolioModels, onChanged, onDeleted }: {
         </>
       ) : (
         <>
-          <h4>매매 ({bot.mode === 'paper' ? '모의' : '실거래'})</h4>
+          <h4>매매 기록 ({MODE_DETAIL_LABEL[bot.mode]})</h4>
           <div className="trades-wrap">
             <table className="trades">
               <thead><tr><th>진입</th><th>진입가</th><th>수량</th><th>청산</th><th>청산가</th><th>손익</th><th>수익률</th><th>사유</th></tr></thead>
@@ -709,7 +774,7 @@ function BotDetail({ bot, strategies, portfolioModels, onChanged, onDeleted }: {
         {events.map((e) => (
           <div key={e.id} className={`log-row ${e.level}`}>
             <span className="muted">{new Date(e.at).toLocaleString('ko-KR', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })}</span>
-            <span className={`mode-badge ${e.mode}`}>{MODE_LABEL[e.mode]}</span>
+            <span className={`mode-badge ${e.mode}`}>{MODE_SHORT_LABEL[e.mode]}</span>
             <span>{e.message}</span>
           </div>
         ))}
@@ -726,6 +791,7 @@ function BotDetail({ bot, strategies, portfolioModels, onChanged, onDeleted }: {
 
 export default function AutoTradePage() {
   const [bots, setBots] = useState<Bot[]>([])
+  const [fundingFilter, setFundingFilter] = useState<FundingFilter>('all')
   const [filter, setFilter] = useState<'all' | BotCategory>('all')
   const [selected, setSelected] = useState<string | null>(null)
   const [strategies, setStrategies] = useState<StrategyMeta[]>([])
@@ -757,19 +823,68 @@ export default function AutoTradePage() {
     return () => window.clearInterval(t)
   }, [load])
 
-  const visibleBots = filter === 'all' ? bots : bots.filter((b) => b.category === filter)
+  const { real: realAll, virtual: virtualAll } = splitByFunding(bots)
+  const realSummary = summarizeFundingCapital(realAll)
+  const virtualSummary = summarizeFundingCapital(virtualAll)
+
+  const fundingBots = filterByFunding(bots, fundingFilter)
+  const visibleBots = filter === 'all' ? fundingBots : fundingBots.filter((b) => b.category === filter)
+  const { real: realVisible, virtual: virtualVisible } = splitByFunding(visibleBots)
+  const realVisSummary = summarizeFundingCapital(realVisible)
+  const virtualVisSummary = summarizeFundingCapital(virtualVisible)
+  const orderedVisible = [...realVisible, ...virtualVisible]
+
   useEffect(() => {
-    if ((!selected || !visibleBots.some((b) => b.id === selected)) && visibleBots.length) {
-      setSelected(visibleBots[0].id)
+    if ((!selected || !orderedVisible.some((b) => b.id === selected)) && orderedVisible.length) {
+      setSelected(orderedVisible[0].id)
     }
-  }, [visibleBots, selected])
+  }, [orderedVisible, selected])
 
   const upsert = (b: Bot) => {
     setBots((list) => (list.some((x) => x.id === b.id) ? list.map((x) => (x.id === b.id ? b : x)) : [...list, b]))
     autotradeApi.overview().then(setOverview).catch(() => undefined)
   }
-  const current = visibleBots.find((b) => b.id === selected) ?? bots.find((b) => b.id === selected)
-  const countOf = (c: BotCategory) => bots.filter((b) => b.category === c).length
+  const current = orderedVisible.find((b) => b.id === selected) ?? bots.find((b) => b.id === selected)
+  const countOf = (c: BotCategory) => fundingBots.filter((b) => b.category === c).length
+
+  const renderBotCard = (b: Bot) => {
+    const p = botPnl(b)
+    const real = isRealMode(b.mode)
+    const multiKind = b.kind === 'rebalance' || b.kind === 'rotation' || b.kind === 'scalp'
+    const heldCount = multiKind
+      ? Object.values(b.state.positions ?? {}).filter((x) => x.qty > 0).length
+      : b.state.position.qty
+    const heldLabel = multiKind
+      ? (heldCount ? `${heldCount}종목 보유` : '미구성')
+      : (heldCount ? `${heldCount}주 보유` : '미보유')
+    const eqNow = b.state.equity_now
+    const showEq = eqNow != null && (b.mode === 'paper' || botHasRun(b))
+    return (
+      <button
+        key={b.id}
+        className={`bot-item ${real ? `real-item mode-${b.mode}` : 'virtual-item'} ${b.id === selected ? 'active' : ''}`}
+        title={`${b.name} (${MODE_DETAIL_LABEL[b.mode]}) 상세 상태·수익률·실행 기록 보기`}
+        onClick={() => setSelected(b.id)}
+      >
+        <div className="bot-item-top">
+          <b className="bot-item-name">{b.name}</b>
+          <span className={`cat-badge ${b.category}`}>{CAT_LABEL[b.category]}</span>
+          <span className={`mode-badge ${b.mode}`}>{MODE_SHORT_LABEL[b.mode]}</span>
+          {b.state.pending_approval && <span className="match-badge">✋</span>}
+        </div>
+        <div className="bot-item-sub small">
+          <span className={`dot ${b.enabled ? 'on' : ''}`} /> {b.enabled ? '켜짐' : '꺼짐'} · {heldLabel}
+          <span className={`spacer-r ${cls(p)}`}>{pct(p)}</span>
+        </div>
+        <div className="bot-item-money small">
+          <span>{real ? '실제 원금' : '가상 원금'} {money(b, b.capital)}</span>
+          {showEq && (
+            <span className={`spacer-r ${cls(p)}`}>평가 {money(b, eqNow)}</span>
+          )}
+        </div>
+      </button>
+    )
+  }
 
   return (
     <div className="autotrade">
@@ -848,8 +963,50 @@ export default function AutoTradePage() {
         </button>
       </div>
 
+      <div className="funding-filter-bar" role="tablist" aria-label="실제 금액 및 가상 금액 필터">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={fundingFilter === 'all'}
+          className={`fund-tab all${fundingFilter === 'all' ? ' active' : ''}`}
+          title="실제 금액(실거래·반자동) 봇과 가상 금액(모의) 봇을 그룹으로 나누어 모두 봅니다"
+          onClick={() => setFundingFilter('all')}
+        >
+          <span>전체 봇</span>
+          <b className="fund-tab-cnt">{bots.length}</b>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={fundingFilter === 'real'}
+          className={`fund-tab real${fundingFilter === 'real' ? ' active' : ''}`}
+          title="실제 내 증권사 계좌 자금으로 주문하는 실거래·반자동 봇만 모아 봅니다"
+          onClick={() => setFundingFilter('real')}
+        >
+          <span>💰 실제 금액 (실거래·반자동)</span>
+          <b className="fund-tab-cnt">{realAll.length}</b>
+          {realAll.length > 0 && (
+            <span className="fund-tab-meta">가동 {realSummary.enabled}{realSummary.text ? ` · ${realSummary.text}` : ''}</span>
+          )}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={fundingFilter === 'virtual'}
+          className={`fund-tab virtual${fundingFilter === 'virtual' ? ' active' : ''}`}
+          title="실제 주문 없이 가상 자금으로 연습·검증 중인 모의투자 봇만 모아 봅니다"
+          onClick={() => setFundingFilter('virtual')}
+        >
+          <span>🧪 가상 금액 (모의투자)</span>
+          <b className="fund-tab-cnt">{virtualAll.length}</b>
+          {virtualAll.length > 0 && (
+            <span className="fund-tab-meta">가동 {virtualSummary.enabled}{virtualSummary.text ? ` · ${virtualSummary.text}` : ''}</span>
+          )}
+        </button>
+      </div>
+
       <div className="tabs bot-filter-tabs" style={{ marginBottom: 10 }}>
-        <button className={filter === 'all' ? 'active' : ''} title="만들어 둔 모든 자동매매 봇을 한꺼번에 봅니다" onClick={() => setFilter('all')}>전체 {bots.length}</button>
+        <button className={filter === 'all' ? 'active' : ''} title="선택한 자금 구분에 해당하는 모든 전략 종류를 봅니다" onClick={() => setFilter('all')}>전체 {fundingBots.length}</button>
         <button className={filter === 'swing' ? 'active' : ''} title="일봉 기준으로 며칠~몇 주 추세를 타는 스윙봇만 모아서 봅니다" onClick={() => setFilter('swing')}>스윙봇 {countOf('swing')}</button>
         <button className={filter === 'daytrade' ? 'active' : ''} title="실전 분봉 눌림목·당일고가 돌파·양전·종가베팅 등 단타봇만 봅니다" onClick={() => setFilter('daytrade')}>단타봇 {countOf('daytrade')}</button>
         <button className={filter === 'scalp' ? 'active' : ''} title="영웅문 조건검색식과 실시간 체결강도로 초단타 매매하는 스캘핑 봇만 봅니다" onClick={() => setFilter('scalp')}>⚡ 스캘핑 봇 {countOf('scalp')}</button>
@@ -862,8 +1019,14 @@ export default function AutoTradePage() {
       {overview && bots.length > 0 && (
         <OverviewPanel
           overview={overview}
+          fundingFilter={fundingFilter}
+          onChangeFunding={setFundingFilter}
           onSelectBot={(id) => {
+            const target = bots.find((b) => b.id === id)
             setFilter('all')
+            if (target && fundingFilter !== 'all' && ((fundingFilter === 'real') !== isRealMode(target.mode))) {
+              setFundingFilter('all')
+            }
             setSelected(id)
           }}
         />
@@ -873,39 +1036,47 @@ export default function AutoTradePage() {
 
       <div className="autotrade-body">
         <aside className="bot-list">
-          {visibleBots.map((b) => {
-            const p = botPnl(b)
-            const multiKind = b.kind === 'rebalance' || b.kind === 'rotation' || b.kind === 'scalp'
-            const heldCount = multiKind
-              ? Object.values(b.state.positions ?? {}).filter((x) => x.qty > 0).length
-              : b.state.position.qty
-            const heldLabel = multiKind
-              ? (heldCount ? `${heldCount}종목 보유` : '미구성')
-              : (heldCount ? `${heldCount}주 보유` : '미보유')
-            return (
-              <button
-                key={b.id}
-                className={`bot-item ${b.id === selected ? 'active' : ''}`}
-                title={`${b.name} 상세 상태·수익률·실행 기록 보기`}
-                onClick={() => setSelected(b.id)}
-              >
-                <div className="bot-item-top">
-                  <b>{b.name}</b>
-                  <span className={`cat-badge ${b.category}`}>{CAT_LABEL[b.category]}</span>
-                  <span className={`mode-badge ${b.mode}`}>{MODE_LABEL[b.mode]}</span>
-                  {b.state.pending_approval && <span className="match-badge">✋</span>}
-                </div>
-                <div className="bot-item-sub small">
-                  <span className={`dot ${b.enabled ? 'on' : ''}`} /> {b.enabled ? '켜짐' : '꺼짐'} · {heldLabel}
-                  <span className={`spacer-r ${cls(p)}`}>{pct(p)}</span>
-                </div>
-              </button>
-            )
-          })}
-          {!visibleBots.length && (
+          {!bots.length ? (
             <p className="muted small">
-              {bots.length ? '이 카테고리에 만든 봇이 없습니다.' : <>아직 봇이 없습니다. <b>+ 봇 만들기</b>로 스윙·단타·리밸런싱 봇을 시작하거나, 퀀트 랩에서 바로 생성하세요.</>}
+              아직 봇이 없습니다. <b>+ 봇 만들기</b>로 스윙·단타·리밸런싱 봇을 시작하거나, 퀀트 랩에서 바로 생성하세요.
             </p>
+          ) : !orderedVisible.length ? (
+            <p className="muted small">
+              {fundingFilter === 'real'
+                ? '조건에 맞는 실제 금액(실거래·반자동) 봇이 없습니다.'
+                : fundingFilter === 'virtual'
+                  ? '조건에 맞는 가상 금액(모의투자) 봇이 없습니다.'
+                  : '이 카테고리에 만든 봇이 없습니다.'}
+            </p>
+          ) : (
+            <>
+              {fundingFilter !== 'virtual' && (
+                <div className="bot-group real">
+                  <div className="bot-group-head real">
+                    <span>💰 실제 금액 봇 <b>({realVisible.length})</b></span>
+                    {realVisSummary.text && <span className="bot-group-sum">{realVisSummary.text}</span>}
+                  </div>
+                  {realVisible.length > 0 ? (
+                    <div className="bot-group-items">{realVisible.map(renderBotCard)}</div>
+                  ) : (
+                    <p className="bot-group-empty muted small">실제 계좌로 돌리는 봇 없음</p>
+                  )}
+                </div>
+              )}
+              {fundingFilter !== 'real' && (
+                <div className="bot-group virtual">
+                  <div className="bot-group-head virtual">
+                    <span>🧪 가상 금액 봇 <b>({virtualVisible.length})</b></span>
+                    {virtualVisSummary.text && <span className="bot-group-sum">{virtualVisSummary.text}</span>}
+                  </div>
+                  {virtualVisible.length > 0 ? (
+                    <div className="bot-group-items">{virtualVisible.map(renderBotCard)}</div>
+                  ) : (
+                    <p className="bot-group-empty muted small">가상(모의) 봇 없음</p>
+                  )}
+                </div>
+              )}
+            </>
           )}
         </aside>
         {current ? (

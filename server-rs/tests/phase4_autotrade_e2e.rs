@@ -467,6 +467,12 @@ async fn autotrade_all_6_bot_categories_protections_semi_webhook_killswitch() {
     let (st, ov) = c.req("GET", "/api/autotrade/overview", None).await;
     assert_eq!(st, StatusCode::OK, "overview failed: {ov}");
     assert_eq!(ov["total_bots"], 6);
+    assert_eq!(ov["live"]["bots"], 1);
+    assert_eq!(ov["live"]["semi_bots"], 1);
+    assert_eq!(ov["live"]["live_bots"], 0);
+    assert_eq!(ov["paper"]["bots"], 5);
+    assert_eq!(ov["paper"]["paper_bots"], 5);
+    assert_eq!(ov["upcoming"][0]["mode"], "semi");
     assert!(!ov["duplicate_symbols"].as_array().unwrap().is_empty());
 
     // 7. Protections circuit breaker trips on MDD >= 10% and re-enable clears lock
@@ -487,11 +493,27 @@ async fn autotrade_all_6_bot_categories_protections_semi_webhook_killswitch() {
     assert_eq!(en_r["bot"]["enabled"], true);
     assert!(en_r["bot"]["state"]["tripped"].is_null());
 
-    // 8. Daily briefing dedupe + notification delivery
+    // 8. Daily briefing dedupe + notification delivery (real vs virtual separated)
+    let (st, _) = c
+        .req("POST", &format!("/api/autotrade/bots/{dca_id}/enable"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
     let today_s = Utc::now().date_naive().to_string();
     assert!(notifier::maybe_send_daily_briefing(&state, &uid, "KR", &today_s).await);
     assert!(!notifier::maybe_send_daily_briefing(&state, &uid, "KR", &today_s).await);
-    assert!(!capture.sent.lock().is_empty());
+    {
+        let sent = capture.sent.lock();
+        assert!(!sent.is_empty());
+        let briefing_joined = sent
+            .iter()
+            .map(|(_, body)| body.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            briefing_joined.contains("실제 자금") && briefing_joined.contains("가상 자금"),
+            "expected separated real & virtual sections in daily briefing, got: {briefing_joined}"
+        );
+    }
 
     // 9. Global Kill Switch (/halt cancels live pending & blocks webhook; /resume requires OTP)
     let (st, halt_r) = c.req("POST", "/api/autotrade/halt", None).await;

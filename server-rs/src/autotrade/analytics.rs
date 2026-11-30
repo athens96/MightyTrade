@@ -36,63 +36,12 @@ fn round_n(v: f64, dec: i32) -> f64 {
     (v * f).round() / f
 }
 
-fn state_equity_and_invested(bot: &Value, ledger: &str) -> (f64, f64) {
-    let st = &bot["state"][ledger];
-    let cap = bot["capital"].as_f64().unwrap_or(0.0);
-    let kind = bots::bot_kind(bot);
-    if matches!(kind, "rebalance" | "rotation" | "scalp") {
-        let positions = st.get("positions").and_then(|v| v.as_object());
-        let last_prices = st.get("last_prices").and_then(|v| v.as_object());
-        let pos_val: f64 = positions
-            .map(|m| {
-                m.iter()
-                    .map(|(sym, p)| {
-                        let q = p.get("qty").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let px = last_prices
-                            .and_then(|lp| lp.get(sym))
-                            .and_then(|v| v.as_f64())
-                            .or_else(|| p.get("entry_price").and_then(|v| v.as_f64()))
-                            .unwrap_or(0.0);
-                        q * px
-                    })
-                    .sum()
-            })
-            .unwrap_or(0.0);
-        let eq = if ledger == "paper" {
-            st.get("cash").and_then(|v| v.as_f64()).unwrap_or(cap) + pos_val
-        } else {
-            st.get("equity")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.last())
-                .and_then(|e| e.get("value"))
-                .and_then(|v| v.as_f64())
-                .unwrap_or_else(|| cap + st.get("realized").and_then(|v| v.as_f64()).unwrap_or(0.0))
-        };
-        return (eq, pos_val);
+fn mode_sort_rank(mode: Option<&str>) -> u8 {
+    match mode {
+        Some("live") => 0,
+        Some("semi") => 1,
+        _ => 2,
     }
-
-    let pos = &st["position"];
-    let qty = pos.get("qty").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let ep = pos.get("entry_price").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let px = st
-        .get("last_price")
-        .and_then(|v| v.as_f64())
-        .filter(|&x| x > 0.0)
-        .unwrap_or(ep);
-    let pos_val = qty * px;
-    let eq = if ledger == "paper" {
-        st.get("cash").and_then(|v| v.as_f64()).unwrap_or(cap) + pos_val
-    } else {
-        st.get("equity")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.last())
-            .and_then(|e| e.get("value"))
-            .and_then(|v| v.as_f64())
-            .unwrap_or_else(|| {
-                cap + st.get("realized").and_then(|v| v.as_f64()).unwrap_or(0.0) + qty * (px - ep)
-            })
-    };
-    (eq, pos_val)
 }
 
 struct LedgerStats {
@@ -108,7 +57,7 @@ fn ledger_trade_stats(bot: &Value, ledger: &str) -> LedgerStats {
         || st.get("equity").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty())
         || st.get("trades").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty())
         || st.get("rebalances").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty());
-    let (eq, _) = state_equity_and_invested(bot, ledger);
+    let (eq, _) = bots::state_equity_and_invested(bot, ledger);
     let ret_pct = if cap > 0.0 && has_run {
         Some(round_n((eq / cap - 1.0) * 100.0, 2))
     } else {
@@ -180,7 +129,7 @@ fn summarize_group(group: &[&Value], ledger: &str) -> Value {
         let mut inv = 0.0;
         let mut enabled = 0usize;
         for b in &sub {
-            let (e, i) = state_equity_and_invested(b, ledger);
+            let (e, i) = bots::state_equity_and_invested(b, ledger);
             eq += e;
             inv += i;
             if b.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -212,18 +161,49 @@ fn summarize_group(group: &[&Value], ledger: &str) -> Value {
     }
 
     let pnl_krw = eq_krw - cap_krw;
+    let cash_krw = (eq_krw - inv_krw).max(0.0);
     let denom = kr_eq + us_eq;
     let enabled_total = group
         .iter()
         .filter(|b| b.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false))
         .count();
+    let live_bots = group
+        .iter()
+        .filter(|b| b["mode"].as_str() == Some("live"))
+        .count();
+    let semi_bots = group
+        .iter()
+        .filter(|b| b["mode"].as_str() == Some("semi"))
+        .count();
+    let paper_bots = group
+        .iter()
+        .filter(|b| b["mode"].as_str() == Some("paper"))
+        .count();
+    let pending_approvals = group
+        .iter()
+        .filter(|b| semi::active_proposal(&b["state"][ledger], None).is_some())
+        .count();
+    let tripped = group
+        .iter()
+        .filter(|b| {
+            b["state"][ledger]
+                .get("tripped")
+                .is_some_and(|v| !v.is_null())
+        })
+        .count();
 
     json!({
         "bots": group.len(),
         "enabled": enabled_total,
+        "live_bots": live_bots,
+        "semi_bots": semi_bots,
+        "paper_bots": paper_bots,
+        "pending_approvals": pending_approvals,
+        "tripped": tripped,
         "capital_krw": cap_krw.round() as i64,
         "equity_krw": eq_krw.round() as i64,
         "invested_krw": inv_krw.round() as i64,
+        "cash_krw": cash_krw.round() as i64,
         "pnl_krw": pnl_krw.round() as i64,
         "return_pct": if cap_krw > 0.0 { round_n(pnl_krw / cap_krw * 100.0, 2) } else { 0.0 },
         "kr_share_pct": if denom > 0.0 { round_n(kr_eq / denom * 100.0, 1) } else { 0.0 },
@@ -516,17 +496,19 @@ pub fn build_overview(state: &AppState, uid: &str) -> Value {
 
     let mut sorted_bots: Vec<&Value> = user_bots.iter().collect();
     sorted_bots.sort_by(|a, b| {
+        let ra = mode_sort_rank(a["mode"].as_str());
+        let rb = mode_sort_rank(b["mode"].as_str());
         let ea = !a.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
         let eb = !b.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
         let ca = a.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
         let cb = b.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
-        (ea, ca).cmp(&(eb, cb))
+        (ra, ea, ca).cmp(&(rb, eb, cb))
     });
 
     let mut upcoming = Vec::new();
     let mut pending_approvals_count = 0usize;
     let mut tripped_count = 0usize;
-    for b in sorted_bots {
+    for b in &sorted_bots {
         let st = bots::state(b);
         let prop = semi::active_proposal(st, None);
         if prop.is_some() {
@@ -551,7 +533,7 @@ pub fn build_overview(state: &AppState, uid: &str) -> Value {
 
     let mut all_bps: Vec<f64> = Vec::new();
     let mut scorecard = Vec::new();
-    for b in &user_bots {
+    for b in &sorted_bots {
         let p_stats = ledger_trade_stats(b, "paper");
         let l_stats = ledger_trade_stats(b, "live");
         let fills = b["state"]["live"]
@@ -625,4 +607,106 @@ pub fn build_overview(state: &AppState, uid: &str) -> Value {
             "items": scorecard,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_bot(
+        id: &str,
+        name: &str,
+        market: &str,
+        mode: &str,
+        enabled: bool,
+        capital: f64,
+        paper_eq: f64,
+        live_eq: f64,
+        pos_qty: f64,
+        pos_price: f64,
+    ) -> Value {
+        let pos_val = pos_qty * pos_price;
+        json!({
+            "id": id,
+            "user_id": "u1",
+            "kind": "single",
+            "name": name,
+            "market": market,
+            "symbol": if market == "KR" { "005930" } else { "AAPL" },
+            "strategy": "ma_cross",
+            "capital": capital,
+            "mode": mode,
+            "enabled": enabled,
+            "created_at": format!("2026-01-0{id}"),
+            "state": {
+                "paper": {
+                    "position": { "qty": pos_qty, "entry_price": pos_price, "entry_date": "2026-01-10" },
+                    "cash": (paper_eq - pos_val).max(0.0),
+                    "last_price": pos_price,
+                    "last_run_date": "2026-01-15",
+                    "pending": [],
+                    "trades": [],
+                    "equity": [{ "date": "2026-01-15", "value": paper_eq }],
+                },
+                "live": {
+                    "position": { "qty": pos_qty, "entry_price": pos_price, "entry_date": "2026-01-10" },
+                    "last_price": pos_price,
+                    "last_run_date": "2026-01-15",
+                    "realized": live_eq - capital,
+                    "pending": [],
+                    "trades": [],
+                    "equity": [{ "date": "2026-01-15", "value": live_eq }],
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn summarize_group_separates_real_and_virtual_amounts() {
+        let b_live = sample_bot("1", "실거래 KR", "KR", "live", true, 2_000_000.0, 2_000_000.0, 2_200_000.0, 10.0, 70_000.0);
+        let b_semi = sample_bot("2", "반자동 US", "US", "semi", true, 1_000.0, 1_000.0, 1_100.0, 5.0, 100.0);
+        let b_paper = sample_bot("3", "모의 KR", "KR", "paper", true, 5_000_000.0, 4_500_000.0, 5_000_000.0, 20.0, 50_000.0);
+
+        let live_summary = summarize_group(&[&b_live, &b_semi], "live");
+        let paper_summary = summarize_group(&[&b_paper], "paper");
+
+        assert_eq!(live_summary["bots"], 2);
+        assert_eq!(live_summary["live_bots"], 1);
+        assert_eq!(live_summary["semi_bots"], 1);
+        assert_eq!(live_summary["paper_bots"], 0);
+        assert_eq!(live_summary["by_market"]["KR"]["capital"], 2_000_000.0);
+        assert_eq!(live_summary["by_market"]["KR"]["equity"], 2_200_000.0);
+        assert_eq!(live_summary["by_market"]["US"]["capital"], 1_000.0);
+        assert_eq!(live_summary["by_market"]["US"]["equity"], 1_100.0);
+        assert_eq!(live_summary["pnl_krw"], (200_000.0 + 100.0 * USD_KRW_REF).round() as i64);
+
+        assert_eq!(paper_summary["bots"], 1);
+        assert_eq!(paper_summary["paper_bots"], 1);
+        assert_eq!(paper_summary["live_bots"], 0);
+        assert_eq!(paper_summary["semi_bots"], 0);
+        assert_eq!(paper_summary["capital_krw"], 5_000_000);
+        assert_eq!(paper_summary["equity_krw"], 4_500_000);
+        assert_eq!(paper_summary["pnl_krw"], -500_000);
+        assert_eq!(paper_summary["invested_krw"], 1_000_000);
+        assert_eq!(paper_summary["cash_krw"], 3_500_000);
+
+        // bots::public exposes consistent funding tag and equity/invested metrics for both modes
+        let pub_live = bots::public(&b_live);
+        assert_eq!(pub_live["funding"], "real");
+        assert_eq!(pub_live["state"]["equity_now"], 2_200_000.0);
+        assert_eq!(pub_live["state"]["invested_now"], 700_000.0);
+        assert_eq!(pub_live["state"]["pnl_now"], 200_000.0);
+
+        let pub_paper = bots::public(&b_paper);
+        assert_eq!(pub_paper["funding"], "virtual");
+        assert_eq!(pub_paper["state"]["equity_now"], 4_500_000.0);
+        assert_eq!(pub_paper["state"]["invested_now"], 1_000_000.0);
+        assert_eq!(pub_paper["state"]["pnl_now"], -500_000.0);
+    }
+
+    #[test]
+    fn mode_sort_rank_orders_real_before_virtual() {
+        assert!(mode_sort_rank(Some("live")) < mode_sort_rank(Some("semi")));
+        assert!(mode_sort_rank(Some("semi")) < mode_sort_rank(Some("paper")));
+    }
 }
