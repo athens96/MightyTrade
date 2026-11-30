@@ -30,6 +30,7 @@ export interface ExtractedStock {
   atr_pct?: number | null
   rsi2?: number | null
   ibs?: number | null
+  noise_ratio?: number | null
   strength_hint?: number | null
   score: number
   qualified: boolean
@@ -59,6 +60,11 @@ export interface MultiDaytradeCandidate {
   qualified: boolean
   reject_reason: string | null
   held: boolean
+  today_open?: number | null
+  trigger_price?: number | null
+  distance_pct?: number | null
+  applied_k?: number | null
+  noise_ratio?: number | null
 }
 
 export interface ScalpCandidate {
@@ -79,6 +85,11 @@ export interface ScalpCandidate {
   signal?: 'buy' | 'sell' | 'watch' | 'skip'
   signal_reason?: string
   held?: boolean
+  today_open?: number | null
+  trigger_price?: number | null
+  distance_pct?: number | null
+  applied_k?: number | null
+  noise_ratio?: number | null
 }
 
 export interface DcaStats {
@@ -168,6 +179,7 @@ export interface Bot {
   webhook_secret_hint?: string
   source?: ScalpSource
   extractor?: string
+  use_noise_k?: boolean
   scan_limit?: number
   condition_seq?: string
   condition_name?: string
@@ -268,6 +280,7 @@ export interface BotInput {
   webhook_secret_hint?: string
   source?: ScalpSource
   extractor?: string
+  use_noise_k?: boolean
   scan_limit?: number
   condition_seq?: string
   condition_name?: string

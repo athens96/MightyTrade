@@ -143,6 +143,7 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
   const [dtScanLimit, setDtScanLimit] = useState(initial?.scan_limit ?? bot?.scan_limit ?? 6)
   const [dtMaxPos, setDtMaxPos] = useState(initial?.max_positions ?? bot?.max_positions ?? 2)
   const [dtMaxTrades, setDtMaxTrades] = useState(initial?.max_trades_per_day ?? bot?.max_trades_per_day ?? 8)
+  const [useNoiseK, setUseNoiseK] = useState(initial?.use_noise_k ?? bot?.use_noise_k ?? false)
   const [extPreview, setExtPreview] = useState<ExtractorPreviewResponse | null>(null)
   const [extPreviewBusy, setExtPreviewBusy] = useState(false)
   const [extPreviewErr, setExtPreviewErr] = useState('')
@@ -329,6 +330,7 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
           name: name || undefined,
           market,
           strategy: meta.id,
+          use_noise_k: meta.id === 'vol_breakout' ? useNoiseK : undefined,
           params: full,
           extractor: dtExtractor,
           universe: dtUniverse,
@@ -502,30 +504,57 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
         )}
 
         {!bot && category === 'daytrade' && (
-          <div className="dt-mode-switch" role="tablist" aria-label="단타 대상 방식">
+          <>
+            <div className="dt-mode-switch" role="tablist" aria-label="단타 대상 방식">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={daytradeMode === 'single'}
+                className={daytradeMode === 'single' ? 'active' : ''}
+                title="종목 1개만 정해 집중 단타를 수행합니다"
+                onClick={() => { setDaytradeMode('single'); setExtPreview(null) }}
+              >
+                <b>🎯 단일 종목 단타</b>
+                <span className="small muted">종목 1개 집중 감시</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={daytradeMode === 'multi'}
+                className={daytradeMode === 'multi' ? 'active' : ''}
+                title="여러 종목 리스트나 자동 종목 추출 로직(저노이즈 돌파·거래량 폭발·변동성·시초갭·종가베팅·과매도·쌍끌이 등)으로 후보군을 뽑아 동시에 단타를 수행합니다"
+                onClick={() => { setDaytradeMode('multi'); setExtPreview(null) }}
+              >
+                <b>🔥 멀티 종목 단타 (리스트 · 자동 추출)</b>
+                <span className="small muted">여러 종목 동시 스캔 · 10종 추출 로직</span>
+              </button>
+            </div>
             <button
               type="button"
-              role="tab"
-              aria-selected={daytradeMode === 'single'}
-              className={daytradeMode === 'single' ? 'active' : ''}
-              title="종목 1개만 정해 집중 단타를 수행합니다"
-              onClick={() => { setDaytradeMode('single'); setExtPreview(null) }}
+              className="larry-preset-btn"
+              title="래리 윌리엄스 변동성 돌파에 가장 유리한 저노이즈 주도주를 자동 추출해 종목별 동적 노이즈 K로 여러 종목에 분산 진입하는 추천 설정을 한 번에 채웁니다"
+              onClick={() => {
+                setDaytradeMode('multi')
+                setStrategy('vol_breakout')
+                setParams({ k: 0.5, ma_filter: 5 })
+                setUseNoiseK(true)
+                setDtExtractor('larry_low_noise')
+                setDtScanLimit(8)
+                setDtMaxPos(3)
+                setDtMaxTrades(6)
+                setStopLossPct(3)
+                setExtPreview(null)
+              }}
             >
-              <b>🎯 단일 종목 단타</b>
-              <span className="small muted">종목 1개 집중 감시</span>
+              <div>
+                <b>⚡ 래리 윌리엄스 멀티 변동성 돌파 추천 세팅 (1클릭 적용)</b>
+                <span className="small muted">
+                  저노이즈 최적주 자동 추출 · 종목별 동적 노이즈 K · 상위 8종목 감시 / 최대 3종목 분산 · 손절 -3%
+                </span>
+              </div>
+              <span className="larry-preset-cta">바로 채우기 →</span>
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={daytradeMode === 'multi'}
-              className={daytradeMode === 'multi' ? 'active' : ''}
-              title="여러 종목 리스트나 자동 종목 추출 로직(거래량 폭발·변동성·시초갭·종가베팅·과매도·쌍끌이 등)으로 후보군을 뽑아 동시에 단타를 수행합니다"
-              onClick={() => { setDaytradeMode('multi'); setExtPreview(null) }}
-            >
-              <b>🔥 멀티 종목 단타 (리스트 · 자동 추출)</b>
-              <span className="small muted">여러 종목 동시 스캔 · 9종 추출 로직</span>
-            </button>
-          </div>
+          </>
         )}
 
         <div className="modal-grid">
@@ -635,6 +664,21 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
                   ))}
                 </select>
               </label>
+
+              {(meta?.id ?? strategy) === 'vol_breakout' && (
+                <label
+                  className="check"
+                  style={{ alignSelf: 'end' }}
+                  title="켜면 고정 K값 대신 각 종목의 최근 20일 평균 노이즈 비율(0.25~0.85)을 종목별 K로 자동 적용합니다. 깔끔하게 추세를 타는 종목은 더 빠르게 돌파 진입하고, 위아래로 흔드는 종목은 더 확실히 돌파할 때만 진입합니다."
+                >
+                  <input
+                    type="checkbox"
+                    checked={useNoiseK}
+                    onChange={(e) => setUseNoiseK(e.target.checked)}
+                  />
+                  <span>🎯 종목별 동적 노이즈 K 자동 적용</span>
+                </label>
+              )}
 
               <label title="여러 종목 리스트를 직접 넣거나, 거래량 폭발·변동성 확대·시초가 갭·종가베팅·과매도 반등·외국인/기관 쌍끌이 등 자동 추출 로직을 선택합니다">
                 <span>🔍 종목 추출 로직</span>
@@ -1088,9 +1132,10 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
 
           {!isRebal && !isRot && !isDca && !isWebhook && !isScalp && meta?.params.map((p) => {
             const tip = getParamHint(meta.id, p.key, p.label, p.min, p.max)
+            const dynamicKActive = isMultiDt && meta.id === 'vol_breakout' && useNoiseK && p.key === 'k'
             return (
-              <label key={p.key} title={tip}>
-                <span>{p.label}</span>
+              <label key={p.key} title={dynamicKActive ? '종목별 동적 노이즈 K가 켜져 있어 각 종목의 20일 노이즈 비율이 우선 적용되며, 계산 불가 시 이 값을 기본값으로 씁니다' : tip}>
+                <span>{p.label}{dynamicKActive && <span className="muted small"> (동적 K 우선)</span>}</span>
                 <input type="number" step={p.step} min={p.min} max={p.max} value={value(p.key, p.default)} title={tip}
                        onChange={(e) => setParams({ ...params, [p.key]: Number(e.target.value) })} />
               </label>

@@ -543,12 +543,13 @@ async fn autotrade_all_6_bot_categories_protections_semi_webhook_killswitch() {
     assert_eq!(st, StatusCode::OK, "resume failed: {res_r}");
     assert_eq!(res_r["halted"], false);
 
-    // 10. Multi-symbol daytrade bot + 9 stock extractors E2E (MT-29)
+    // 10. Multi-symbol daytrade bot + 10 stock extractors E2E (MT-29/MT-30)
     let (st, ext_meta) = c.req("GET", "/api/autotrade/extractors", None).await;
     assert_eq!(st, StatusCode::OK, "extractors meta failed: {ext_meta}");
-    assert_eq!(ext_meta["extractors"].as_array().unwrap().len(), 9);
+    assert_eq!(ext_meta["extractors"].as_array().unwrap().len(), 10);
 
     for (ext_id, mkt, uni) in [
+        ("larry_low_noise", "KR", "kr_all_150"),
         ("volume_surge", "KR", "kr_all_150"),
         ("volatility_expansion", "KR", "kr_kospi_120"),
         ("gap_movers", "US", "us_nasdaq_50"),
@@ -564,7 +565,15 @@ async fn autotrade_all_6_bot_categories_protections_semi_webhook_killswitch() {
             )
             .await;
         assert_eq!(st, StatusCode::OK, "extractor preview {ext_id} failed: {pv}");
-        assert!(!pv["items"].as_array().unwrap().is_empty(), "empty items for {ext_id}");
+        let items = pv["items"].as_array().unwrap();
+        assert!(!items.is_empty(), "empty items for {ext_id}");
+        if ext_id == "larry_low_noise" {
+            assert!(
+                items[0]["noise_ratio"].as_f64().is_some(),
+                "larry_low_noise should include noise_ratio: {}",
+                items[0]
+            );
+        }
     }
 
     // KR-only extractor rejected on US market
@@ -682,8 +691,64 @@ async fn autotrade_all_6_bot_categories_protections_semi_webhook_killswitch() {
         .await;
     assert_eq!(st, StatusCode::OK, "evaluate extractor scalp failed: {sc_eval}");
 
-    // Overview cleanly accounts for all 9 bots (6 prior + 2 multi_daytrade + 1 extractor scalp)
+    // Create & evaluate multi_daytrade (Larry Williams vol_breakout + larry_low_noise + dynamic noise K, MT-30)
+    let (st, b_mdt_vb) = c
+        .req(
+            "POST",
+            "/api/autotrade/bots",
+            Some(json!({
+                "kind": "multi_daytrade",
+                "market": "KR",
+                "strategy": "vol_breakout",
+                "use_noise_k": true,
+                "params": { "k": 0.5, "ma_filter": 5 },
+                "extractor": "larry_low_noise",
+                "universe": "kr_all_150",
+                "scan_limit": 5,
+                "max_positions": 3,
+                "max_trades_per_day": 6,
+                "risk": { "stop_loss_pct": 3.0 },
+                "capital": 6000000
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "create vol_breakout multi_daytrade failed: {b_mdt_vb}");
+    assert_eq!(b_mdt_vb["bot"]["use_noise_k"], true);
+    let mdt_vb_id = b_mdt_vb["bot"]["id"].as_str().unwrap().to_string();
+
+    let (st, vb_eval) = c
+        .req("POST", &format!("/api/autotrade/bots/{mdt_vb_id}/evaluate"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "evaluate vol_breakout multi_daytrade failed: {vb_eval}");
+    let vb_cands = vb_eval["candidates"].as_array().unwrap();
+    assert!(!vb_cands.is_empty());
+    let first_vb = &vb_cands[0];
+    assert!(first_vb["today_open"].as_f64().unwrap_or(0.0) > 0.0, "today_open missing: {first_vb}");
+    assert!(first_vb["trigger_price"].as_f64().unwrap_or(0.0) > 0.0, "trigger_price missing: {first_vb}");
+    assert!(first_vb["distance_pct"].as_f64().is_some(), "distance_pct missing: {first_vb}");
+    let dyn_k = first_vb["applied_k"].as_f64().unwrap_or(0.0);
+    assert!((0.25..=0.85).contains(&dyn_k), "dynamic applied_k out of range: {dyn_k}");
+    assert!(first_vb["noise_ratio"].as_f64().is_some(), "noise_ratio missing: {first_vb}");
+
+    // Switching use_noise_k=false via PUT falls back to fixed K=0.5
+    let (st, b_mdt_vb_upd) = c
+        .req(
+            "PUT",
+            &format!("/api/autotrade/bots/{mdt_vb_id}"),
+            Some(json!({ "use_noise_k": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "update use_noise_k failed: {b_mdt_vb_upd}");
+    assert_eq!(b_mdt_vb_upd["bot"]["use_noise_k"], false);
+    let (st, vb_eval_fixed) = c
+        .req("POST", &format!("/api/autotrade/bots/{mdt_vb_id}/evaluate"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let fixed_k = vb_eval_fixed["candidates"][0]["applied_k"].as_f64().unwrap_or(0.0);
+    assert!((fixed_k - 0.5).abs() < 1e-6, "expected fixed k=0.5, got {fixed_k}");
+
+    // Overview cleanly accounts for all 10 bots (6 prior + 3 multi_daytrade + 1 extractor scalp)
     let (st, ov2) = c.req("GET", "/api/autotrade/overview", None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(ov2["total_bots"], 9);
+    assert_eq!(ov2["total_bots"], 10);
 }

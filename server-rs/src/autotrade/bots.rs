@@ -554,6 +554,10 @@ pub fn validate(state: &AppState, body: &Value, existing: Option<&Value>) -> Api
             .to_value();
         let guard = protections::validate_guard(src.get("guard"))?;
         let mt_cfg = market_timing::validate_market_timing(src.get("market_timing"), m)?;
+        let use_noise_k = src
+            .get("use_noise_k")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         let sym_label = if extractor_id == "custom_list" {
             custom_syms.join(",")
@@ -581,6 +585,7 @@ pub fn validate(state: &AppState, body: &Value, existing: Option<&Value>) -> Api
             "symbol": sym_label,
             "strategy": spec.id,
             "params": params,
+            "use_noise_k": use_noise_k,
             "extractor": extractor_id,
             "universe": universe,
             "custom_symbols": custom_syms,

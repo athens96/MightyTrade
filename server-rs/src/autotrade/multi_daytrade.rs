@@ -1,7 +1,7 @@
-//! Multi-symbol daytrade bot engine (`kind: "multi_daytrade"`, `category: "daytrade"`, MT-29).
+//! Multi-symbol daytrade bot engine (`kind: "multi_daytrade"`, `category: "daytrade"`, MT-29/MT-30).
 //!
 //! Runs any of the 8 daytrade strategies (5m/15m intraday OR 1d closing-bet / vol-breakout /
-//! gap-reversion) simultaneously across a multi-stock list supplied by any of the 9 pluggable
+//! gap-reversion) simultaneously across a multi-stock list supplied by any of the 10 pluggable
 //! stock extractors (`extractors.rs`). Manages slot-budgeted multi-positions, per-symbol risk
 //! stops/trailing, same-day stop-out re-entry ban, daily trade cap, and mandatory EOD flatten.
 
@@ -57,6 +57,7 @@ fn round_n(v: f64, dec: i32) -> f64 {
 
 struct MultiCfg {
     strategy_id: String,
+    use_noise_k: bool,
     extractor: String,
     universe: String,
     custom_symbols: Vec<String>,
@@ -75,6 +76,10 @@ fn cfg_of(bot: &Value) -> MultiCfg {
             .and_then(|v| v.as_str())
             .unwrap_or("vwap_pullback")
             .to_string(),
+        use_noise_k: bot
+            .get("use_noise_k")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         extractor: bot
             .get("extractor")
             .and_then(|v| v.as_str())
@@ -135,9 +140,43 @@ pub struct MultiCandidateEval {
     pub held: bool,
     pub bar_time: Option<i64>,
     pub entry_atr: Option<f64>,
+    pub today_open: Option<f64>,
+    pub trigger_price: Option<f64>,
+    pub distance_pct: Option<f64>,
+    pub applied_k: Option<f64>,
+    pub noise_ratio: Option<f64>,
 }
 
 impl MultiCandidateEval {
+    fn base(
+        cand: &ExtractedStock,
+        price: f64,
+        change_pct: f64,
+        signal: &str,
+        signal_reason: impl Into<String>,
+        held: bool,
+    ) -> Self {
+        Self {
+            symbol: cand.symbol.clone(),
+            name: cand.name.clone(),
+            price,
+            change_pct,
+            extract_score: cand.score,
+            extract_reason: cand.reason.clone(),
+            tags: cand.tags.clone(),
+            signal: signal.to_string(),
+            signal_reason: signal_reason.into(),
+            held,
+            bar_time: None,
+            entry_atr: None,
+            today_open: None,
+            trigger_price: None,
+            distance_pct: None,
+            applied_k: None,
+            noise_ratio: cand.noise_ratio,
+        }
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "symbol": self.symbol,
@@ -152,8 +191,29 @@ impl MultiCandidateEval {
             "qualified": self.signal == "buy",
             "reject_reason": if self.signal == "buy" { Value::Null } else { json!(self.signal_reason) },
             "held": self.held,
+            "today_open": self.today_open.map(|x| round_n(x, 2)),
+            "trigger_price": self.trigger_price.map(|x| round_n(x, 2)),
+            "distance_pct": self.distance_pct.map(|x| round_n(x, 2)),
+            "applied_k": self.applied_k.map(|x| round_n(x, 2)),
+            "noise_ratio": self.noise_ratio.map(|x| round_n(x, 3)),
         })
     }
+}
+
+/// Computes effective Larry Williams K and breakout target price for a candidate stock.
+pub fn compute_vol_breakout_trigger(
+    today_open: f64,
+    prev_range: f64,
+    base_k: f64,
+    noise_ratio: Option<f64>,
+    use_noise_k: bool,
+) -> (f64, f64) {
+    let eff_k = if use_noise_k {
+        noise_ratio.unwrap_or(base_k).clamp(0.25, 0.85)
+    } else {
+        base_k.clamp(0.1, 1.5)
+    };
+    (eff_k, today_open + eff_k * prev_range.max(0.0))
 }
 
 #[derive(Debug, Clone)]
@@ -270,53 +330,14 @@ async fn evaluate_symbol_strategy(
     let uid = bot["user_id"].as_str().unwrap_or("");
     let m_str = bot["market"].as_str().unwrap_or("KR");
     let Ok(market) = Market::parse(m_str) else {
-        return MultiCandidateEval {
-            symbol: cand.symbol.clone(),
-            name: cand.name.clone(),
-            price: cand.price,
-            change_pct: cand.change_pct,
-            extract_score: cand.score,
-            extract_reason: cand.reason.clone(),
-            tags: cand.tags.clone(),
-            signal: "skip".to_string(),
-            signal_reason: "시장 코드 오류".to_string(),
-            held: held_pos.is_some(),
-            bar_time: None,
-            entry_atr: None,
-        };
+        return MultiCandidateEval::base(cand, cand.price, cand.change_pct, "skip", "시장 코드 오류", held_pos.is_some());
     };
     let Some(spec) = get_spec(&cfg.strategy_id) else {
-        return MultiCandidateEval {
-            symbol: cand.symbol.clone(),
-            name: cand.name.clone(),
-            price: cand.price,
-            change_pct: cand.change_pct,
-            extract_score: cand.score,
-            extract_reason: cand.reason.clone(),
-            tags: cand.tags.clone(),
-            signal: "skip".to_string(),
-            signal_reason: "알 수 없는 전략".to_string(),
-            held: held_pos.is_some(),
-            bar_time: None,
-            entry_atr: None,
-        };
+        return MultiCandidateEval::base(cand, cand.price, cand.change_pct, "skip", "알 수 없는 전략", held_pos.is_some());
     };
     let empty_obj = json!({});
     let Ok(mut strat) = (spec.build)(bot.get("params").unwrap_or(&empty_obj)) else {
-        return MultiCandidateEval {
-            symbol: cand.symbol.clone(),
-            name: cand.name.clone(),
-            price: cand.price,
-            change_pct: cand.change_pct,
-            extract_score: cand.score,
-            extract_reason: cand.reason.clone(),
-            tags: cand.tags.clone(),
-            signal: "skip".to_string(),
-            signal_reason: "전략 파라미터 오류".to_string(),
-            held: held_pos.is_some(),
-            bar_time: None,
-            entry_atr: None,
-        };
+        return MultiCandidateEval::base(cand, cand.price, cand.change_pct, "skip", "전략 파라미터 오류", held_pos.is_some());
     };
 
     let (live_px, live_chg, live_open) =
@@ -328,71 +349,26 @@ async fn evaluate_symbol_strategy(
     // Intraday 5m / 15m strategies
     if is_intraday {
         let Ok(interval) = Interval::parse(spec.timeframe) else {
-            return MultiCandidateEval {
-                symbol: cand.symbol.clone(),
-                name: cand.name.clone(),
-                price: live_px,
-                change_pct: live_chg,
-                extract_score: cand.score,
-                extract_reason: cand.reason.clone(),
-                tags: cand.tags.clone(),
-                signal: "skip".to_string(),
-                signal_reason: "봉 주기 오류".to_string(),
-                held: held_pos.is_some(),
-                bar_time: None,
-                entry_atr: None,
-            };
+            return MultiCandidateEval::base(cand, live_px, live_chg, "skip", "봉 주기 오류", held_pos.is_some());
         };
         let (prov, candles) = match market::get_candles(state, uid, market, &cand.symbol, interval, 200).await {
             Ok(v) => v,
             Err(e) => {
-                return MultiCandidateEval {
-                    symbol: cand.symbol.clone(),
-                    name: cand.name.clone(),
-                    price: live_px,
-                    change_pct: live_chg,
-                    extract_score: cand.score,
-                    extract_reason: cand.reason.clone(),
-                    tags: cand.tags.clone(),
-                    signal: "skip".to_string(),
-                    signal_reason: format!("분봉 조회 실패: {}", e.message),
-                    held: held_pos.is_some(),
-                    bar_time: None,
-                    entry_atr: None,
-                };
+                return MultiCandidateEval::base(
+                    cand,
+                    live_px,
+                    live_chg,
+                    "skip",
+                    format!("분봉 조회 실패: {}", e.message),
+                    held_pos.is_some(),
+                );
             }
         };
         if candles.len() < strat.warmup() + 2 {
-            return MultiCandidateEval {
-                symbol: cand.symbol.clone(),
-                name: cand.name.clone(),
-                price: live_px,
-                change_pct: live_chg,
-                extract_score: cand.score,
-                extract_reason: cand.reason.clone(),
-                tags: cand.tags.clone(),
-                signal: "skip".to_string(),
-                signal_reason: "분봉 데이터 부족".to_string(),
-                held: held_pos.is_some(),
-                bar_time: None,
-                entry_atr: None,
-            };
+            return MultiCandidateEval::base(cand, live_px, live_chg, "skip", "분봉 데이터 부족", held_pos.is_some());
         }
         if let Err(stale) = protections::check_candle_freshness(&candles, interval, Utc::now(), prov == "mock") {
-            return MultiCandidateEval {
-                symbol: cand.symbol.clone(),
-                name: cand.name.clone(),
-                price: live_px,
-                change_pct: live_chg,
-                extract_score: cand.score,
-                extract_reason: cand.reason.clone(),
-                tags: cand.tags.clone(),
-                signal: "skip".to_string(),
-                signal_reason: stale,
-                held: held_pos.is_some(),
-                bar_time: None,
-                entry_atr: None,
-            };
+            return MultiCandidateEval::base(cand, live_px, live_chg, "skip", stale, held_pos.is_some());
         }
 
         // Drop the last unfinished candle to match backtest parity
@@ -427,108 +403,53 @@ async fn evaluate_symbol_strategy(
         let entry_atr = strat.last_atr();
 
         if let Some(sell_o) = orders.iter().find(|o| o.side == "sell") {
-            return MultiCandidateEval {
-                symbol: cand.symbol.clone(),
-                name: cand.name.clone(),
-                price: eff_px,
-                change_pct: live_chg,
-                extract_score: cand.score,
-                extract_reason: cand.reason.clone(),
-                tags: cand.tags.clone(),
-                signal: "sell".to_string(),
-                signal_reason: sell_o.reason.clone(),
-                held: held_pos.is_some(),
-                bar_time,
-                entry_atr,
-            };
+            let mut ev = MultiCandidateEval::base(cand, eff_px, live_chg, "sell", &sell_o.reason, held_pos.is_some());
+            ev.bar_time = bar_time;
+            ev.entry_atr = entry_atr;
+            return ev;
         }
         if let Some(buy_o) = orders.iter().find(|o| o.side == "buy") {
-            return MultiCandidateEval {
-                symbol: cand.symbol.clone(),
-                name: cand.name.clone(),
-                price: eff_px,
-                change_pct: live_chg,
-                extract_score: cand.score,
-                extract_reason: cand.reason.clone(),
-                tags: cand.tags.clone(),
-                signal: "buy".to_string(),
-                signal_reason: buy_o.reason.clone(),
-                held: held_pos.is_some(),
-                bar_time,
-                entry_atr,
-            };
+            let mut ev = MultiCandidateEval::base(cand, eff_px, live_chg, "buy", &buy_o.reason, held_pos.is_some());
+            ev.bar_time = bar_time;
+            ev.entry_atr = entry_atr;
+            return ev;
         }
-        return MultiCandidateEval {
-            symbol: cand.symbol.clone(),
-            name: cand.name.clone(),
-            price: eff_px,
-            change_pct: live_chg,
-            extract_score: cand.score,
-            extract_reason: cand.reason.clone(),
-            tags: cand.tags.clone(),
-            signal: "watch".to_string(),
-            signal_reason: if held_pos.is_some() {
+        let mut ev = MultiCandidateEval::base(
+            cand,
+            eff_px,
+            live_chg,
+            "watch",
+            if held_pos.is_some() {
                 "보유 유지 (청산 신호 없음)".to_string()
             } else {
                 format!("{} 조건 대기 중", spec.name)
             },
-            held: held_pos.is_some(),
-            bar_time,
-            entry_atr,
-        };
+            held_pos.is_some(),
+        );
+        ev.bar_time = bar_time;
+        ev.entry_atr = entry_atr;
+        return ev;
     }
 
     // Daily-bar daytrade strategies: closing_bet, vol_breakout, gap_reversion
     let (prov, mut candles) = match market::get_candles(state, uid, market, &cand.symbol, Interval::D1, 120).await {
         Ok(v) => v,
         Err(e) => {
-            return MultiCandidateEval {
-                symbol: cand.symbol.clone(),
-                name: cand.name.clone(),
-                price: live_px,
-                change_pct: live_chg,
-                extract_score: cand.score,
-                extract_reason: cand.reason.clone(),
-                tags: cand.tags.clone(),
-                signal: "skip".to_string(),
-                signal_reason: format!("일봉 조회 실패: {}", e.message),
-                held: held_pos.is_some(),
-                bar_time: None,
-                entry_atr: None,
-            };
+            return MultiCandidateEval::base(
+                cand,
+                live_px,
+                live_chg,
+                "skip",
+                format!("일봉 조회 실패: {}", e.message),
+                held_pos.is_some(),
+            );
         }
     };
     if candles.len() < strat.warmup() + 2 {
-        return MultiCandidateEval {
-            symbol: cand.symbol.clone(),
-            name: cand.name.clone(),
-            price: live_px,
-            change_pct: live_chg,
-            extract_score: cand.score,
-            extract_reason: cand.reason.clone(),
-            tags: cand.tags.clone(),
-            signal: "skip".to_string(),
-            signal_reason: "일봉 데이터 부족".to_string(),
-            held: held_pos.is_some(),
-            bar_time: None,
-            entry_atr: None,
-        };
+        return MultiCandidateEval::base(cand, live_px, live_chg, "skip", "일봉 데이터 부족", held_pos.is_some());
     }
     if let Err(stale) = protections::check_candle_freshness(&candles, Interval::D1, Utc::now(), prov == "mock") {
-        return MultiCandidateEval {
-            symbol: cand.symbol.clone(),
-            name: cand.name.clone(),
-            price: live_px,
-            change_pct: live_chg,
-            extract_score: cand.score,
-            extract_reason: cand.reason.clone(),
-            tags: cand.tags.clone(),
-            signal: "skip".to_string(),
-            signal_reason: stale,
-            held: held_pos.is_some(),
-            bar_time: None,
-            entry_atr: None,
-        };
+        return MultiCandidateEval::base(cand, live_px, live_chg, "skip", stale, held_pos.is_some());
     }
 
     // Patch today's live close if quote is fresher
@@ -550,39 +471,31 @@ async fn evaluate_symbol_strategy(
     // Next-day open exit for overnight daytrade strategies (closing_bet, vol_breakout, gap_reversion)
     if let Some(hp) = held_pos {
         if !hp.entry_date.is_empty() && hp.entry_date.as_str() < today {
-            return MultiCandidateEval {
-                symbol: cand.symbol.clone(),
-                name: cand.name.clone(),
-                price: eff_px,
-                change_pct: live_chg,
-                extract_score: cand.score,
-                extract_reason: cand.reason.clone(),
-                tags: cand.tags.clone(),
-                signal: "sell".to_string(),
-                signal_reason: if cfg.strategy_id == "closing_bet" {
-                    "종가베팅 익일 시초가 청산".to_string()
+            let mut ev = MultiCandidateEval::base(
+                cand,
+                eff_px,
+                live_chg,
+                "sell",
+                if cfg.strategy_id == "closing_bet" {
+                    "종가베팅 익일 시초가 청산"
                 } else {
-                    "익일 시초가 자동 청산".to_string()
+                    "익일 시초가 자동 청산"
                 },
-                held: true,
-                bar_time: candles.last().map(|c| c.time),
-                entry_atr: None,
-            };
+                true,
+            );
+            ev.bar_time = candles.last().map(|c| c.time);
+            return ev;
         }
-        return MultiCandidateEval {
-            symbol: cand.symbol.clone(),
-            name: cand.name.clone(),
-            price: eff_px,
-            change_pct: live_chg,
-            extract_score: cand.score,
-            extract_reason: cand.reason.clone(),
-            tags: cand.tags.clone(),
-            signal: "watch".to_string(),
-            signal_reason: "당일 진입 보유 중 (내일 시초가 청산 예정)".to_string(),
-            held: true,
-            bar_time: candles.last().map(|c| c.time),
-            entry_atr: None,
-        };
+        let mut ev = MultiCandidateEval::base(
+            cand,
+            eff_px,
+            live_chg,
+            "watch",
+            "당일 진입 보유 중 (내일 시초가 청산 예정)",
+            true,
+        );
+        ev.bar_time = candles.last().map(|c| c.time);
+        return ev;
     }
 
     if cfg.strategy_id == "closing_bet" {
@@ -597,38 +510,25 @@ async fn evaluate_symbol_strategy(
             },
         );
         if let Some(buy_o) = orders.iter().find(|o| o.side == "buy") {
-            return MultiCandidateEval {
-                symbol: cand.symbol.clone(),
-                name: cand.name.clone(),
-                price: eff_px,
-                change_pct: live_chg,
-                extract_score: cand.score,
-                extract_reason: cand.reason.clone(),
-                tags: cand.tags.clone(),
-                signal: "buy".to_string(),
-                signal_reason: buy_o.reason.clone(),
-                held: false,
-                bar_time: bars.time.last().copied(),
-                entry_atr: strat.last_atr(),
-            };
+            let mut ev = MultiCandidateEval::base(cand, eff_px, live_chg, "buy", &buy_o.reason, false);
+            ev.bar_time = bars.time.last().copied();
+            ev.entry_atr = strat.last_atr();
+            return ev;
         }
-        return MultiCandidateEval {
-            symbol: cand.symbol.clone(),
-            name: cand.name.clone(),
-            price: eff_px,
-            change_pct: live_chg,
-            extract_score: cand.score,
-            extract_reason: cand.reason.clone(),
-            tags: cand.tags.clone(),
-            signal: "watch".to_string(),
-            signal_reason: "종가베팅 조건 미충족 (강한 양봉·고가근접 대기)".to_string(),
-            held: false,
-            bar_time: bars.time.last().copied(),
-            entry_atr: strat.last_atr(),
-        };
+        let mut ev = MultiCandidateEval::base(
+            cand,
+            eff_px,
+            live_chg,
+            "watch",
+            "종가베팅 조건 미충족 (강한 양봉·고가근접 대기)",
+            false,
+        );
+        ev.bar_time = bars.time.last().copied();
+        ev.entry_atr = strat.last_atr();
+        return ev;
     }
 
-    // vol_breakout / gap_reversion: evaluate past bars for today's trigger price vs live price
+    // vol_breakout / gap_reversion: evaluate past completed bars for today's trigger price vs live price
     let past: Vec<_> = candles
         .iter()
         .filter(|c| executor::day_of(c.time).as_str() < today)
@@ -640,6 +540,7 @@ async fn evaluate_symbol_strategy(
         &candles[..candles.len() - 1]
     };
     let bars = Bars::from_candles(eval_slice);
+    let noise20 = extractors::avg_noise_ratio(&bars, 20);
     strat.prepare(&bars);
     let orders = strat.on_bar(
         bars.len() - 1,
@@ -649,112 +550,150 @@ async fn evaluate_symbol_strategy(
             equity: slot_cash,
         },
     );
-    let today_open = live_open
-        .filter(|&x| x > 0.0)
-        .or_else(|| {
-            candles
+
+    // 3-stage today_open resolution: live quote open -> today's 1d bar -> today's first 5m bar open
+    let mut today_open_opt = live_open.filter(|&x| x > 0.0).or_else(|| {
+        candles
+            .iter()
+            .find(|c| executor::day_of(c.time).as_str() == today)
+            .map(|c| c.open)
+            .filter(|&x| x > 0.0)
+    });
+    if today_open_opt.is_none() && cfg.strategy_id == "vol_breakout" {
+        if let Ok((_, m5)) = market::get_candles(state, uid, market, &cand.symbol, Interval::M5, 60).await {
+            today_open_opt = m5
                 .iter()
-                .find(|c| executor::day_of(c.time).as_str() == today)
-                .map(|c| c.open)
-        })
-        .unwrap_or(eff_px);
+                .find(|c| executor::day_of(c.time).as_str() == today && c.open > 0.0)
+                .map(|c| c.open);
+        }
+    }
 
     if let Some(buy_o) = orders.iter().find(|o| o.side == "buy") {
-        if let Some(sfo) = buy_o.stop_from_open {
-            let trigger = today_open + sfo;
-            if eff_px >= trigger {
-                return MultiCandidateEval {
-                    symbol: cand.symbol.clone(),
-                    name: cand.name.clone(),
-                    price: eff_px,
-                    change_pct: live_chg,
-                    extract_score: cand.score,
-                    extract_reason: cand.reason.clone(),
-                    tags: cand.tags.clone(),
-                    signal: "buy".to_string(),
-                    signal_reason: format!("{} 충족 (현재 {eff_px:.2} ≥ 돌파가 {trigger:.2})", buy_o.reason),
-                    held: false,
-                    bar_time: candles.last().map(|c| c.time),
-                    entry_atr: strat.last_atr(),
-                };
-            }
-            return MultiCandidateEval {
-                symbol: cand.symbol.clone(),
-                name: cand.name.clone(),
-                price: eff_px,
-                change_pct: live_chg,
-                extract_score: cand.score,
-                extract_reason: cand.reason.clone(),
-                tags: cand.tags.clone(),
-                signal: "watch".to_string(),
-                signal_reason: format!("돌파 대기 (목표 ≥ {trigger:.2} · 현재 {eff_px:.2})"),
-                held: false,
-                bar_time: candles.last().map(|c| c.time),
-                entry_atr: strat.last_atr(),
+        if buy_o.stop_from_open.is_some() {
+            let Some(today_open) = today_open_opt else {
+                let mut ev = MultiCandidateEval::base(cand, eff_px, live_chg, "watch", "오늘 시가 수신 대기 중", false);
+                ev.noise_ratio = noise20;
+                return ev;
             };
+            let prev_idx = bars.len() - 1;
+            let prev_range = (bars.high[prev_idx] - bars.low[prev_idx]).max(0.0);
+            let base_k = bot
+                .get("params")
+                .and_then(|p| p.get("k"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.5);
+            let (eff_k, trigger) = compute_vol_breakout_trigger(
+                today_open,
+                prev_range,
+                base_k,
+                noise20,
+                cfg.use_noise_k,
+            );
+            let dist_pct = if eff_px > 0.0 {
+                (trigger / eff_px - 1.0) * 100.0
+            } else {
+                0.0
+            };
+            let k_tag = if cfg.use_noise_k {
+                format!("동적노이즈 K={eff_k:.2}")
+            } else {
+                format!("K={eff_k:.2}")
+            };
+            let hit = eff_px >= trigger && prev_range > 0.0;
+            let reason = if hit {
+                format!("변동성 돌파 충족 ({k_tag} · 현재 {eff_px:.2} ≥ 돌파가 {trigger:.2})")
+            } else {
+                format!("돌파 대기 (목표 ≥ {trigger:.2} · {dist_pct:+.2}% 남음 · {k_tag})")
+            };
+            let mut ev = MultiCandidateEval::base(
+                cand,
+                eff_px,
+                live_chg,
+                if hit { "buy" } else { "watch" },
+                reason,
+                false,
+            );
+            ev.bar_time = candles.last().map(|c| c.time);
+            ev.entry_atr = strat.last_atr();
+            ev.today_open = Some(today_open);
+            ev.trigger_price = Some(trigger);
+            ev.distance_pct = Some(dist_pct);
+            ev.applied_k = Some(eff_k);
+            ev.noise_ratio = noise20;
+            return ev;
         }
         if let Some(lim) = buy_o.limit {
-            if eff_px <= lim {
-                return MultiCandidateEval {
-                    symbol: cand.symbol.clone(),
-                    name: cand.name.clone(),
-                    price: eff_px,
-                    change_pct: live_chg,
-                    extract_score: cand.score,
-                    extract_reason: cand.reason.clone(),
-                    tags: cand.tags.clone(),
-                    signal: "buy".to_string(),
-                    signal_reason: format!("{} 충족 (현재 {eff_px:.2} ≤ 목표가 {lim:.2})", buy_o.reason),
-                    held: false,
-                    bar_time: candles.last().map(|c| c.time),
-                    entry_atr: strat.last_atr(),
-                };
-            }
-            return MultiCandidateEval {
-                symbol: cand.symbol.clone(),
-                name: cand.name.clone(),
-                price: eff_px,
-                change_pct: live_chg,
-                extract_score: cand.score,
-                extract_reason: cand.reason.clone(),
-                tags: cand.tags.clone(),
-                signal: "watch".to_string(),
-                signal_reason: format!("갭 매수 대기 (목표 ≤ {lim:.2} · 현재 {eff_px:.2})"),
-                held: false,
-                bar_time: candles.last().map(|c| c.time),
-                entry_atr: strat.last_atr(),
+            let dist_pct = if eff_px > 0.0 {
+                (lim / eff_px - 1.0) * 100.0
+            } else {
+                0.0
             };
+            let hit = eff_px <= lim;
+            let reason = if hit {
+                format!("{} 충족 (현재 {eff_px:.2} ≤ 목표가 {lim:.2})", buy_o.reason)
+            } else {
+                format!("갭 매수 대기 (목표 ≤ {lim:.2} · 현재 {eff_px:.2})")
+            };
+            let mut ev = MultiCandidateEval::base(
+                cand,
+                eff_px,
+                live_chg,
+                if hit { "buy" } else { "watch" },
+                reason,
+                false,
+            );
+            ev.bar_time = candles.last().map(|c| c.time);
+            ev.entry_atr = strat.last_atr();
+            ev.today_open = today_open_opt;
+            ev.trigger_price = Some(lim);
+            ev.distance_pct = Some(dist_pct);
+            ev.noise_ratio = noise20;
+            return ev;
         }
-        return MultiCandidateEval {
-            symbol: cand.symbol.clone(),
-            name: cand.name.clone(),
-            price: eff_px,
-            change_pct: live_chg,
-            extract_score: cand.score,
-            extract_reason: cand.reason.clone(),
-            tags: cand.tags.clone(),
-            signal: "buy".to_string(),
-            signal_reason: buy_o.reason.clone(),
-            held: false,
-            bar_time: candles.last().map(|c| c.time),
-            entry_atr: strat.last_atr(),
-        };
+        let mut ev = MultiCandidateEval::base(cand, eff_px, live_chg, "buy", &buy_o.reason, false);
+        ev.bar_time = candles.last().map(|c| c.time);
+        ev.entry_atr = strat.last_atr();
+        ev.today_open = today_open_opt;
+        ev.noise_ratio = noise20;
+        return ev;
     }
 
-    MultiCandidateEval {
-        symbol: cand.symbol.clone(),
-        name: cand.name.clone(),
-        price: eff_px,
-        change_pct: live_chg,
-        extract_score: cand.score,
-        extract_reason: cand.reason.clone(),
-        tags: cand.tags.clone(),
-        signal: "watch".to_string(),
-        signal_reason: "매수 조건 미충족 (추세 필터 대기)".to_string(),
-        held: false,
-        bar_time: candles.last().map(|c| c.time),
-        entry_atr: strat.last_atr(),
+    let mut ev = MultiCandidateEval::base(
+        cand,
+        eff_px,
+        live_chg,
+        "watch",
+        "매수 조건 미충족 (이평 추세 필터 대기)",
+        false,
+    );
+    ev.bar_time = candles.last().map(|c| c.time);
+    ev.entry_atr = strat.last_atr();
+    ev.today_open = today_open_opt;
+    ev.noise_ratio = noise20;
+    if cfg.strategy_id == "vol_breakout" {
+        if let Some(today_open) = today_open_opt {
+            let prev_idx = bars.len() - 1;
+            let prev_range = (bars.high[prev_idx] - bars.low[prev_idx]).max(0.0);
+            let base_k = bot
+                .get("params")
+                .and_then(|p| p.get("k"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.5);
+            let (eff_k, trigger) = compute_vol_breakout_trigger(
+                today_open,
+                prev_range,
+                base_k,
+                noise20,
+                cfg.use_noise_k,
+            );
+            ev.trigger_price = Some(trigger);
+            ev.applied_k = Some(eff_k);
+            if eff_px > 0.0 {
+                ev.distance_pct = Some((trigger / eff_px - 1.0) * 100.0);
+            }
+        }
     }
+    ev
 }
 
 async fn extract_for_bot(
@@ -859,6 +798,7 @@ pub async fn preview(state: &AppState, bot: &Value, today: &str) -> ApiResult<Va
             atr_pct: None,
             rsi2: None,
             ibs: None,
+            noise_ratio: None,
             strength_hint: None,
             score: 100.0,
             qualified: true,
@@ -898,7 +838,7 @@ pub async fn preview(state: &AppState, bot: &Value, today: &str) -> ApiResult<Va
         let mut ev = evaluate_symbol_strategy(state, bot, &cfg, today, cand, None).await;
         if ev.signal == "buy" && stopped_set.contains(&cand.symbol) {
             ev.signal = "skip".to_string();
-            ev.signal_reason = "당일 손절 종목 재진입 차단".to_string();
+            ev.signal_reason = "당일 청산/손절 종목 재진입 차단".to_string();
         }
         evals.push(ev);
     }
@@ -1210,6 +1150,26 @@ pub async fn run_step(
     let (mt_scale, mt_tag, _) = check_market_timing_info(state, bot, today).await;
     let exit_all_bear = mt_tag == "exit_all:bear";
 
+    // Track symbols that already have an unsettled live broker order to prevent duplicate submissions
+    let mut pending_sell_syms: HashSet<String> = HashSet::new();
+    let mut pending_buy_syms: HashSet<String> = HashSet::new();
+    if mode == "live" {
+        if let Some(arr) = bot["state"]["live"]["pending"].as_array() {
+            for p in arr {
+                let sym = p.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
+                let side = p.get("side").and_then(|v| v.as_str()).unwrap_or("");
+                if sym.is_empty() {
+                    continue;
+                }
+                if side.eq_ignore_ascii_case("SELL") {
+                    pending_sell_syms.insert(sym.to_string());
+                } else if side.eq_ignore_ascii_case("BUY") {
+                    pending_buy_syms.insert(sym.to_string());
+                }
+            }
+        }
+    }
+
     // 2. Exit monitoring on ALL open positions (common risk stops + strategy exit + market timing)
     let held = open_positions_vec(&bot["state"][&sk]);
     let mut exits = 0usize;
@@ -1244,6 +1204,7 @@ pub async fn run_step(
             atr_pct: None,
             rsi2: None,
             ibs: None,
+            noise_ratio: None,
             strength_hint: None,
             score: 100.0,
             qualified: true,
@@ -1258,10 +1219,14 @@ pub async fn run_step(
         held_evals.push(ev);
 
         if let Some((reason, is_loss)) = exit_decision {
+            if mode == "live" && pending_sell_syms.contains(&hp.symbol) {
+                continue;
+            }
             exits += 1;
+            let same_day_overnight_exit = !is_intraday && hp.entry_date.as_str() == today;
             if mode == "paper" {
                 let pnl = paper_sell(&mut bot["state"]["paper"], &hp.symbol, px, c, today, &reason);
-                if is_loss || pnl < 0.0 {
+                if is_loss || pnl < 0.0 || same_day_overnight_exit {
                     mark_stopped_today(&mut bot["state"]["paper"], today, &hp.symbol);
                 }
                 bots::log(
@@ -1279,9 +1244,11 @@ pub async fn run_step(
                 if send_live_order(state, bot, &hp.symbol, "SELL", hp.qty as i64, px, &cid, today, &reason)
                     .await
                     .is_ok()
-                    && is_loss
                 {
-                    mark_stopped_today(&mut bot["state"]["live"], today, &hp.symbol);
+                    pending_sell_syms.insert(hp.symbol.clone());
+                    if is_loss || same_day_overnight_exit {
+                        mark_stopped_today(&mut bot["state"]["live"], today, &hp.symbol);
+                    }
                 }
             }
         }
@@ -1290,7 +1257,8 @@ pub async fn run_step(
     // 3. Entry scan over extracted multi-stock basket
     let cur_held = open_positions_vec(&bot["state"][&sk]);
     let held_set: HashSet<String> = cur_held.iter().map(|h| h.symbol.clone()).collect();
-    let open_slots = cfg.max_positions.saturating_sub(cur_held.len());
+    let occupied_slots = cur_held.len() + pending_buy_syms.len();
+    let open_slots = cfg.max_positions.saturating_sub(occupied_slots);
     let used_trades = bot["state"][&sk]["today_trades_count"].as_u64().unwrap_or(0) as usize;
 
     let entry_window_ok = if force_manual {
@@ -1318,7 +1286,7 @@ pub async fn run_step(
         let mut ev = evaluate_symbol_strategy(state, bot, &cfg, today, cand, None).await;
         if ev.signal == "buy" && stopped_set.contains(&cand.symbol) {
             ev.signal = "skip".to_string();
-            ev.signal_reason = "당일 손절 종목 재진입 차단".to_string();
+            ev.signal_reason = "당일 청산/손절 종목 재진입 차단".to_string();
         }
         scan_evals.push(ev);
     }
@@ -1349,7 +1317,12 @@ pub async fn run_step(
 
             for ev in scan_evals
                 .iter()
-                .filter(|e| e.signal == "buy" && !held_set.contains(&e.symbol) && !stopped_set.contains(&e.symbol))
+                .filter(|e| {
+                    e.signal == "buy"
+                        && !held_set.contains(&e.symbol)
+                        && !stopped_set.contains(&e.symbol)
+                        && !pending_buy_syms.contains(&e.symbol)
+                })
                 .take(open_slots)
             {
                 let cur_trades = bot["state"][&sk]["today_trades_count"].as_u64().unwrap_or(0) as usize;
@@ -1438,4 +1411,33 @@ pub async fn run_step(
         "exits": exits,
         "candidates": scan_evals.len(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_noise_k_scales_breakout_trigger_by_noise_ratio() {
+        // Fixed K = 0.5: open 10,000 + 0.5 * 1,000 = 10,500
+        let (k_fixed, trig_fixed) = compute_vol_breakout_trigger(10_000.0, 1_000.0, 0.5, Some(0.32), false);
+        assert!((k_fixed - 0.5).abs() < 1e-9);
+        assert!((trig_fixed - 10_500.0).abs() < 1e-6);
+
+        // Dynamic Noise K on clean stock (noise 0.32): enters earlier at 10,320
+        let (k_clean, trig_clean) = compute_vol_breakout_trigger(10_000.0, 1_000.0, 0.5, Some(0.32), true);
+        assert!((k_clean - 0.32).abs() < 1e-9);
+        assert!((trig_clean - 10_320.0).abs() < 1e-6);
+
+        // Dynamic Noise K on noisy whipsaw stock (noise 0.78): demands wider 10,780 breakout
+        let (k_noisy, trig_noisy) = compute_vol_breakout_trigger(10_000.0, 1_000.0, 0.5, Some(0.78), true);
+        assert!((k_noisy - 0.78).abs() < 1e-9);
+        assert!((trig_noisy - 10_780.0).abs() < 1e-6);
+
+        // Extreme noise gets safely clamped to [0.25, 0.85]
+        let (k_lo, _) = compute_vol_breakout_trigger(10_000.0, 1_000.0, 0.5, Some(0.05), true);
+        let (k_hi, _) = compute_vol_breakout_trigger(10_000.0, 1_000.0, 0.5, Some(0.99), true);
+        assert!((k_lo - 0.25).abs() < 1e-9);
+        assert!((k_hi - 0.85).abs() < 1e-9);
+    }
 }

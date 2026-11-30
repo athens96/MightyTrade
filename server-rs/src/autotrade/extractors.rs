@@ -89,6 +89,17 @@ pub const EXTRACTORS: &[ExtractorMeta] = &[
         recommended_strategies: &["vwap_pullback", "hod_breakout", "red_to_green", "closing_bet"],
     },
     ExtractorMeta {
+        id: "larry_low_noise",
+        name: "저노이즈 변동성 돌파 최적주 (래리 윌리엄스 전용)",
+        badge: "🎯 저노이즈돌파",
+        kind: "algorithmic",
+        summary: "최근 20일 윗·아랫꼬리(노이즈 비율)가 적고 방향성이 깔끔한 상승 추세 종목을 선별해 변동성 돌파 승률을 극대화합니다",
+        description: "래리 윌리엄스 멀티 종목 포트폴리오의 핵심 지표인 20일 평균 노이즈 비율(1 - |종가-시가|/(고가-저가))이 낮고, 20일 이동평균선 위 상승 추세와 충분한 일중 변동폭(ATR 1.5% 이상)을 갖춘 종목을 우선 추출합니다.",
+        uses_universe: true,
+        kr_only: false,
+        recommended_strategies: &["vol_breakout", "orb_breakout", "hod_breakout", "closing_bet"],
+    },
+    ExtractorMeta {
         id: "volume_surge",
         name: "거래량 폭발 · 대금 급증 주도주",
         badge: "🔥 거래량폭발",
@@ -214,6 +225,7 @@ pub struct ExtractedStock {
     pub atr_pct: Option<f64>,
     pub rsi2: Option<f64>,
     pub ibs: Option<f64>,
+    pub noise_ratio: Option<f64>,
     pub strength_hint: Option<f64>,
     pub score: f64,
     pub qualified: bool,
@@ -233,12 +245,39 @@ impl ExtractedStock {
             "atr_pct": self.atr_pct.map(|x| round_n(x, 2)),
             "rsi2": self.rsi2.map(|x| round_n(x, 1)),
             "ibs": self.ibs.map(|x| round_n(x, 2)),
+            "noise_ratio": self.noise_ratio.map(|x| round_n(x, 3)),
             "strength_hint": self.strength_hint.map(|x| round_n(x, 1)),
             "score": round_n(self.score, 1),
             "qualified": self.qualified,
             "reason": self.reason,
             "tags": self.tags,
         })
+    }
+}
+
+/// Computes the average Larry Williams noise ratio (`1 - |close - open| / (high - low)`)
+/// over the last `window` bars (default 20). Lower noise means cleaner directional breakouts.
+pub fn avg_noise_ratio(bars: &Bars, window: usize) -> Option<f64> {
+    let n = bars.len();
+    if n == 0 || window == 0 {
+        return None;
+    }
+    let start = n.saturating_sub(window);
+    let mut sum = 0.0;
+    let mut cnt = 0usize;
+    for j in start..n {
+        let rng = bars.high[j] - bars.low[j];
+        if rng > 1e-9 {
+            let body = (bars.close[j] - bars.open[j]).abs();
+            let noise = (1.0 - (body / rng)).clamp(0.0, 1.0);
+            sum += noise;
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        None
+    } else {
+        Some(sum / cnt as f64)
     }
 }
 
@@ -301,6 +340,7 @@ pub fn score_bars_for_extractor(
         1.0
     };
 
+    let sma5 = ind::sma(&bars.close, 5)[i].unwrap_or(last_c);
     let sma20 = ind::sma(&bars.close, 20)[i].unwrap_or(last_c);
     let sma60 = ind::sma(&bars.close, 60.min(n))[i].unwrap_or(sma20);
     let atr14 = ind::atr(&bars.high, &bars.low, &bars.close, 14)[i].unwrap_or(0.0);
@@ -316,6 +356,7 @@ pub fn score_bars_for_extractor(
     } else {
         0.5
     };
+    let noise20 = avg_noise_ratio(bars, 20).unwrap_or(0.55);
 
     let h20_start = n.saturating_sub(20);
     let high20 = bars.high[h20_start..n]
@@ -352,6 +393,39 @@ pub fn score_bars_for_extractor(
 
     let mut tags: Vec<String> = Vec::new();
     let (score, qualified, reason) = match extractor_id {
+        "larry_low_noise" => {
+            let trend_ok = last_c >= sma20 || last_c >= sma5;
+            let ok = noise20 <= 0.56
+                && trend_ok
+                && atr_pct >= 1.4
+                && vol_ratio >= 0.75
+                && (-5.0..=24.0).contains(&chg_pct);
+            let clean_score = (1.0 - noise20).clamp(0.0, 1.0) * 90.0;
+            let trend_bonus = if last_c >= sma20 && last_c >= sma5 {
+                22.0
+            } else if trend_ok {
+                12.0
+            } else {
+                0.0
+            };
+            let sc = clean_score
+                + trend_bonus
+                + atr_pct.clamp(0.0, 7.0) * 4.5
+                + vol_ratio.min(4.0) * 6.0
+                + if ok { 100.0 } else { 0.0 };
+            tags.push(format!("노이즈 {noise20:.2}"));
+            tags.push(format!("ATR {atr_pct:.1}%"));
+            if last_c >= sma20 {
+                tags.push("20일선↑".to_string());
+            } else if last_c >= sma5 {
+                tags.push("5일선↑".to_string());
+            }
+            tags.push(format!("거래량 {vol_ratio:.1}x"));
+            let rsn = format!(
+                "20일 평균 노이즈 {noise20:.2} (낮을수록 깔끔한 추세) · ATR {atr_pct:.1}% · 거래량 {vol_ratio:.1}배"
+            );
+            (sc, ok, rsn)
+        }
         "volume_surge" => {
             let ok = vol_ratio >= 1.4 && (-3.0..=25.0).contains(&chg_pct);
             let sc = vol_ratio.min(8.0) * 18.0
@@ -510,6 +584,7 @@ pub fn score_bars_for_extractor(
         atr_pct: Some(atr_pct),
         rsi2: Some(rsi2),
         ibs: Some(ibs),
+        noise_ratio: Some(noise20),
         strength_hint: None,
         score,
         qualified,
@@ -600,6 +675,7 @@ pub async fn extract_candidates(
                 atr_pct: None,
                 rsi2: None,
                 ibs: None,
+                noise_ratio: None,
                 strength_hint: None,
                 score: 100.0 - (out.len() as f64),
                 qualified: true,
@@ -637,6 +713,7 @@ pub async fn extract_candidates(
                 atr_pct: None,
                 rsi2: None,
                 ibs: None,
+                noise_ratio: None,
                 strength_hint: None,
                 score: 100.0 - (out.len() as f64),
                 qualified: true,
@@ -697,6 +774,7 @@ pub async fn extract_candidates(
                 atr_pct: None,
                 rsi2: None,
                 ibs: None,
+                noise_ratio: None,
                 strength_hint: str_hint,
                 score: 100.0 + str_hint.unwrap_or(100.0) * 0.2 + chg.max(0.0),
                 qualified: true,
@@ -869,6 +947,60 @@ mod tests {
 
         let ve = score_bars_for_extractor("volatility_expansion", "005930", "삼성전자", &bars, None).unwrap();
         assert!(ve.qualified, "expected volatility_expansion qualified: {ve:?}");
+
+        let ln = score_bars_for_extractor("larry_low_noise", "005930", "삼성전자", &bars, None).unwrap();
+        assert!(ln.noise_ratio.is_some());
+    }
+
+    #[test]
+    fn larry_low_noise_prefers_clean_trending_bars_over_whipsaw_bars() {
+        let n = 35;
+        // Clean directional bars: open near low, close near high (noise ~ 0.15), ATR ~ 3%
+        let mut clean_o = Vec::with_capacity(n);
+        let mut clean_h = Vec::with_capacity(n);
+        let mut clean_l = Vec::with_capacity(n);
+        let mut clean_c = Vec::with_capacity(n);
+        let vols = vec![150_000.0; n];
+        let mut px = 100.0;
+        for _ in 0..n {
+            let o = px;
+            let l = o * 0.997;
+            let c = o * 1.024;
+            let h = c * 1.003;
+            clean_o.push(o);
+            clean_l.push(l);
+            clean_c.push(c);
+            clean_h.push(h);
+            px = c * 0.99;
+        }
+        let clean_bars = synthetic_bars(&clean_c, &clean_o, &clean_h, &clean_l, &vols);
+
+        // Whipsaw doji bars: huge wicks, tiny body (noise ~ 0.90)
+        let mut noisy_o = Vec::with_capacity(n);
+        let mut noisy_h = Vec::with_capacity(n);
+        let mut noisy_l = Vec::with_capacity(n);
+        let mut noisy_c = Vec::with_capacity(n);
+        let mut px2 = 100.0;
+        for _ in 0..n {
+            let o = px2;
+            let h = o * 1.03;
+            let l = o * 0.97;
+            let c = o * 1.003;
+            noisy_o.push(o);
+            noisy_h.push(h);
+            noisy_l.push(l);
+            noisy_c.push(c);
+            px2 = c;
+        }
+        let noisy_bars = synthetic_bars(&noisy_c, &noisy_o, &noisy_h, &noisy_l, &vols);
+
+        let clean = score_bars_for_extractor("larry_low_noise", "005930", "삼성전자", &clean_bars, None).unwrap();
+        let noisy = score_bars_for_extractor("larry_low_noise", "000660", "SK하이닉스", &noisy_bars, None).unwrap();
+        assert!(clean.qualified, "clean bars should qualify: {clean:?}");
+        assert!(!noisy.qualified, "noisy doji bars should not qualify: {noisy:?}");
+        assert!(clean.noise_ratio.unwrap() < 0.35);
+        assert!(noisy.noise_ratio.unwrap() > 0.80);
+        assert!(clean.score > noisy.score);
     }
 
     #[test]

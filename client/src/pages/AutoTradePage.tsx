@@ -221,6 +221,11 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
         {isMultiDt ? (
           <>
             <b>🔥 멀티 종목 단타 · {meta?.name ?? bot.strategy}</b>
+            {bot.strategy === 'vol_breakout' && (
+              bot.use_noise_k
+                ? <> · <b>🎯 동적 노이즈 K (종목별 자동)</b></>
+                : <> · 고정 K={bot.params?.k ?? 0.5}</>
+            )}
             {' '}· 추출 로직: <b>{extMeta ? `${extMeta.badge} ${extMeta.name}` : bot.extractor ?? '거래량 폭발'}</b>
             {bot.extractor === 'custom_list' && bot.custom_symbols?.length ? ` (${bot.custom_symbols.join(', ')})` : ''}
             {bot.extractor === 'kiwoom_condition' ? ` (#${bot.condition_seq}${bot.condition_name ? ` ${bot.condition_name}` : ''})` : ''}
@@ -604,10 +609,15 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
 
       {isMultiDt && (() => {
         const cands = evaluation?.candidates ?? s.last_candidates ?? []
+        const isVolBreakout = bot.strategy === 'vol_breakout'
         return (
           <>
             <div className="account-head" style={{ marginTop: 4 }}>
-              <h4 style={{ margin: 0 }}>🔍 추출 후보 &amp; 전략 신호 스캔 ({cands.length}종목)</h4>
+              <h4 style={{ margin: 0 }}>
+                {isVolBreakout
+                  ? `⚡ 변동성 돌파 실시간 감시 (${cands.length}종목)`
+                  : `🔍 추출 후보 & 전략 신호 스캔 (${cands.length}종목)`}
+              </h4>
               {s.last_extract_at && (
                 <span className="muted small">
                   최근 추출: {new Date(s.last_extract_at).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', hour12: false })}
@@ -626,43 +636,118 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
             </div>
             {cands.length > 0 ? (
               <div className="trades-wrap">
-                <table className="trades left-first">
-                  <thead>
-                    <tr><th>종목</th><th>현재가</th><th>등락률</th><th>점수 · 추출 근거</th><th>전략 판정</th></tr>
-                  </thead>
-                  <tbody>
-                    {cands.map((c) => (
-                      <tr key={c.symbol}>
-                        <td>
-                          <b>{c.name !== c.symbol ? `${c.name} (${c.symbol})` : c.symbol}</b>
-                          {c.held && <span className="match-badge">보유 중</span>}
-                        </td>
-                        <td>{c.price > 0 ? money(bot, c.price) : '-'}</td>
-                        <td className={cls(c.change_pct)}>{pct(c.change_pct)}</td>
-                        <td className="small">
-                          <b>{c.score.toFixed(0)}점</b>{' '}
-                          {c.tags && c.tags.length > 0 ? (
-                            <span className="reason-tags" style={{ display: 'inline-flex', verticalAlign: 'middle' }}>
-                              {c.tags.map((tg, idx) => <span key={idx} className="reason-tag">{tg}</span>)}
-                            </span>
-                          ) : (
-                            <span className="muted">{c.extract_reason ?? '-'}</span>
-                          )}
-                        </td>
-                        <td className="small">
-                          {c.signal === 'buy'
-                            ? <span className="up"><b>✓ 매수 신호</b> — {c.signal_reason}</span>
-                            : c.signal === 'sell'
-                              ? <span className="down"><b>↘ 매도 신호</b> — {c.signal_reason}</span>
-                              : <span className="muted">{c.signal_reason ?? c.reject_reason ?? '대기 중'}</span>}
-                        </td>
+                {isVolBreakout ? (
+                  <table className="trades left-first">
+                    <thead>
+                      <tr>
+                        <th>종목</th>
+                        <th>오늘 시가</th>
+                        <th>현재가</th>
+                        <th>목표 돌파가 (K)</th>
+                        <th>돌파 거리</th>
+                        <th>추출 근거</th>
+                        <th>전략 판정</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {cands.map((c) => (
+                        <tr key={c.symbol}>
+                          <td>
+                            <b>{c.name !== c.symbol ? `${c.name} (${c.symbol})` : c.symbol}</b>
+                            {c.held && <span className="match-badge">보유 중</span>}
+                          </td>
+                          <td className="muted">{c.today_open != null && c.today_open > 0 ? money(bot, c.today_open) : '-'}</td>
+                          <td>
+                            <div>{c.price > 0 ? money(bot, c.price) : '-'}</div>
+                            <span className={`small ${cls(c.change_pct)}`}>{pct(c.change_pct)}</span>
+                          </td>
+                          <td>
+                            {c.trigger_price != null && c.trigger_price > 0 ? (
+                              <>
+                                <b>{money(bot, c.trigger_price)}</b>
+                                <div className="small muted">
+                                  {bot.use_noise_k ? '동적 ' : ''}K={(c.applied_k ?? bot.params?.k ?? 0.5).toFixed(2)}
+                                </div>
+                              </>
+                            ) : '-'}
+                          </td>
+                          <td className="small">
+                            {c.distance_pct != null ? (
+                              c.distance_pct <= 0 ? (
+                                <span className="up"><b>🔥 돌파 (+{Math.abs(c.distance_pct).toFixed(2)}%)</b></span>
+                              ) : (
+                                <span className={c.distance_pct <= 0.8 ? 'up' : 'muted'}>
+                                  +{c.distance_pct.toFixed(2)}% 남음
+                                </span>
+                              )
+                            ) : '-'}
+                          </td>
+                          <td className="small">
+                            <b>{c.score.toFixed(0)}점</b>{' '}
+                            {c.tags && c.tags.length > 0 ? (
+                              <span className="reason-tags" style={{ display: 'inline-flex', verticalAlign: 'middle' }}>
+                                {c.tags.map((tg, idx) => <span key={idx} className="reason-tag">{tg}</span>)}
+                              </span>
+                            ) : c.noise_ratio != null ? (
+                              <span className="reason-tag">노이즈 {c.noise_ratio.toFixed(2)}</span>
+                            ) : (
+                              <span className="muted">{c.extract_reason ?? '-'}</span>
+                            )}
+                          </td>
+                          <td className="small">
+                            {c.signal === 'buy'
+                              ? <span className="up"><b>✓ 돌파 매수</b> — {c.signal_reason}</span>
+                              : c.signal === 'sell'
+                                ? <span className="down"><b>↘ 매도 신호</b> — {c.signal_reason}</span>
+                                : <span className="muted">{c.signal_reason ?? c.reject_reason ?? '대기 중'}</span>}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                ) : (
+                  <table className="trades left-first">
+                    <thead>
+                      <tr><th>종목</th><th>현재가</th><th>등락률</th><th>점수 · 추출 근거</th><th>전략 판정</th></tr>
+                    </thead>
+                    <tbody>
+                      {cands.map((c) => (
+                        <tr key={c.symbol}>
+                          <td>
+                            <b>{c.name !== c.symbol ? `${c.name} (${c.symbol})` : c.symbol}</b>
+                            {c.held && <span className="match-badge">보유 중</span>}
+                          </td>
+                          <td>{c.price > 0 ? money(bot, c.price) : '-'}</td>
+                          <td className={cls(c.change_pct)}>{pct(c.change_pct)}</td>
+                          <td className="small">
+                            <b>{c.score.toFixed(0)}점</b>{' '}
+                            {c.tags && c.tags.length > 0 ? (
+                              <span className="reason-tags" style={{ display: 'inline-flex', verticalAlign: 'middle' }}>
+                                {c.tags.map((tg, idx) => <span key={idx} className="reason-tag">{tg}</span>)}
+                              </span>
+                            ) : (
+                              <span className="muted">{c.extract_reason ?? '-'}</span>
+                            )}
+                          </td>
+                          <td className="small">
+                            {c.signal === 'buy'
+                              ? <span className="up"><b>✓ 매수 신호</b> — {c.signal_reason}</span>
+                              : c.signal === 'sell'
+                                ? <span className="down"><b>↘ 매도 신호</b> — {c.signal_reason}</span>
+                                : <span className="muted">{c.signal_reason ?? c.reject_reason ?? '대기 중'}</span>}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
               </div>
             ) : (
-              <p className="muted small">위 [🔍 지금 추출·신호 점검] 버튼을 누르면 설정한 추출 로직으로 후보 종목을 뽑아 각 종목의 전략 신호를 한눈에 확인할 수 있습니다.</p>
+              <p className="muted small">
+                {isVolBreakout
+                  ? '위 [🔍 지금 추출·신호 점검] 버튼을 누르면 저노이즈 후보 종목의 오늘 시가·목표 돌파가(K)·돌파까지 남은 거리를 한눈에 확인할 수 있습니다.'
+                  : '위 [🔍 지금 추출·신호 점검] 버튼을 누르면 설정한 추출 로직으로 후보 종목을 뽑아 각 종목의 전략 신호를 한눈에 확인할 수 있습니다.'}
+              </p>
             )}
           </>
         )
