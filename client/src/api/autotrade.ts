@@ -185,6 +185,7 @@ export interface Bot {
   locked_at?: string | null
   daily_locked_date?: string | null
   daily_locked_symbols?: string[]
+  symbol_names?: Record<string, string>
   use_noise_k?: boolean
   scan_limit?: number
   condition_seq?: string
@@ -296,6 +297,7 @@ export interface BotInput {
   locked_at?: string | null
   daily_locked_date?: string | null
   daily_locked_symbols?: string[]
+  symbol_names?: Record<string, string>
   use_noise_k?: boolean
   scan_limit?: number
   condition_seq?: string

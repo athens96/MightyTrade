@@ -339,6 +339,13 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
       } else if (isMultiDt) {
         if (!meta) return
         const full = Object.fromEntries(meta.params.map((p) => [p.key, value(p.key, p.default)]))
+        const symNames: Record<string, string> = {}
+        for (const w of watch) {
+          if (w.market === market && w.name && w.name !== w.symbol) symNames[w.symbol.toUpperCase()] = w.name
+        }
+        for (const it of extPreview?.items ?? []) {
+          if (it.name && it.name !== it.symbol) symNames[it.symbol.toUpperCase()] = it.name
+        }
         await onSubmit({
           kind: 'multi_daytrade',
           name: name || undefined,
@@ -352,6 +359,7 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
               : extractMode === 'once'
                 ? lockedSymbols
                 : [],
+          symbol_names: Object.keys(symNames).length > 0 ? symNames : undefined,
           params: full,
           extractor: dtExtractor,
           universe: dtUniverse,
@@ -578,7 +586,7 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
                     setDtMaxPos(3)
                     setDtMaxTrades(6)
                     setStopLossPct(3)
-                    setExtPreview(null)
+                    void runExtractorPreview(false, { extractor: 'larry_low_noise', limit: 8, lockResult: false })
                   }}
                 >
                   <b>📅 매일 새로 추출로 적용</b>
@@ -1268,6 +1276,53 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
                     : '🔍 추출 종목 미리보기'}
               </button>
             </div>
+            {isMultiDt && dtExtractor === 'custom_list' && (() => {
+              const parsed = Array.from(new Set(dtCustom.split(/[\s,;]+/).map((s) => s.trim().toUpperCase()).filter(Boolean)))
+              if (!parsed.length) return null
+              return (
+                <div className="locked-symbols-bar">
+                  <div className="small">
+                    <b>📋 직접 픽한 감시 종목 ({parsed.length}개)</b>{' '}
+                    <span className="muted">— 생성 즉시 이 종목들이 봇 카드와 상세 화면에 표시됩니다</span>
+                  </div>
+                  <div className="locked-chips">
+                    {parsed.map((sym) => {
+                      const wHit = watch.find((w) => w.market === market && w.symbol.toUpperCase() === sym)
+                      const pHit = extPreview?.items.find((it) => it.symbol.toUpperCase() === sym)
+                      const nm = pHit?.name && pHit.name !== sym ? pHit.name : (wHit?.name && wHit.name !== sym ? wHit.name : '')
+                      return (
+                        <span key={sym} className="locked-chip">
+                          {nm ? `${nm} (${sym})` : sym}
+                        </span>
+                      )
+                    })}
+                  </div>
+                </div>
+              )
+            })()}
+            {isMultiDt && dtExtractor !== 'custom_list' && extractMode !== 'once' && extPreview && extPreview.items.length > 0 && (
+              <div className="locked-symbols-bar">
+                <div className="small">
+                  <b>
+                    {extractMode === 'daily'
+                      ? `📅 오늘 자동 선택될 종목 (${extPreview.items.length}개)`
+                      : `🔄 자동 선택 예정 종목 (${extPreview.items.length}개)`}
+                  </b>{' '}
+                  <span className="muted">
+                    {extractMode === 'daily'
+                      ? '— 생성 직후 이 종목들로 감시를 시작하며, 다음 거래일에 자동 갱신됩니다'
+                      : '— 생성 직후 이 종목들이 표시되며, 장중 스캔마다 실시간 갱신됩니다'}
+                  </span>
+                </div>
+                <div className="locked-chips">
+                  {extPreview.items.map((it) => (
+                    <span key={it.symbol} className="locked-chip">
+                      {it.name !== it.symbol ? `${it.name} (${it.symbol})` : it.symbol}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
             {isMultiDt && dtExtractor !== 'custom_list' && extractMode === 'once' && (
               <div className="locked-symbols-bar">
                 <div className="small">

@@ -207,7 +207,10 @@ async fn create_bot(
 ) -> ApiResult<Json<Value>> {
     let uid = user["id"].as_str().unwrap_or("");
     let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
-    let rec = bots::create(&state, uid, &body)?;
+    let mut rec = bots::create(&state, uid, &body)?;
+    if executor::is_multi_daytrade(&rec) {
+        multi_daytrade::initialize_candidates(&state, &mut rec).await;
+    }
     Ok(Json(json!({ "bot": bots::public(&rec) })))
 }
 
@@ -267,13 +270,27 @@ async fn update_bot(
         let cur_cash = bot["state"]["paper"]["cash"].as_f64().unwrap_or(0.0);
         bot["state"]["paper"]["cash"] = json!(cur_cash + (new_cap - old_cap));
     }
+    let prev_extractor = bot.get("extractor").cloned();
+    let prev_universe = bot.get("universe").cloned();
+    let prev_custom = bot.get("custom_symbols").cloned();
+    let prev_extract_mode = bot.get("extract_mode").cloned();
+    let prev_locked = bot.get("locked_symbols").cloned();
     if let (Some(dst), Some(src)) = (bot.as_object_mut(), fields.as_object()) {
         for (k, v) in src {
             dst.insert(k.clone(), v.clone());
         }
     }
     bots::log(&state, &bot, "config", "설정이 변경되었습니다", "info", None).await;
-    let saved = bots::save(&state, &mut bot);
+    let mut saved = bots::save(&state, &mut bot);
+    if executor::is_multi_daytrade(&saved)
+        && (saved.get("extractor") != prev_extractor.as_ref()
+            || saved.get("universe") != prev_universe.as_ref()
+            || saved.get("custom_symbols") != prev_custom.as_ref()
+            || saved.get("extract_mode") != prev_extract_mode.as_ref()
+            || saved.get("locked_symbols") != prev_locked.as_ref())
+    {
+        multi_daytrade::initialize_candidates(&state, &mut saved).await;
+    }
     Ok(Json(json!({ "bot": bots::public(&saved) })))
 }
 

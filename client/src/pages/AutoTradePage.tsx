@@ -20,6 +20,7 @@ import {
   summarizeFundingCapital,
   type FundingFilter,
 } from '../lib/botFunding'
+import { formatMultiStockLabel, getMultiBotStocks } from '../lib/multiDaytrade'
 
 const CAT_LABEL: Record<BotCategory, string> = { swing: '스윙', daytrade: '단타', scalp: '스캘핑', rebalance: '리밸런싱', rotation: '순환매', dca: '적립식', webhook: '웹훅' }
 const MODE_LABEL: Record<BotMode, string> = { paper: '모의', semi: '승인 후 주문', live: '실거래' }
@@ -307,6 +308,64 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
           </>
         )}
       </p>
+      {isMultiDt && (() => {
+        const picked = getMultiBotStocks(bot, evaluation?.candidates)
+        const effExtMode: ExtractMode = bot.extract_mode ?? (bot.strategy === 'vol_breakout' ? 'daily' : 'intraday')
+        const canRefresh = bot.extractor !== 'custom_list' && (effExtMode === 'once' || effExtMode === 'daily')
+        return (
+          <div className="selected-stocks-box">
+            <div className="selected-stocks-head">
+              <div>
+                <b>{picked.label} ({picked.items.length}종목)</b>
+                <span className="muted small"> · {picked.hint}</span>
+              </div>
+              {canRefresh ? (
+                <button
+                  type="button"
+                  className="small"
+                  disabled={!!busy}
+                  title="최신 기준으로 후보 종목을 다시 추출해 교체합니다 (이미 보유 중인 종목은 유지)"
+                  onClick={() => act('refresh', async () => {
+                    const r = await autotradeApi.refreshCandidates(bot.id)
+                    setEvaluation(r.evaluation)
+                    return { bot: r.bot }
+                  })}
+                >
+                  {busy === 'refresh' ? '재추출 중…' : '🔄 다시 추출'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="small"
+                  disabled={!!busy}
+                  title="현재 감시 종목의 최신 시세와 신호를 지금 점검합니다"
+                  onClick={() => act('eval', async () => {
+                    const ev = await autotradeApi.evaluate(bot.id)
+                    setEvaluation(ev)
+                    return ev.bot ? { bot: ev.bot } : undefined
+                  })}
+                >
+                  {busy === 'eval' ? '점검 중…' : '🔍 종목·신호 갱신'}
+                </button>
+              )}
+            </div>
+            {picked.items.length > 0 ? (
+              <div className="locked-chips">
+                {picked.items.map((it) => (
+                  <span key={it.symbol} className={`locked-chip ${it.held ? 'held' : ''}`}>
+                    {formatMultiStockLabel(it)}
+                    {it.held && <span className="match-badge" style={{ marginLeft: 4 }}>보유</span>}
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <p className="muted small" style={{ margin: 0 }}>
+                아직 선택된 종목이 없습니다. 오른쪽 <b>[{canRefresh ? '🔄 다시 추출' : '🔍 종목·신호 갱신'}]</b> 버튼을 누르면 선택 종목이 바로 표시됩니다.
+              </p>
+            )}
+          </div>
+        )
+      })()}
       <StrategyGuideBox
         theory={isRebal ? pModel?.theory : meta?.theory}
         guide={isRebal ? pModel?.guide : meta?.guide}
@@ -627,7 +686,6 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
         const cands = evaluation?.candidates ?? s.last_candidates ?? []
         const isVolBreakout = bot.strategy === 'vol_breakout'
         const effExtMode: ExtractMode = bot.extract_mode ?? (isVolBreakout ? 'daily' : 'intraday')
-        const activeLocked = effExtMode === 'once' ? (bot.locked_symbols ?? []) : effExtMode === 'daily' ? (bot.daily_locked_symbols ?? []) : []
         const showRefreshBtn = bot.extractor !== 'custom_list' && (effExtMode === 'once' || effExtMode === 'daily')
         return (
           <>
@@ -676,38 +734,6 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
                 {busy === 'eval' ? '점검 중…' : '🔍 지금 신호 점검'}
               </button>
             </div>
-            {bot.extractor !== 'custom_list' && (effExtMode === 'once' || effExtMode === 'daily') && (
-              <div className="locked-symbols-bar" style={{ marginBottom: 8 }}>
-                <div className="small">
-                  <b>{EXTRACT_MODE_LABEL[effExtMode]}</b>
-                  {effExtMode === 'once' ? (
-                    <span className="muted">
-                      {activeLocked.length > 0
-                        ? ` · 고정 종목 ${activeLocked.length}개${bot.locked_at ? ` (${new Date(bot.locked_at).toLocaleDateString('ko-KR')} 고정)` : ''} — 직접 다시 추출하기 전까지 이 종목들로만 계속 운용합니다`
-                        : ' · 아직 고정된 종목이 없습니다. [🔍 지금 신호 점검] 또는 첫 실행 시 자동으로 추출해 고정됩니다.'}
-                    </span>
-                  ) : (
-                    <span className="muted">
-                      {activeLocked.length > 0 && bot.daily_locked_date
-                        ? ` · ${bot.daily_locked_date} 추출 완료 (${activeLocked.length}종목) — 오늘은 이 종목으로 감시하고 내일 새로 추출합니다`
-                        : ' · 매일 첫 점검·실행 시 하루 1회 새 후보군을 자동 추출해 당일 동안 감시합니다.'}
-                    </span>
-                  )}
-                </div>
-                {activeLocked.length > 0 && (
-                  <div className="locked-chips">
-                    {activeLocked.map((sym) => {
-                      const hit = cands.find((x) => x.symbol === sym)
-                      return (
-                        <span key={sym} className="locked-chip">
-                          {hit && hit.name !== sym ? `${hit.name} (${sym})` : sym}
-                        </span>
-                      )
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
             {cands.length > 0 ? (
               <div className="trades-wrap">
                 {isVolBreakout ? (
@@ -1124,11 +1150,16 @@ export default function AutoTradePage() {
       : (heldCount ? `${heldCount}주 보유` : '미보유')
     const eqNow = b.state.equity_now
     const showEq = eqNow != null && (b.mode === 'paper' || botHasRun(b))
+    const multiPicks = b.kind === 'multi_daytrade' ? getMultiBotStocks(b) : null
     return (
       <button
         key={b.id}
         className={`bot-item ${real ? `real-item mode-${b.mode}` : 'virtual-item'} ${b.id === selected ? 'active' : ''}`}
-        title={`${b.name} (${MODE_DETAIL_LABEL[b.mode]}) 상세 상태·수익률·실행 기록 보기`}
+        title={
+          multiPicks && multiPicks.items.length > 0
+            ? `${b.name} · ${multiPicks.label} (${multiPicks.items.length}): ${multiPicks.items.map((x) => formatMultiStockLabel(x)).join(', ')}`
+            : `${b.name} (${MODE_DETAIL_LABEL[b.mode]}) 상세 상태·수익률·실행 기록 보기`
+        }
         onClick={() => setSelected(b.id)}
       >
         <div className="bot-item-top">
@@ -1148,6 +1179,19 @@ export default function AutoTradePage() {
             <span className={`spacer-r ${cls(p)}`}>평가 {money(b, eqNow)}</span>
           )}
         </div>
+        {multiPicks && multiPicks.items.length > 0 && (
+          <div className="bot-item-picks">
+            <span className="bot-pick-tag">{multiPicks.badge}</span>
+            {multiPicks.items.slice(0, 3).map((it) => (
+              <span key={it.symbol} className={`bot-pick-chip ${it.held ? 'held' : ''}`}>
+                {formatMultiStockLabel(it, true)}
+              </span>
+            ))}
+            {multiPicks.items.length > 3 && (
+              <span className="bot-pick-more">+{multiPicks.items.length - 3}</span>
+            )}
+          </div>
+        )}
       </button>
     )
   }

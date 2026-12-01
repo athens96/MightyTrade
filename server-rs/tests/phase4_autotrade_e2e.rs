@@ -625,6 +625,16 @@ async fn autotrade_all_6_bot_categories_protections_semi_webhook_killswitch() {
     assert_eq!(b_mdt["bot"]["kind"], "multi_daytrade");
     assert_eq!(b_mdt["bot"]["category"], "daytrade");
     assert_eq!(b_mdt["bot"]["timeframe"], "5m");
+    // MT-32: picked custom_list stocks & initial candidates are immediately populated on create
+    assert_eq!(
+        b_mdt["bot"]["state"]["last_candidates"].as_array().unwrap().len(),
+        3,
+        "custom_list multi_daytrade should immediately populate last_candidates on create"
+    );
+    assert!(
+        !b_mdt["bot"]["symbol_names"].as_object().unwrap().is_empty(),
+        "symbol_names should be populated on create"
+    );
     let mdt_id = b_mdt["bot"]["id"].as_str().unwrap().to_string();
 
     let (st, mdt_eval) = c
@@ -715,6 +725,23 @@ async fn autotrade_all_6_bot_categories_protections_semi_webhook_killswitch() {
     assert_eq!(st, StatusCode::OK, "create vol_breakout multi_daytrade failed: {b_mdt_vb}");
     assert_eq!(b_mdt_vb["bot"]["use_noise_k"], true);
     assert_eq!(b_mdt_vb["bot"]["extract_mode"], "daily");
+    // MT-32: auto-selected daily stocks + names + initial candidates are populated immediately on create
+    assert!(
+        b_mdt_vb["bot"]["daily_locked_date"].as_str().is_some(),
+        "daily_locked_date should be set right on create: {b_mdt_vb}"
+    );
+    assert!(
+        !b_mdt_vb["bot"]["daily_locked_symbols"].as_array().unwrap().is_empty(),
+        "daily_locked_symbols should be populated right on create"
+    );
+    assert!(
+        !b_mdt_vb["bot"]["state"]["last_candidates"].as_array().unwrap().is_empty(),
+        "last_candidates should be populated right on create"
+    );
+    assert!(
+        !b_mdt_vb["bot"]["symbol_names"].as_object().unwrap().is_empty(),
+        "symbol_names should be populated right on create"
+    );
     let mdt_vb_id = b_mdt_vb["bot"]["id"].as_str().unwrap().to_string();
 
     let (st, vb_eval) = c

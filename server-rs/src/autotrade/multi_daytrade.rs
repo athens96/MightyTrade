@@ -769,6 +769,94 @@ fn read_str_vec(bot: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn merge_symbol_names(bot: &mut Value, items: &[ExtractedStock]) -> bool {
+    if !bot.get("symbol_names").is_some_and(|v| v.is_object()) {
+        bot["symbol_names"] = json!({});
+    }
+    let Some(map) = bot["symbol_names"].as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for it in items {
+        let nm = it.name.trim();
+        if !nm.is_empty() && map.get(&it.symbol).and_then(|v| v.as_str()) != Some(nm) {
+            map.insert(it.symbol.clone(), json!(nm));
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Best-effort initial candidate population on bot creation / source change so users immediately
+/// see their picked or auto-selected stocks (with names & metrics) without waiting for a manual click.
+pub async fn initialize_candidates(state: &AppState, bot: &mut Value) {
+    let uid = bot["user_id"].as_str().unwrap_or("").to_string();
+    let market = bot["market"].as_str().unwrap_or("KR").to_string();
+    let cfg = cfg_of(bot);
+    let today = crate::autotrade::scheduler::target_date(state, &uid, &market, Utc::now())
+        .await
+        .unwrap_or_else(|_| Utc::now().format("%Y-%m-%d").to_string());
+    let Ok((items, _)) = resolve_candidates_for_bot(state, bot, &cfg, &today, false).await else {
+        return;
+    };
+    if items.is_empty() {
+        return;
+    }
+    merge_symbol_names(bot, &items);
+    let initial_cands: Vec<Value> = items
+        .iter()
+        .map(|c| {
+            MultiCandidateEval::base(
+                c,
+                c.price,
+                c.change_pct,
+                "watch",
+                "생성 시 초기 선택 완료 (신호 점검 대기)",
+                false,
+            )
+            .to_json()
+        })
+        .collect();
+    let now = now_iso();
+    for ledger in ["paper", "live"] {
+        if bot["state"][ledger].is_object() {
+            bot["state"][ledger]["last_candidates"] = Value::Array(initial_cands.clone());
+            bot["state"][ledger]["last_extract_at"] = json!(now);
+        }
+    }
+    let summary = items
+        .iter()
+        .take(10)
+        .map(|c| {
+            if c.name != c.symbol && !c.name.is_empty() {
+                format!("{}({})", c.name, c.symbol)
+            } else {
+                c.symbol.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mode_lbl = if cfg.extractor == "custom_list" {
+        "직접 지정"
+    } else if cfg.extract_mode == "once" {
+        "초기 고정"
+    } else if cfg.extract_mode == "daily" {
+        "오늘 자동 선택"
+    } else {
+        "초기 자동 선택"
+    };
+    bots::log(
+        state,
+        bot,
+        "config",
+        &format!("[멀티단타] {mode_lbl} 종목 {}개 준비 완료: {summary}", items.len()),
+        "info",
+        None,
+    )
+    .await;
+    bots::save(state, bot);
+}
+
 async fn extract_for_bot_raw(
     state: &AppState,
     bot: &Value,
@@ -1004,6 +1092,7 @@ pub async fn preview_mut(
 
     // 2. Resolve candidate basket per extract_mode (daily / once / intraday) & evaluate
     let (extracted, lock_updated) = resolve_candidates_for_bot(state, bot, &cfg, today, force_reextract).await?;
+    let names_updated = merge_symbol_names(bot, &extracted);
     let stopped_set: HashSet<String> = if st.get("stopped_today_date").and_then(|v| v.as_str()) == Some(today) {
         st.get("stopped_today")
             .and_then(|v| v.as_array())
@@ -1057,23 +1146,33 @@ pub async fn preview_mut(
         .unwrap_or_else(|| bot["capital"].as_f64().unwrap_or(0.0));
     let cand_json: Vec<Value> = evals.iter().map(|e| e.to_json()).collect();
 
-    if lock_updated != LockTarget::None || force_reextract {
+    if lock_updated != LockTarget::None || force_reextract || names_updated {
         bot["state"][&sk]["last_candidates"] = Value::Array(cand_json.clone());
         bot["state"][&sk]["last_extract_at"] = json!(now_iso());
-        let sym_csv = extracted
-            .iter()
-            .map(|c| c.symbol.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let msg = if force_reextract {
-            format!("[멀티단타] 수동 재추출 완료 ({}종목): {sym_csv}", extracted.len())
-        } else if lock_updated == LockTarget::Permanent {
-            format!("[멀티단타] 최초 추출 종목 {}개 고정 완료: {sym_csv}", extracted.len())
-        } else {
-            format!("[멀티단타] 오늘({today}) 후보 종목 {}개 새로 추출 완료: {sym_csv}", extracted.len())
-        };
+        if lock_updated != LockTarget::None || force_reextract {
+            let sym_csv = extracted
+                .iter()
+                .map(|c| {
+                    if c.name != c.symbol && !c.name.is_empty() {
+                        format!("{}({})", c.name, c.symbol)
+                    } else {
+                        c.symbol.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let msg = if force_reextract {
+                format!("[멀티단타] 수동 재추출 완료 ({}종목): {sym_csv}", extracted.len())
+            } else if lock_updated == LockTarget::Permanent {
+                format!("[멀티단타] 최초 추출 종목 {}개 고정 완료: {sym_csv}", extracted.len())
+            } else {
+                format!("[멀티단타] 오늘({today}) 후보 종목 {}개 새로 추출 완료: {sym_csv}", extracted.len())
+            };
+            if bot.get("id").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()) {
+                bots::log(state, bot, "config", &msg, "info", None).await;
+            }
+        }
         if bot.get("id").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()) {
-            bots::log(state, bot, "config", &msg, "info", None).await;
             bots::save(state, bot);
         }
     }
@@ -1482,6 +1581,7 @@ pub async fn run_step(
     let (extracted, lock_updated) = resolve_candidates_for_bot(state, bot, &cfg, today, false)
         .await
         .unwrap_or_else(|_| (vec![], LockTarget::None));
+    merge_symbol_names(bot, &extracted);
     if lock_updated != LockTarget::None && !extracted.is_empty() {
         let sym_csv = extracted
             .iter()

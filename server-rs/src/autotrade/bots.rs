@@ -646,6 +646,27 @@ pub fn validate(state: &AppState, body: &Value, existing: Option<&Value>) -> Api
             )
         };
 
+        let mut symbol_names = Map::new();
+        if !source_changed {
+            if let Some(ex_names) = existing.and_then(|ex| ex.get("symbol_names")).and_then(|v| v.as_object()) {
+                for (k, v) in ex_names {
+                    if let Some(s) = v.as_str().map(|x| x.trim()).filter(|x| !x.is_empty()) {
+                        symbol_names.insert(k.trim().to_uppercase(), json!(take_chars(s, 40)));
+                    }
+                }
+            }
+        }
+        if let Some(in_names) = body.get("symbol_names").and_then(|v| v.as_object()) {
+            for (k, v) in in_names {
+                if symbol_names.len() >= 50 {
+                    break;
+                }
+                if let Some(s) = v.as_str().map(|x| x.trim()).filter(|x| !x.is_empty()) {
+                    symbol_names.insert(k.trim().to_uppercase(), json!(take_chars(s, 40)));
+                }
+            }
+        }
+
         let sym_label = if extractor_id == "custom_list" {
             custom_syms.join(",")
         } else if extractor_id == "kiwoom_condition" {
@@ -678,6 +699,7 @@ pub fn validate(state: &AppState, body: &Value, existing: Option<&Value>) -> Api
             "locked_at": locked_at,
             "daily_locked_date": daily_locked_date,
             "daily_locked_symbols": daily_locked_symbols,
+            "symbol_names": Value::Object(symbol_names),
             "extractor": extractor_id,
             "universe": universe,
             "custom_symbols": custom_syms,
