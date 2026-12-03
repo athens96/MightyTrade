@@ -264,7 +264,7 @@ async fn decide_with_loaded(
     let cash = if bot["mode"].as_str() == Some("paper") {
         st["cash"].as_f64().unwrap_or(0.0)
     } else {
-        (bot["capital"].as_f64().unwrap_or(0.0) - qty * ep).max(0.0)
+        (bots::live_effective_capital(bot) - qty * ep).max(0.0)
     };
     strat.prepare(bars);
     let raw_planned = strat.on_bar(
@@ -1000,6 +1000,7 @@ pub async fn reconcile_live(state: &AppState, bot: &mut Value, today: &str) -> A
                 let filled = ex
                     .and_then(|e| e.get("filledQuantity"))
                     .and_then(|v| v.as_f64())
+                    .or_else(|| o.get("filledQuantity").and_then(|v| v.as_f64()))
                     .unwrap_or(0.0);
                 let synced = p.get("synced").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let delta = filled - synced;
@@ -1008,6 +1009,17 @@ pub async fn reconcile_live(state: &AppState, bot: &mut Value, today: &str) -> A
                         .and_then(|e| e.get("averageFilledPrice"))
                         .and_then(|v| v.as_f64())
                         .filter(|&x| x > 0.0)
+                        .or_else(|| {
+                            o.get("averageFilledPrice")
+                                .and_then(|v| v.as_f64())
+                                .filter(|&x| x > 0.0)
+                        })
+                        .or_else(|| o.get("price").and_then(|v| v.as_f64()).filter(|&x| x > 0.0))
+                        .or_else(|| {
+                            p.get("signal_price")
+                                .and_then(|v| v.as_f64())
+                                .filter(|&x| x > 0.0)
+                        })
                     {
                         apply_live_fill(
                             &mut bot["state"]["live"],
@@ -1017,6 +1029,7 @@ pub async fn reconcile_live(state: &AppState, bot: &mut Value, today: &str) -> A
                             today,
                             p.get("entry_atr").and_then(|v| v.as_f64()),
                         );
+                        bot["state"]["live"]["last_price"] = json!(avg_px);
                         let sym = p
                             .get("symbol")
                             .and_then(|v| v.as_str())
@@ -1066,6 +1079,10 @@ pub async fn reconcile_live(state: &AppState, bot: &mut Value, today: &str) -> A
 
     bot["state"]["live"]["pending"] = Value::Array(keep);
     bot["state"]["live"]["last_reconcile"] = json!(now_iso());
+    if changed {
+        let (eq, _) = bots::state_equity_and_invested(bot, "live");
+        record_day_equity(&mut bot["state"]["live"], today, eq);
+    }
     if bot["state"]["live"]["position"]["qty"].as_f64().unwrap_or(0.0) > 0.0 && bot_risk(bot).enabled() {
         if let Err(e) = sync_live_protection(state, bot, today, None).await {
             bots::log(state, bot, "error", &format!("보호막 주문 갱신 실패: {}", e.message), "warn", None).await;
@@ -1622,7 +1639,8 @@ pub async fn run_live(state: &AppState, bot: &mut Value, today: &str) -> ApiResu
                 let pq = bot["state"]["live"]["position"]["qty"].as_f64().unwrap_or(0.0);
                 let pep = bot["state"]["live"]["position"]["entry_price"].as_f64().unwrap_or(0.0);
                 let eff_qty = (pq - unsynced).max(0.0);
-                let bot_budget = (cap - eff_qty * pep).max(0.0);
+                let eff_cap = bots::live_effective_capital(bot);
+                let bot_budget = (eff_cap - eff_qty * pep).max(0.0);
                 let mut cash_bp = bp.get("cashBuyingPower").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 if !immediate && unsynced > 0.0 {
                     cash_bp += unsynced * current * (1.0 - (c.commission_pct + c.tax_pct) / 100.0);
@@ -1965,7 +1983,8 @@ pub async fn run_closing_bet(
             );
             let avail = bp.get("cashBuyingPower").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let headroom = ((c.slippage_pct + c.commission_pct) / 100.0).max(LIVE_BUY_HEADROOM);
-            let budget = cap.min(avail) * d.mt_scale;
+            let eff_cap = bots::live_effective_capital(bot);
+            let budget = eff_cap.min(avail) * d.mt_scale;
             let qty = if cur > 0.0 {
                 (budget / (cur * (1.0 + headroom))).floor() as i64
             } else {
@@ -2306,7 +2325,8 @@ pub async fn run_intraday(
                         .unwrap_or_else(|| json!({})),
                     "",
                 );
-                let budget = (cap - pq * pep)
+                let eff_cap = bots::live_effective_capital(bot);
+                let budget = (eff_cap - pq * pep)
                     .max(0.0)
                     .min(bp.get("cashBuyingPower").and_then(|v| v.as_f64()).unwrap_or(0.0));
                 let headroom = ((c.slippage_pct + c.commission_pct) / 100.0).max(LIVE_BUY_HEADROOM);

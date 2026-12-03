@@ -1030,8 +1030,16 @@ pub async fn preview_mut(
     let mut evals: Vec<MultiCandidateEval> = Vec::new();
 
     // 1. Evaluate all held positions (risk stop/TP/trailing + strategy exit)
+    let mut held_prices_updated = false;
     for hp in &held {
         let (px, chg, _) = current_price_and_change(state, &uid, market, &hp.symbol, hp.entry_price, 0.0).await;
+        if px > 0.0 {
+            if !bot["state"][&sk]["last_prices"].is_object() {
+                bot["state"][&sk]["last_prices"] = json!({});
+            }
+            bot["state"][&sk]["last_prices"][&hp.symbol] = json!(px);
+            held_prices_updated = true;
+        }
         total_pos_val += hp.qty * px;
         let eff_pk = hp.peak_price.max(px);
         if exit_all_bear {
@@ -1146,9 +1154,13 @@ pub async fn preview_mut(
         .unwrap_or_else(|| bot["capital"].as_f64().unwrap_or(0.0));
     let cand_json: Vec<Value> = evals.iter().map(|e| e.to_json()).collect();
 
-    if lock_updated != LockTarget::None || force_reextract || names_updated {
+    if lock_updated != LockTarget::None || force_reextract || names_updated || held_prices_updated {
         bot["state"][&sk]["last_candidates"] = Value::Array(cand_json.clone());
         bot["state"][&sk]["last_extract_at"] = json!(now_iso());
+        if held_prices_updated {
+            let (eq, _) = bots::state_equity_and_invested(bot, &sk);
+            executor::record_day_equity(&mut bot["state"][&sk], today, eq);
+        }
         if lock_updated != LockTarget::None || force_reextract {
             let sym_csv = extracted
                 .iter()
@@ -1634,8 +1646,17 @@ pub async fn run_step(
         let (est_eq, _) = bots::state_equity_and_invested(bot, &sk);
         let buy_block = protections::check_buy_allowed(bot, &bot["state"][&sk], today, Some(est_eq));
         if buy_block.is_none() {
-            let cap = bot["capital"].as_f64().unwrap_or(0.0);
-            let slot_budget = (cap / cfg.max_positions as f64) * mt_scale;
+            let eff_cap = if mode == "paper" {
+                bots::state_equity_and_invested(bot, "paper").0.max(0.0)
+            } else {
+                bots::live_effective_capital(bot)
+            };
+            let slot_budget = (eff_cap / cfg.max_positions as f64) * mt_scale;
+            let mut rem_live_cap = if mode == "paper" {
+                0.0
+            } else {
+                bots::live_remaining_budget(bot)
+            };
 
             for ev in scan_evals
                 .iter()
@@ -1705,7 +1726,12 @@ pub async fn run_step(
                     );
                     let avail = bp.get("cashBuyingPower").and_then(|v| v.as_f64()).unwrap_or(0.0);
                     let headroom = ((c.slippage_pct + c.commission_pct) / 100.0).max(LIVE_BUY_HEADROOM);
-                    let qty = (avail.min(slot_budget) / (ev.price * (1.0 + headroom))).floor() as i64;
+                    let order_budget = avail.min(slot_budget).min(rem_live_cap);
+                    let qty = if order_budget > 0.0 {
+                        (order_budget / (ev.price * (1.0 + headroom))).floor() as i64
+                    } else {
+                        0
+                    };
                     if qty <= 0 {
                         continue;
                     }
@@ -1715,6 +1741,7 @@ pub async fn run_step(
                         .await
                         .is_ok()
                     {
+                        rem_live_cap = (rem_live_cap - (qty as f64) * ev.price * (1.0 + headroom)).max(0.0);
                         entries += 1;
                     }
                 }

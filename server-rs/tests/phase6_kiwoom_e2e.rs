@@ -194,7 +194,19 @@ impl KiwoomHttpOverride for FakeKiwoom {
                     "tm": "110600"
                 }]
             })),
-            "ka10076" => Ok(json!({ "cntr": [] })),
+            "ka10076" => Ok(json!({
+                "cntr": [{
+                    "ord_no": "KW-KR-FILLED-1",
+                    "stk_cd": "A005930",
+                    "stk_nm": "삼성전자",
+                    "ord_qty": "10",
+                    "cntr_qty": "10",
+                    "cntr_pric": "72500",
+                    "ord_pric": "72000",
+                    "io_tp_nm": "매수",
+                    "ord_tm": "093105"
+                }]
+            })),
             _ => Ok(json!({})),
         }
     }
@@ -506,6 +518,47 @@ async fn kiwoom_rest_account_market_trading_and_conditions_e2e() {
     let (st, ov_auto) = c.req("GET", "/api/autotrade/overview", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ov_auto["total_bots"], json!(5));
+
+    // MT-33: Kiwoom CLOSED orders expose nested `execution` AND reconcile_live syncs fills properly
+    let (st, closed_orders) = c.req("GET", "/api/trading/orders?status=CLOSED", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let kw_filled = closed_orders["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["orderId"] == json!("KW-KR-FILLED-1"))
+        .expect("expected KW-KR-FILLED-1 in closed orders");
+    assert_eq!(kw_filled["execution"]["filledQuantity"], json!(10.0));
+    assert_eq!(kw_filled["execution"]["averageFilledPrice"], json!(72500.0));
+
+    let single_bots = mighty_trade_server::autotrade::bots::list_for(&state, &uid);
+    let mut single_bot = single_bots
+        .into_iter()
+        .find(|b| b["kind"] == json!("single"))
+        .unwrap();
+    single_bot["mode"] = json!("live");
+    single_bot["state"]["live"]["pending"] = json!([{
+        "kind": "order",
+        "id": "KW-KR-FILLED-1",
+        "symbol": "005930",
+        "side": "BUY",
+        "qty": 10,
+        "date": "2026-12-03",
+        "synced": 0.0,
+        "signal_price": 72000.0
+    }]);
+    let changed = mighty_trade_server::autotrade::executor::reconcile_live(
+        &state,
+        &mut single_bot,
+        "2026-12-03",
+    )
+    .await
+    .unwrap();
+    assert!(changed, "Kiwoom filled order must reconcile into single bot live state");
+    assert_eq!(single_bot["state"]["live"]["position"]["qty"], json!(10.0));
+    assert_eq!(single_bot["state"]["live"]["position"]["entry_price"], json!(72500.0));
+    assert_eq!(single_bot["state"]["live"]["last_price"], json!(72500.0));
+    assert!(single_bot["state"]["live"]["pending"].as_array().unwrap().is_empty());
 
     // Verify all TR calls used mock mode as configured and hit official KR + US TR IDs
     let calls = fake_kw.calls.lock();

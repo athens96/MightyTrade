@@ -44,9 +44,12 @@ export interface Order {
   price?: N
   quantity: number
   currency: 'KRW' | 'USD'
-  orderedAt: string
+  orderedAt?: string
+  createdAt?: string
   canceledAt?: string | null
-  execution: { filledQuantity: number; averageFilledPrice: N; filledAmount: N; commission: N; tax: N; filledAt: string | null }
+  filledQuantity?: number
+  averageFilledPrice?: N
+  execution?: { filledQuantity: number; averageFilledPrice: N; filledAmount?: N; commission?: N; tax?: N; filledAt?: string | null }
 }
 
 export const tradingApi = {

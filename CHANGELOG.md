@@ -2,6 +2,19 @@
 
 이 프로젝트의 주요 변경 사항은 [Semantic Versioning](https://semver.org/lang/ko/) 규칙에 따라 기록됩니다.
 
+## [0.6.4] - 2026-12-03
+
+### Fixed & Improved
+- **실거래·반자동 평가금액 고착 및 키움 체결 누락 버그 수정 + 누적 실현손익 기반 복리 예산 적용 (`MT-33`)**:
+  - **실시간 실거래 평가자산 계산 (`bots.rs`, `multi_daytrade.rs`, `scheduler.rs`)**:
+    - `state_equity_and_invested`가 실거래(`live`/`semi`)에서 과거 `equity.last()`에 고정되던 버그를 수정해, 체결·시세 변동·운용 자금(`capital`) 수정 즉시 실시간 **`원금 + 누적 실현손익 + 평가손익`**을 계산하도록 수정.
+    - 스케줄러(`scheduler.rs`)에서 실거래/반자동 체결 직후 및 보유 포지션 보유 중 장중 2분마다 최신 시세(`last_price`/`last_prices`)와 당일 `equity`를 자동 동기화.
+  - **누적 실현손익 기반 주문 예산 (`bots::live_effective_capital` / `live_remaining_budget`)**:
+    - 전 실거래·반자동 봇(`multi_daytrade`, `scalp`, `executor`, `semi`, `rebalance`, `rotation`, `dca`, `webhook`)의 매수 예산을 초기 고정 원금이 아닌 **`max(0, 원금 + 누적 실현손익)`**으로 전환(수익 시 복리 증액, 손실 시 자동 축소)하고, 보유 원가·미체결 매수 예약금을 차감한 잔여 한도 및 반자동 멀티/스캘핑 슬롯 분할 적용.
+  - **키움증권 체결 동기화 및 주문 UI 수정 (`kiwoom.rs`, `executor.rs`, `rebalance.rs`, `scalp.rs`, `OrdersSection.tsx`, `OrderTicket.tsx`)**:
+    - 키움 주문 응답(`list_orders`)에 표준 `execution: { filledQuantity, averageFilledPrice }` 및 `orderedAt` 필드를 추가하고, 모든 `reconcile_live`가 중첩/최상위 필드를 모두 수용하며 체결 즉시 `last_price`/`last_prices`·`equity`를 갱신하도록 수정.
+    - `OrdersSection.tsx` 키움 체결가 방어 표시 및 `OrderTicket.tsx` 종목 전환 시 최신 현재가 자동 동기화 보강.
+
 ## [0.6.3] - 2026-12-02
 
 ### Added & Improved

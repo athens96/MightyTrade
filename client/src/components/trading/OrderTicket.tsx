@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { accountApi } from '../../api/account'
 import { ApiError } from '../../api/client'
 import { tradingApi, type OrderPreview, type OrderType, type Side, type TradingStatus } from '../../api/trading'
@@ -20,6 +20,7 @@ export default function OrderTicket({ market, symbol, name, lastPrice, pickedPri
   const [side, setSide] = useState<Side>('BUY')
   const [type, setType] = useState<OrderType>('LIMIT')
   const [price, setPrice] = useState<number>(lastPrice ?? 0)
+  const priceDirtyRef = useRef(false)
   const [qty, setQty] = useState(1)
   const [highValue, setHighValue] = useState(false)
   const [preview, setPreview] = useState<OrderPreview | null>(null)
@@ -39,6 +40,7 @@ export default function OrderTicket({ market, symbol, name, lastPrice, pickedPri
       .catch(() => undefined)
 
   useEffect(() => {
+    priceDirtyRef.current = false
     setPreview(null)
     setMsg(null)
     setPrice(lastPrice ?? 0)
@@ -50,7 +52,14 @@ export default function OrderTicket({ market, symbol, name, lastPrice, pickedPri
   }, [market, symbol])
 
   useEffect(() => {
+    if (!priceDirtyRef.current && lastPrice && lastPrice > 0) {
+      setPrice(lastPrice)
+    }
+  }, [lastPrice])
+
+  useEffect(() => {
     if (pickedPrice) {
+      priceDirtyRef.current = true
       setPrice(pickedPrice)
       setType('LIMIT')
       setPreview(null)
@@ -108,7 +117,7 @@ export default function OrderTicket({ market, symbol, name, lastPrice, pickedPri
         <span>가격 {type === 'LIMIT' ? <span className="muted small">· 호가를 누르면 입력돼요</span> : <span className="muted small">· 시장가 (현재 {lastPrice ? fmt(lastPrice) : '-'})</span>}</span>
         <input type="number" step="any" value={type === 'LIMIT' ? price : ''} disabled={type === 'MARKET'}
                title={type === 'LIMIT' ? '원하는 1주 주문 가격을 입력하거나 위 호가창의 가격 줄을 클릭해 자동 입력합니다' : '시장가 주문은 가격을 입력하지 않습니다'}
-               onChange={(e) => changed(setPrice)(Number(e.target.value))} />
+               onChange={(e) => { priceDirtyRef.current = true; changed(setPrice)(Number(e.target.value)) }} />
       </label>
       <label title="사고팔 주식 수량(주 단위)을 입력합니다">
         <span>수량 <span className="muted small">· {side === 'BUY' ? `매수 가능 ${cash != null ? fmt(cash) : '-'}` : `보유 ${held.toLocaleString()}주`}</span></span>

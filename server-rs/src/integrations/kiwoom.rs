@@ -1964,6 +1964,7 @@ impl KiwoomClient {
                         } else {
                             "BUY"
                         };
+                        let ord_tm = first_str(r, &["tm", "ord_tm"]).unwrap_or("");
                         orders.push(json!({
                             "orderId": ord_no,
                             "symbol": sym,
@@ -1973,9 +1974,15 @@ impl KiwoomClient {
                             "quantity": qty,
                             "filledQuantity": filled,
                             "price": px,
+                            "averageFilledPrice": px,
+                            "execution": {
+                                "filledQuantity": filled,
+                                "averageFilledPrice": px,
+                            },
                             "status": if filled > 0.0 { "PARTIAL" } else { "PENDING" },
                             "currency": "KRW",
-                            "createdAt": first_str(r, &["tm"]).unwrap_or(""),
+                            "orderedAt": ord_tm,
+                            "createdAt": ord_tm,
                         }));
                     }
                 }
@@ -1999,13 +2006,16 @@ impl KiwoomClient {
                     let ord_no = first_str(r, &["ord_no"]).unwrap_or("").to_string();
                     let qty = parse_kiwoom_abs(r.get("ord_qty")).unwrap_or(0.0);
                     let filled = parse_kiwoom_abs(r.get("cntr_qty")).unwrap_or(qty);
-                    let fill_px = parse_kiwoom_abs(r.get("cntr_pric").or_else(|| r.get("ord_pric")));
+                    let fill_px = parse_kiwoom_abs(r.get("cntr_pric"))
+                        .filter(|x| *x > 0.0)
+                        .or_else(|| parse_kiwoom_abs(r.get("ord_pric")).filter(|x| *x > 0.0));
                     let io_tp = first_str(r, &["io_tp_nm", "sll_buy_tp_nm"]).unwrap_or("");
                     let side = if io_tp.contains("매도") || io_tp.eq_ignore_ascii_case("SELL") {
                         "SELL"
                     } else {
                         "BUY"
                     };
+                    let ord_tm = first_str(r, &["ord_tm", "tm"]).unwrap_or("");
                     orders.push(json!({
                         "orderId": ord_no,
                         "symbol": sym,
@@ -2016,9 +2026,14 @@ impl KiwoomClient {
                         "filledQuantity": filled,
                         "price": fill_px,
                         "averageFilledPrice": fill_px,
+                        "execution": {
+                            "filledQuantity": filled,
+                            "averageFilledPrice": fill_px,
+                        },
                         "status": "FILLED",
                         "currency": "KRW",
-                        "createdAt": first_str(r, &["ord_tm", "tm"]).unwrap_or(""),
+                        "orderedAt": ord_tm,
+                        "createdAt": ord_tm,
                     }));
                 }
             }
@@ -2068,6 +2083,7 @@ impl KiwoomClient {
                     } else {
                         "PENDING"
                     };
+                    let ord_tm = first_str(r, &["ord_time", "cntr_time"]).unwrap_or("");
                     orders.push(json!({
                         "orderId": ord_no,
                         "symbol": sym,
@@ -2078,9 +2094,14 @@ impl KiwoomClient {
                         "filledQuantity": filled,
                         "price": px,
                         "averageFilledPrice": fill_px,
+                        "execution": {
+                            "filledQuantity": filled,
+                            "averageFilledPrice": fill_px,
+                        },
                         "status": o_stat,
                         "currency": "USD",
-                        "createdAt": first_str(r, &["ord_time", "cntr_time"]).unwrap_or(""),
+                        "orderedAt": ord_tm,
+                        "createdAt": ord_tm,
                     }));
                 }
             }

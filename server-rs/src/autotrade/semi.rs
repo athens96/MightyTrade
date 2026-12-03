@@ -121,26 +121,18 @@ pub async fn stage_from_scheduler(
     );
     let avail_cash = bp.get("cashBuyingPower").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let kind = bots::bot_kind(bot).to_string();
-    let invested: f64 = if matches!(kind.as_str(), "rebalance" | "rotation" | "scalp" | "multi_daytrade") {
-        bot["state"][&sk]["positions"]
-            .as_object()
-            .map(|mp| {
-                mp.values()
-                    .map(|p| {
-                        p.get("qty").and_then(|v| v.as_f64()).unwrap_or(0.0)
-                            * p.get("entry_price").and_then(|v| v.as_f64()).unwrap_or(0.0)
-                    })
-                    .sum()
-            })
-            .unwrap_or(0.0)
+    let eff_cap = bots::live_effective_capital(bot);
+    let mut rem_budget = avail_cash.min(bots::live_remaining_budget(bot));
+    let slot_cap: Option<f64> = if matches!(kind.as_str(), "multi_daytrade" | "scalp") {
+        let max_pos = bot
+            .get("max_positions")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(if kind == "multi_daytrade" { 2 } else { 1 })
+            .clamp(1, 5) as f64;
+        Some(eff_cap / max_pos)
     } else {
-        bot["state"][&sk]["position"]["qty"].as_f64().unwrap_or(0.0)
-            * bot["state"][&sk]["position"]["entry_price"]
-                .as_f64()
-                .unwrap_or(0.0)
+        None
     };
-    let cap = bot["capital"].as_f64().unwrap_or(0.0);
-    let mut rem_budget = avail_cash.min((cap - invested).max(0.0));
 
     let mut staged: Vec<Value> = Vec::new();
     for o in &raw_orders {
@@ -203,7 +195,11 @@ pub async fn stage_from_scheduler(
             if ref_px <= 0.0 {
                 continue;
             }
-            let max_q = (rem_budget / (ref_px * (1.0 + headroom))).floor() as i64;
+            let order_budget = match slot_cap {
+                Some(sc) => rem_budget.min(sc),
+                None => rem_budget,
+            };
+            let max_q = (order_budget / (ref_px * (1.0 + headroom))).floor() as i64;
             let req_q = o.get("qty").and_then(|v| v.as_i64()).unwrap_or(max_q);
             let q = req_q.min(max_q);
             if q <= 0 {

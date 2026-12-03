@@ -730,7 +730,8 @@ pub async fn run_live(state: &AppState, bot: &mut Value, today: &str) -> ApiResu
             .iter()
             .map(|s| (pos_qty_of(bot, s) as f64) * prices.get(s).copied().unwrap_or(0.0))
             .sum();
-        let target_cap = cap.max(pos_val);
+        let eff_cap = bots::live_effective_capital(bot);
+        let target_cap = eff_cap.max(pos_val);
         let mut desired = HashMap::new();
         for (s, &w) in &d.target_weights_raw {
             let px = prices.get(s).copied().unwrap_or(0.0);
@@ -835,7 +836,8 @@ pub async fn run_live(state: &AppState, bot: &mut Value, today: &str) -> ApiResu
                         .sum()
                 })
                 .unwrap_or(0.0);
-            let mut budget = avail_cash.min((cap - invested).max(0.0));
+            let eff_cap_after = bots::live_effective_capital(bot);
+            let mut budget = avail_cash.min((eff_cap_after - invested).max(0.0));
             let mut sorted_des: Vec<(&String, &i64)> = desired.iter().collect();
             sorted_des.sort_by_key(|(s, _)| *s);
             for (s, &tgt_q) in sorted_des {

@@ -12,7 +12,7 @@ use tokio::time::{interval, Duration as TokioDuration};
 
 use crate::autotrade::{bots, executor, multi_daytrade, notifier, scalp, semi};
 use crate::errors::ApiResult;
-use crate::market::extras;
+use crate::market::{self, extras, models::Market};
 use crate::state::AppState;
 use crate::users::{credentials, repository as users};
 
@@ -193,6 +193,59 @@ pub async fn tick(state: &AppState, now_opt: Option<DateTime<Utc>>) {
     }
 }
 
+/// Refreshes latest prices and today's equity snapshot for live/semi bots holding open positions
+/// so valuation and unrealized PnL stay live even for daily/semi/webhook bots between order ticks.
+async fn refresh_live_held_prices(state: &AppState, bot: &mut Value, date: &str) -> bool {
+    let uid = bot["user_id"].as_str().unwrap_or("").to_string();
+    let Ok(market) = Market::parse(bot["market"].as_str().unwrap_or("KR")) else {
+        return false;
+    };
+    let kind = bots::bot_kind(bot);
+    let mut updated = false;
+    if matches!(kind, "rebalance" | "rotation" | "scalp" | "multi_daytrade") {
+        let held_syms: Vec<String> = bot["state"]["live"]
+            .get("positions")
+            .and_then(|v| v.as_object())
+            .map(|mp| {
+                mp.iter()
+                    .filter(|(_, p)| p.get("qty").and_then(|q| q.as_f64()).unwrap_or(0.0) > 0.0)
+                    .map(|(s, _)| s.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !held_syms.is_empty() {
+            if !bot["state"]["live"]["last_prices"].is_object() {
+                bot["state"]["live"]["last_prices"] = json!({});
+            }
+            for sym in held_syms {
+                if let Ok(q) = market::get_quote(state, &uid, market, &sym).await {
+                    if q.price > 0.0 {
+                        bot["state"]["live"]["last_prices"][&sym] = json!(q.price);
+                        updated = true;
+                    }
+                }
+            }
+        }
+    } else {
+        let qty = bot["state"]["live"]["position"]["qty"].as_f64().unwrap_or(0.0);
+        let sym = bot["symbol"].as_str().unwrap_or("").to_string();
+        if qty > 0.0 && !sym.is_empty() {
+            if let Ok(q) = market::get_quote(state, &uid, market, &sym).await {
+                if q.price > 0.0 {
+                    bot["state"]["live"]["last_price"] = json!(q.price);
+                    updated = true;
+                }
+            }
+        }
+    }
+    if updated {
+        let (eq, _) = bots::state_equity_and_invested(bot, "live");
+        executor::record_day_equity(&mut bot["state"]["live"], date, eq);
+        bot["state"]["live"]["last_price_sync"] = json!(users::now_iso());
+    }
+    updated
+}
+
 async fn step(
     state: &AppState,
     bot: &mut Value,
@@ -215,8 +268,23 @@ async fn step(
             && has_pending
             && !recent(last_rec.as_deref(), Duration::minutes(RECONCILE_EVERY_MINS), now)
         {
-            let _ = executor::reconcile_live(state, bot, date).await;
+            if let Ok(true) = executor::reconcile_live(state, bot, date).await {
+                let (eq, _) = bots::state_equity_and_invested(bot, "live");
+                executor::record_day_equity(&mut bot["state"]["live"], date, eq);
+            }
             bots::save(state, bot);
+        }
+        let last_px_sync = bot["state"][&sk]
+            .get("last_price_sync")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        if (mode == "live" || mode == "semi")
+            && bots::has_open_position(bot, Some("live"))
+            && !recent(last_px_sync.as_deref(), Duration::minutes(RECONCILE_EVERY_MINS), now)
+        {
+            if refresh_live_held_prices(state, bot, date).await {
+                bots::save(state, bot);
+            }
         }
         if bots::bot_kind(bot) == "webhook" {
             return Ok(());

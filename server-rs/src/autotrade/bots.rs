@@ -1094,8 +1094,68 @@ pub fn state(bot: &Value) -> &Value {
     &bot["state"][state_key(m)]
 }
 
+/// Live effective capital including cumulative realized PnL (`(capital + realized).max(0)`).
+/// Compounds upward when real trades book profits and scales down automatically after losses.
+pub fn live_effective_capital(bot: &Value) -> f64 {
+    let cap = bot["capital"].as_f64().unwrap_or(0.0);
+    let realized = bot["state"]["live"]
+        .get("realized")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    (cap + realized).max(0.0)
+}
+
+/// Remaining live buy budget for a bot after subtracting currently held cost basis and
+/// unsettled live BUY orders in `state.live.pending`.
+pub fn live_remaining_budget(bot: &Value) -> f64 {
+    let eff_cap = live_effective_capital(bot);
+    let st = &bot["state"]["live"];
+    let kind = bot_kind(bot);
+    let held_cost: f64 = if matches!(kind, "rebalance" | "rotation" | "scalp" | "multi_daytrade") {
+        st.get("positions")
+            .and_then(|v| v.as_object())
+            .map(|mp| {
+                mp.values()
+                    .map(|p| {
+                        let q = p.get("qty").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let ep = p.get("entry_price").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        (q * ep).max(0.0)
+                    })
+                    .sum()
+            })
+            .unwrap_or(0.0)
+    } else {
+        let q = st["position"]["qty"].as_f64().unwrap_or(0.0);
+        let ep = st["position"]["entry_price"].as_f64().unwrap_or(0.0);
+        (q * ep).max(0.0)
+    };
+    let pending_buy: f64 = st
+        .get("pending")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|p| {
+                    p.get("side")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case("BUY"))
+                })
+                .map(|p| {
+                    let rem_q = (p.get("qty").and_then(|v| v.as_f64()).unwrap_or(0.0)
+                        - p.get("synced").and_then(|v| v.as_f64()).unwrap_or(0.0))
+                    .max(0.0);
+                    let px = p.get("signal_price").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    (rem_q * px).max(0.0)
+                })
+                .sum()
+        })
+        .unwrap_or(0.0);
+    (eff_cap - held_cost - pending_buy).max(0.0)
+}
+
 /// Computes `(current_equity, invested_market_value)` for a bot's `paper` or `live` ledger.
-/// Single source of truth shared across `bots::public`, `analytics`, and `notifier`.
+/// Single source of truth shared across `bots::public`, `analytics`, `notifier`, and live engines.
+/// For `live`, ALWAYS calculates real-time `capital + realized + unrealized` instead of returning
+/// a stale snapshot from `equity.last()`.
 pub fn state_equity_and_invested(bot: &Value, ledger: &str) -> (f64, f64) {
     let st = &bot["state"][ledger];
     let cap = bot["capital"].as_f64().unwrap_or(0.0);
@@ -1123,14 +1183,8 @@ pub fn state_equity_and_invested(bot: &Value, ledger: &str) -> (f64, f64) {
         let eq = if ledger == "paper" {
             st.get("cash").and_then(|v| v.as_f64()).unwrap_or(cap) + pos_val
         } else {
-            st.get("equity")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.last())
-                .and_then(|e| e.get("value"))
-                .and_then(|v| v.as_f64())
-                .unwrap_or_else(|| {
-                    cap + st.get("realized").and_then(|v| v.as_f64()).unwrap_or(0.0) + unrealized
-                })
+            let realized = st.get("realized").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            cap + realized + unrealized
         };
         return (eq, pos_val);
     }
@@ -1147,14 +1201,8 @@ pub fn state_equity_and_invested(bot: &Value, ledger: &str) -> (f64, f64) {
     let eq = if ledger == "paper" {
         st.get("cash").and_then(|v| v.as_f64()).unwrap_or(cap) + pos_val
     } else {
-        st.get("equity")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.last())
-            .and_then(|e| e.get("value"))
-            .and_then(|v| v.as_f64())
-            .unwrap_or_else(|| {
-                cap + st.get("realized").and_then(|v| v.as_f64()).unwrap_or(0.0) + qty * (px - ep)
-            })
+        let realized = st.get("realized").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        cap + realized + qty * (px - ep)
     };
     (eq, pos_val)
 }
@@ -1379,4 +1427,79 @@ pub fn public(bot: &Value) -> Value {
     }
     out.insert("state".to_string(), st_out);
     Value::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_equity_ignores_stale_equity_history_and_tracks_realized_unrealized_and_capital_edits() {
+        let mut bot = json!({
+            "kind": "multi_daytrade",
+            "capital": 1_000_000.0,
+            "mode": "live",
+            "state": {
+                "paper": {},
+                "live": {
+                    "positions": {
+                        "005930": { "qty": 10.0, "entry_price": 70_000.0 }
+                    },
+                    "last_prices": {
+                        "005930": 75_000.0
+                    },
+                    "realized": 80_000.0,
+                    "pending": [],
+                    // Deliberately stale old equity entry from day 1
+                    "equity": [{ "date": "2026-12-01", "value": 1_000_000.0 }]
+                }
+            }
+        });
+
+        // Real-time live equity must be 1,000,000 + 80,000 (realized) + 50,000 (unrealized) = 1,130,000
+        let (eq, inv) = state_equity_and_invested(&bot, "live");
+        assert!((eq - 1_130_000.0).abs() < 1e-6, "expected 1,130,000 got {eq}");
+        assert!((inv - 750_000.0).abs() < 1e-6);
+
+        // Editing capital to 2,000,000 immediately reflects in live equity (not stuck at 1,000,000)
+        bot["capital"] = json!(2_000_000.0);
+        let (eq2, _) = state_equity_and_invested(&bot, "live");
+        assert!((eq2 - 2_130_000.0).abs() < 1e-6, "expected 2,130,000 got {eq2}");
+    }
+
+    #[test]
+    fn live_effective_capital_and_remaining_budget_compound_with_realized_pnl() {
+        let bot_profit = json!({
+            "kind": "multi_daytrade",
+            "capital": 3_000_000.0,
+            "state": {
+                "live": {
+                    "realized": 600_000.0,
+                    "positions": {
+                        "005930": { "qty": 10.0, "entry_price": 70_000.0 }
+                    },
+                    "pending": [
+                        { "side": "BUY", "qty": 5.0, "synced": 0.0, "signal_price": 100_000.0 }
+                    ]
+                }
+            }
+        });
+        assert!((live_effective_capital(&bot_profit) - 3_600_000.0).abs() < 1e-6);
+        // 3,600,000 - 700,000 (held) - 500,000 (pending buy) = 2,400,000
+        assert!((live_remaining_budget(&bot_profit) - 2_400_000.0).abs() < 1e-6);
+
+        let bot_loss = json!({
+            "kind": "single",
+            "capital": 1_000_000.0,
+            "state": {
+                "live": {
+                    "realized": -250_000.0,
+                    "position": { "qty": 0.0, "entry_price": 0.0 },
+                    "pending": []
+                }
+            }
+        });
+        assert!((live_effective_capital(&bot_loss) - 750_000.0).abs() < 1e-6);
+        assert!((live_remaining_budget(&bot_loss) - 750_000.0).abs() < 1e-6);
+    }
 }

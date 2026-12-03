@@ -548,8 +548,8 @@ pub async fn run_live(state: &AppState, bot: &mut Value, today: &str) -> ApiResu
             let cash_bp = bp.get("cashBuyingPower").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let pos_q = bot["state"]["live"]["position"]["qty"].as_f64().unwrap_or(0.0);
             let pos_ep = bot["state"]["live"]["position"]["entry_price"].as_f64().unwrap_or(0.0);
-            let cap = bot["capital"].as_f64().unwrap_or(0.0);
-            let rem_cap = (cap - pos_q * pos_ep).max(0.0);
+            let eff_cap = bots::live_effective_capital(bot);
+            let rem_cap = (eff_cap - pos_q * pos_ep).max(0.0);
             let spend = (base_amt * d.multiplier).min(rem_cap).min(cash_bp);
             let qty = if current > 0.0 && spend > 0.0 {
                 (spend / (current * (1.0 + headroom))).floor() as i64

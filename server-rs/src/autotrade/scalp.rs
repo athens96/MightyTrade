@@ -828,8 +828,13 @@ pub async fn run_intraday(
                 .as_array()
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
                 .unwrap_or_default();
-            let cap = bot["capital"].as_f64().unwrap_or(0.0);
-            let slot_budget = (cap / cfg.max_positions as f64) * mt_scale;
+            let eff_cap = if mode == "paper" {
+                bots::state_equity_and_invested(bot, "paper").0.max(0.0)
+            } else {
+                bots::live_effective_capital(bot)
+            };
+            let slot_budget = (eff_cap / cfg.max_positions as f64) * mt_scale;
+            let mut rem_live_cap = if mode == "paper" { 0.0 } else { bots::live_remaining_budget(bot) };
 
             for cand in cands
                 .iter()
@@ -892,8 +897,9 @@ pub async fn run_intraday(
                     );
                     let avail = bp.get("cashBuyingPower").and_then(|v| v.as_f64()).unwrap_or(0.0);
                     let headroom = ((c.slippage_pct + c.commission_pct) / 100.0).max(LIVE_BUY_HEADROOM);
-                    let qty = if cand.price > 0.0 {
-                        (avail.min(slot_budget) / (cand.price * (1.0 + headroom))).floor() as i64
+                    let order_budget = avail.min(slot_budget).min(rem_live_cap);
+                    let qty = if cand.price > 0.0 && order_budget > 0.0 {
+                        (order_budget / (cand.price * (1.0 + headroom))).floor() as i64
                     } else {
                         0
                     };
@@ -903,6 +909,7 @@ pub async fn run_intraday(
                     let seq_n = bump_today_trades(&mut bot["state"]["live"], today);
                     let cid = client_order_id(&bot_id, today, &cand.symbol, "BUY", seq_n);
                     if send_live_scalp_order(state, bot, &cand.symbol, "BUY", qty, cand.price, &cid, today, &reason).await.is_ok() {
+                        rem_live_cap = (rem_live_cap - (qty as f64) * cand.price * (1.0 + headroom)).max(0.0);
                         entries += 1;
                     }
                 }
@@ -1009,11 +1016,24 @@ pub async fn reconcile_live(state: &AppState, bot: &mut Value, today: &str) -> A
     let mut changed = false;
     let mut keep = Vec::new();
 
+    let log_tag = if bots::bot_kind(bot) == "multi_daytrade" {
+        "멀티단타"
+    } else {
+        "스캘핑"
+    };
+
     for mut p in pending {
         let oid = p["id"].as_str().unwrap_or("").to_string();
         let sym = p["symbol"].as_str().unwrap_or("").to_string();
         let side = p["side"].as_str().unwrap_or("BUY").to_string();
         let reason = p.get("reason").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let disp_name = bot
+            .get("symbol_names")
+            .and_then(|v| v.get(&sym))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&sym)
+            .to_string();
         match client
             .request("GET", &format!("/api/v1/orders/{oid}"), None, None, Some(seq))
             .await
@@ -1032,11 +1052,33 @@ pub async fn reconcile_live(state: &AppState, bot: &mut Value, today: &str) -> A
                     if let Some(avg_px) = ex
                         .and_then(|e| e.get("averageFilledPrice"))
                         .and_then(|v| v.as_f64())
-                        .or_else(|| o.get("averageFilledPrice").and_then(|v| v.as_f64()))
-                        .or_else(|| p.get("signal_price").and_then(|v| v.as_f64()))
                         .filter(|&x| x > 0.0)
+                        .or_else(|| {
+                            o.get("averageFilledPrice")
+                                .and_then(|v| v.as_f64())
+                                .filter(|&x| x > 0.0)
+                        })
+                        .or_else(|| o.get("price").and_then(|v| v.as_f64()).filter(|&x| x > 0.0))
+                        .or_else(|| {
+                            p.get("signal_price")
+                                .and_then(|v| v.as_f64())
+                                .filter(|&x| x > 0.0)
+                        })
                     {
-                        apply_live_scalp_fill(&mut bot["state"]["live"], &sym, &side, delta, avg_px, today, &reason);
+                        apply_live_scalp_fill(
+                            &mut bot["state"]["live"],
+                            &sym,
+                            &disp_name,
+                            &side,
+                            delta,
+                            avg_px,
+                            today,
+                            &reason,
+                        );
+                        if !bot["state"]["live"]["last_prices"].is_object() {
+                            bot["state"]["live"]["last_prices"] = json!({});
+                        }
+                        bot["state"]["live"]["last_prices"][&sym] = json!(avg_px);
                         bots::record_live_slippage(
                             &mut bot["state"]["live"],
                             &sym,
@@ -1052,7 +1094,11 @@ pub async fn reconcile_live(state: &AppState, bot: &mut Value, today: &str) -> A
                             state,
                             bot,
                             "fill",
-                            &format!("[스캘핑] {sym} {} 체결 {}주 @ {avg_px:.2}", if side == "BUY" { "매수" } else { "매도" }, protections::fmt_g(delta)),
+                            &format!(
+                                "[{log_tag}] {disp_name} ({sym}) {} 체결 {}주 @ {avg_px:.2}",
+                                if side == "BUY" { "매수" } else { "매도" },
+                                protections::fmt_g(delta)
+                            ),
                             "info",
                             None,
                         )
@@ -1067,19 +1113,24 @@ pub async fn reconcile_live(state: &AppState, bot: &mut Value, today: &str) -> A
                 keep.push(p);
             }
             Err(e) => {
-                bots::log(state, bot, "error", &format!("[스캘핑] 체결 확인 실패: {}", e.message), "warn", None).await;
+                bots::log(state, bot, "error", &format!("[{log_tag}] 체결 확인 실패: {}", e.message), "warn", None).await;
                 keep.push(p);
             }
         }
     }
     bot["state"]["live"]["pending"] = Value::Array(keep);
     bot["state"]["live"]["last_reconcile"] = json!(now_iso());
+    if changed {
+        let (eq, _) = bots::state_equity_and_invested(bot, "live");
+        executor::record_day_equity(&mut bot["state"]["live"], today, eq);
+    }
     Ok(changed)
 }
 
 fn apply_live_scalp_fill(
     st: &mut Value,
     sym: &str,
+    disp_name: &str,
     side: &str,
     qty: f64,
     avg: f64,
@@ -1099,7 +1150,7 @@ fn apply_live_scalp_fill(
             "entry_price": new_ep,
             "peak_price": avg.max(new_ep),
             "entry_date": date,
-            "name": sym,
+            "name": disp_name,
         });
         if old_q <= 0.0 {
             st["trades"].as_array_mut().unwrap().push(json!({

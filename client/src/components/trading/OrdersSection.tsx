@@ -3,7 +3,12 @@ import { ORDER_STATUS, tradingApi, type Order } from '../../api/trading'
 import { priceFormatter } from '../chart/format'
 import UnlockBar from './UnlockBar'
 
-const time = (iso: string) => new Date(iso).toLocaleString('ko-KR', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
+const time = (raw: string | undefined) => {
+  if (!raw) return '-'
+  const d = new Date(raw)
+  if (Number.isNaN(d.getTime())) return raw
+  return d.toLocaleString('ko-KR', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
+}
 
 /** Open orders (modify/cancel) and recent filled/cancelled orders. */
 export default function OrdersSection({ nameOf }: { nameOf: (symbol: string) => string }) {
@@ -71,14 +76,16 @@ export default function OrdersSection({ nameOf }: { nameOf: (symbol: string) => 
             {items.map((o) => {
               const fmt = priceFormatter(o.currency === 'KRW' ? 'KR' : 'US')
               const open = status === 'OPEN'
+              const filledQty = o.execution?.filledQuantity ?? o.filledQuantity ?? 0
+              const filledPx = o.execution?.averageFilledPrice ?? o.averageFilledPrice ?? o.price ?? 0
               return (
                 <tr key={o.orderId}>
                   <td className="card-title"><b>{nameOf(o.symbol)}</b> <span className="muted small">{o.symbol}</span></td>
-                  <td data-label="주문 시각" className="muted">{time(o.orderedAt)}</td>
+                  <td data-label="주문 시각" className="muted">{time(o.orderedAt || o.createdAt)}</td>
                   <td data-label="구분" className={o.side === 'BUY' ? 'up' : 'down'}>{o.side === 'BUY' ? '매수' : '매도'} {o.orderType === 'MARKET' ? '시장가' : '지정가'}</td>
                   <td data-label="가격">{o.price != null ? fmt(o.price) : '-'}</td>
                   <td data-label="수량">{o.quantity.toLocaleString()}</td>
-                  <td data-label="체결">{o.execution.filledQuantity ? `${o.execution.filledQuantity.toLocaleString()} @ ${fmt(o.execution.averageFilledPrice ?? 0)}` : '-'}</td>
+                  <td data-label="체결">{filledQty > 0 ? `${filledQty.toLocaleString()} @ ${fmt(filledPx)}` : '-'}</td>
                   <td data-label="상태">{ORDER_STATUS[o.status] ?? o.status}</td>
                   <td className="card-actions">
                     {open && o.orderType === 'LIMIT' && (

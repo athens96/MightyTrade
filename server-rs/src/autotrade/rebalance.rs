@@ -589,6 +589,7 @@ pub async fn reconcile_live(state: &AppState, bot: &mut Value, today: &str) -> A
                 let filled = ex
                     .and_then(|e| e.get("filledQuantity"))
                     .and_then(|v| v.as_f64())
+                    .or_else(|| o.get("filledQuantity").and_then(|v| v.as_f64()))
                     .unwrap_or(0.0);
                 let synced = p.get("synced").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let delta = filled - synced;
@@ -597,8 +598,23 @@ pub async fn reconcile_live(state: &AppState, bot: &mut Value, today: &str) -> A
                         .and_then(|e| e.get("averageFilledPrice"))
                         .and_then(|v| v.as_f64())
                         .filter(|&x| x > 0.0)
+                        .or_else(|| {
+                            o.get("averageFilledPrice")
+                                .and_then(|v| v.as_f64())
+                                .filter(|&x| x > 0.0)
+                        })
+                        .or_else(|| o.get("price").and_then(|v| v.as_f64()).filter(|&x| x > 0.0))
+                        .or_else(|| {
+                            p.get("signal_price")
+                                .and_then(|v| v.as_f64())
+                                .filter(|&x| x > 0.0)
+                        })
                     {
                         apply_fill(&mut bot["state"]["live"], &sym, &side, delta, avg_px);
+                        if !bot["state"]["live"]["last_prices"].is_object() {
+                            bot["state"]["live"]["last_prices"] = json!({});
+                        }
+                        bot["state"]["live"]["last_prices"][&sym] = json!(avg_px);
                         bots::record_live_slippage(
                             &mut bot["state"]["live"],
                             &sym,
@@ -659,6 +675,10 @@ pub async fn reconcile_live(state: &AppState, bot: &mut Value, today: &str) -> A
     }
     bot["state"]["live"]["pending"] = Value::Array(keep);
     bot["state"]["live"]["last_reconcile"] = json!(now_iso());
+    if changed {
+        let (eq, _) = bots::state_equity_and_invested(bot, "live");
+        crate::autotrade::executor::record_day_equity(&mut bot["state"]["live"], today, eq);
+    }
     Ok(changed)
 }
 
@@ -779,8 +799,9 @@ pub async fn run_live(state: &AppState, bot: &mut Value, today: &str) -> ApiResu
 
     if d.due {
         let buy_only = bot.get("buy_only").and_then(|v| v.as_bool()).unwrap_or(false);
+        let eff_cap = bots::live_effective_capital(bot);
         let pos_val: f64 = syms.iter().map(|s| (pos_qty_of(bot, s) as f64) * prices[s]).sum();
-        let target_cap = cap.max(pos_val);
+        let target_cap = eff_cap.max(pos_val);
         let mut desired = HashMap::new();
         if buy_only {
             let mut bp_p = HashMap::new();
@@ -796,7 +817,7 @@ pub async fn run_live(state: &AppState, bot: &mut Value, today: &str) -> ApiResu
                 .get("cashBuyingPower")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0)
-                .min((cap - pos_val).max(0.0));
+                .min((eff_cap - pos_val).max(0.0));
             let tot_after = pos_val + avail_init;
             let mut deficits = HashMap::new();
             let mut sum_def = 0.0;
@@ -916,7 +937,8 @@ pub async fn run_live(state: &AppState, bot: &mut Value, today: &str) -> ApiResu
             );
             let avail_cash = bp.get("cashBuyingPower").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let invested: f64 = syms.iter().map(|s| (pos_qty_of(bot, s) as f64) * prices[s]).sum();
-            let mut budget = avail_cash.min((cap - invested).max(0.0));
+            let eff_cap_after = bots::live_effective_capital(bot);
+            let mut budget = avail_cash.min((eff_cap_after - invested).max(0.0));
             for s in &syms {
                 let cur_q = pos_qty_of(bot, s);
                 let diff = desired[s] - cur_q;

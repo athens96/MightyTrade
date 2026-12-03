@@ -535,7 +535,8 @@ pub async fn receive_webhook(
             "",
         );
         let cash_bp = bp.get("cashBuyingPower").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let rem_cap = (cap - pos_q * pos_ep).max(0.0);
+        let eff_cap = bots::live_effective_capital(&bot);
+        let rem_cap = (eff_cap - pos_q * pos_ep).max(0.0);
         let budget = rem_cap.min(cash_bp) * (qty_pct / 100.0);
         let est = if order_type == "limit" { payload_price.unwrap_or(ref_px) } else { ref_px };
         let q = if est > 0.0 {
