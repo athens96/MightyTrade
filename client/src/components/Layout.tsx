@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import { adminApi } from '../api/admin'
 import { useAuth } from '../auth/AuthContext'
@@ -23,8 +23,18 @@ export default function Layout() {
   const [requestOpen, setRequestOpen] = useState(false)
   const [newerVer, setNewerVer] = useState<string | null>(null)
   const location = useLocation()
+  const mainRef = useRef<HTMLElement | null>(null)
 
-  useEffect(() => setMore(false), [location.pathname])
+  useEffect(() => {
+    setMore(false)
+    mainRef.current?.scrollTo({ top: 0 })
+    window.scrollTo(0, 0)
+  }, [location.pathname])
+
+  const scrollMainToTop = () => {
+    mainRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
   useEffect(() => {
     const onUpdate = (e: Event) => {
       const v = (e as CustomEvent<{ version?: string }>).detail?.version
@@ -92,14 +102,23 @@ export default function Layout() {
           <button className="desktop-only" onClick={logout} title="현재 기기에서 안전하게 로그아웃합니다.">로그아웃</button>
         </div>
       </header>
-      <main>
+      <main ref={mainRef}>
         <Outlet />
       </main>
 
       {/* mobile navigation: bottom tab bar + "more" sheet */}
       <nav className="tabbar mobile-only" aria-label="주요 메뉴">
         {MAIN_TABS.map((t) => (
-          <NavLink key={t.to} to={t.to} end={t.end} title={t.tip}>
+          <NavLink
+            key={t.to}
+            to={t.to}
+            end={t.end}
+            title={t.tip}
+            onClick={() => {
+              const isSame = t.end ? location.pathname === t.to : location.pathname.startsWith(t.to)
+              if (isSame) scrollMainToTop()
+            }}
+          >
             <span className="tab-icon" aria-hidden>{t.icon}</span>
             <span>{t.label}</span>
           </NavLink>

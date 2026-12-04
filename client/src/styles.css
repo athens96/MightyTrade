@@ -48,7 +48,7 @@ input { background: #0d1117; color: inherit; border: 1px solid #30363d; border-r
 .center { min-height: 100vh; padding: 24px 20px; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; }
 .card form { display: flex; gap: 8px; }
 .qr { background: #fff; padding: 12px; border-radius: 8px; }
-.topbar { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 16px; padding: 10px 20px; border-bottom: 1px solid #21262d; }
+.topbar { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 16px; padding: 10px 20px; border-bottom: 1px solid #21262d; position: sticky; top: 0; z-index: 30; background: #0b0d10; }
 .topbar-left { grid-column: 1; min-width: 0; }
 .topbar .brand { grid-column: 2; display: inline-flex; align-items: center; justify-content: center; gap: 8px; font-size: 18px; letter-spacing: 0.02em; white-space: nowrap; }
 .topbar .brand img { display: block; flex: none; }
@@ -291,9 +291,9 @@ button.primary { background: #2f81f7; border-color: #2f81f7; }
 button.danger:not(:disabled) { background: #3a1517; }
 .autotrade { padding: 16px 20px; min-height: calc(100vh - 53px); display: flex; flex-direction: column; gap: 10px; }
 .autotrade-head h2 { margin: 0; }
-.autotrade-body { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 16px; align-items: start; flex: 1; }
-.bot-list { display: flex; flex-direction: column; gap: 12px; position: sticky; top: 12px; max-height: calc(100vh - 80px); overflow-y: auto; padding-right: 2px; }
-.bot-group { display: flex; flex-direction: column; gap: 6px; }
+.autotrade-body { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 16px; align-items: start; flex: 1; min-width: 0; }
+.bot-list { display: flex; flex-direction: column; gap: 12px; position: sticky; top: 65px; max-height: calc(100vh - 80px); overflow-y: auto; padding-right: 2px; min-width: 0; }
+.bot-group { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .bot-group-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 9px; border-radius: 7px; font-size: 12px; font-weight: 600; border: 1px solid #21262d; }
 .bot-group-head.real { background: rgba(240, 136, 62, 0.1); border-color: rgba(240, 136, 62, 0.35); color: #ffb74d; }
 .bot-group-head.virtual { background: rgba(56, 139, 253, 0.1); border-color: rgba(56, 139, 253, 0.35); color: #79c0ff; }
@@ -320,7 +320,7 @@ button.danger:not(:disabled) { background: #3a1517; }
 .mode-badge.compact { font-size: 10px; padding: 0 5px; margin-left: 3px; vertical-align: middle; }
 .state-badge { font-size: 11px; padding: 1px 7px; border-radius: 9px; background: #21262d; color: #8b949e; }
 .state-badge.on { background: #12361f; color: #3fb950; }
-.bot-detail { overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px; }
+.bot-detail { overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px; min-width: 0; }
 .bot-detail h3 { margin: 0; font-size: 17px; }
 .bot-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
@@ -364,9 +364,9 @@ button.danger:not(:disabled) { background: #3a1517; }
 .funding-mkt-chip { font-size: 11.5px; padding: 3px 8px; border-radius: 6px; background: rgba(13, 17, 23, 0.72); border: 1px solid #21262d; font-variant-numeric: tabular-nums; }
 .funding-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding-top: 6px; border-top: 1px solid rgba(255, 255, 255, 0.06); margin-top: auto; }
 
-.funding-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 9px 12px; border-radius: 8px; border: 1px solid #262c36; line-height: 1.45; }
+.funding-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 9px 12px; border-radius: 8px; border: 1px solid #262c36; line-height: 1.45; min-width: 0; }
 .funding-banner-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.funding-banner-amt { white-space: nowrap; font-variant-numeric: tabular-nums; padding: 3px 9px; border-radius: 6px; background: rgba(13, 17, 23, 0.6); border: 1px solid rgba(255, 255, 255, 0.08); }
+.funding-banner-amt { white-space: nowrap; max-width: 100%; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; padding: 3px 9px; border-radius: 6px; background: rgba(13, 17, 23, 0.6); border: 1px solid rgba(255, 255, 255, 0.08); }
 .funding-banner.real-live { border-color: rgba(248, 81, 73, 0.5); border-left: 4px solid #f85149; background: rgba(248, 81, 73, 0.1); color: #ffd6d3; }
 .funding-banner.real-semi { border-color: rgba(240, 180, 41, 0.5); border-left: 4px solid #f0b429; background: rgba(240, 180, 41, 0.1); color: #ffe7b3; }
 .funding-banner.virtual { border-color: rgba(56, 139, 253, 0.45); border-left: 4px dashed #4fc3f7; background: rgba(56, 139, 253, 0.08); color: #cbe6ff; }
@@ -410,8 +410,9 @@ button.danger:not(:disabled) { background: #3a1517; }
 .extractor-preview-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .panel ul { margin: 4px 0; padding-left: 18px; }
 .live-panel { border-color: #6e2a27; }
-.bot-log { max-height: 280px; overflow-y: auto; border: 1px solid #21262d; border-radius: 8px; font-size: 12px; }
-.log-row { display: flex; gap: 8px; padding: 5px 8px; border-bottom: 1px solid #161b22; align-items: baseline; }
+.bot-log { max-height: 280px; overflow-y: auto; border: 1px solid #21262d; border-radius: 8px; font-size: 12px; max-width: 100%; min-width: 0; }
+.log-row { display: flex; gap: 8px; padding: 5px 8px; border-bottom: 1px solid #161b22; align-items: baseline; min-width: 0; }
+.log-row > span:last-child { min-width: 0; overflow-wrap: anywhere; }
 .log-row.warn { color: #f0b429; }
 .log-row.error { color: #f85149; }
 b.plain { color: #e6edf3; }
@@ -681,7 +682,7 @@ b.plain { color: #e6edf3; }
    narrower screens. Tablet <= 1100px, mobile <= 768px.
    ====================================================================== */
 .mobile-only { display: none !important; }
-.trades-wrap { overflow-x: auto; }
+.trades-wrap { overflow-x: auto; max-width: 100%; min-width: 0; -webkit-overflow-scrolling: touch; }
 .trades th { white-space: nowrap; }
 /* stacked columns: children keep their natural height (scrolling tables must not be squeezed) */
 .bot-detail > *, .quant-results > *, .account > * { flex-shrink: 0; }
@@ -705,17 +706,20 @@ main { min-width: 0; }
   input, select, textarea { font-size: 16px !important; }
   button { min-height: 36px; }
 
-  /* app shell: compact header, bottom tab bar, page scrolls naturally */
-  .topbar { padding: 8px 14px; padding-top: max(8px, env(safe-area-inset-top)); position: sticky; top: 0; z-index: 30; background: #0b0d10; }
-  main { padding-bottom: calc(64px + env(safe-area-inset-bottom)); }
-  .tabbar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 40; height: calc(58px + env(safe-area-inset-bottom));
+  /* SPA app shell: fixed header & bottom tab bar on 100dvh viewport, only <main> scrolls */
+  html, body { overscroll-behavior-y: none; overflow-x: clip; }
+  .app { display: flex; flex-direction: column; width: 100%; max-width: 100vw; height: 100vh; height: 100dvh; overflow: hidden; }
+  .topbar { flex: none; position: relative; top: auto; z-index: 30; width: 100%; padding: 8px 14px; padding-top: max(8px, env(safe-area-inset-top)); background: #0b0d10; }
+  main { flex: 1 1 auto; min-height: 0; min-width: 0; width: 100%; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; overscroll-behavior-y: contain; padding-bottom: 16px; }
+  .tabbar { flex: none; position: relative; z-index: 40; width: 100%; min-height: calc(58px + env(safe-area-inset-bottom));
             padding-bottom: env(safe-area-inset-bottom); background: #0d1117; border-top: 1px solid #21262d; justify-content: space-around; }
-  .tabbar a, .tabbar button { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
-                              font-size: 11px; color: #8b949e; text-decoration: none; background: none; border: none; border-radius: 0; padding: 4px 0; }
-  .tabbar a.active, .tabbar button.active { color: #e6edf3; }
+  .tabbar a, .tabbar button { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+                              font-size: 11px; color: #8b949e; text-decoration: none; background: none; border: none; border-radius: 0; padding: 6px 0; min-height: 54px; }
+  .tabbar a.active, .tabbar button.active { color: #58a6ff; font-weight: 600; }
+  .tabbar a.active::before, .tabbar button.active::before { content: ''; position: absolute; top: 0; left: 20%; right: 20%; height: 2px; border-radius: 0 0 2px 2px; background: #58a6ff; }
   .tab-icon { font-size: 18px; line-height: 1; }
   .sheet-backdrop { position: fixed; inset: 0; z-index: 45; background: rgba(0,0,0,.5); align-items: flex-end; }
-  .sheet { width: 100%; background: #161b22; border-top-left-radius: 14px; border-top-right-radius: 14px; padding: 14px 16px calc(74px + env(safe-area-inset-bottom));
+  .sheet { width: 100%; background: #161b22; border-top-left-radius: 14px; border-top-right-radius: 14px; padding: 14px 16px calc(24px + env(safe-area-inset-bottom));
            display: flex; flex-direction: column; gap: 6px; }
   .sheet a, .sheet button { padding: 12px; border-radius: 8px; color: #e6edf3; text-decoration: none; background: #1c2129; border: none; text-align: left; font-size: 15px; }
   .sheet-user { display: flex; flex-direction: column; padding: 4px 4px 10px; }
@@ -754,7 +758,7 @@ main { min-width: 0; }
   .trades-wrap:has(table.cards) { border: none; max-height: none; overflow: visible; }
 
   /* ---------------- dashboard ---------------- */
-  .dashboard { display: flex; flex-direction: column; height: auto; min-height: 0; }
+  .dashboard { display: flex; flex-direction: column; height: auto; min-height: 0; width: 100%; max-width: 100%; }
   .sidebar { border-right: none; border-bottom: 1px solid #21262d; padding: 10px 12px; }
   .watchlist { display: flex; gap: 8px; overflow-x: auto; margin: 8px 0 0; padding-bottom: 2px; scrollbar-width: none; }
   .watchlist li { flex: 0 0 auto; min-width: 186px; border: 1px solid #21262d; }
@@ -774,7 +778,7 @@ main { min-width: 0; }
   .side-panel { border-top: 1px solid #21262d; padding: 12px; overflow: visible; }
 
   /* ---------------- quant lab ---------------- */
-  .quant { display: block; height: auto; }
+  .quant { display: block; height: auto; width: 100%; max-width: 100%; }
   .quant-form { border-right: none; border-bottom: 1px solid #21262d; padding: 12px; overflow: visible; }
   .quant-form.collapsed > :not(h2):not(.form-toggle) { display: none !important; }
   .form-toggle { text-align: left; font-size: 13px; }
@@ -789,8 +793,8 @@ main { min-width: 0; }
   .result-head .account-head h3 { font-size: 15px; }
 
   /* ---------------- account / settings / admin ---------------- */
-  .account { height: auto; overflow: visible; padding: 12px; }
-  .settings { padding: 12px; max-width: 100%; }
+  .account { height: auto; overflow: visible; padding: 12px; width: 100%; max-width: 100%; }
+  .settings { padding: 12px; width: 100%; max-width: 100%; }
   .unlock-bar { width: 100%; }
   .admin-users td.actions { justify-content: flex-end; }
   .ng-channel-strip { grid-template-columns: 1fr; }
@@ -808,20 +812,22 @@ main { min-width: 0; }
   .ng-footer { flex-wrap: wrap; }
 
   /* ---------------- auto trading ---------------- */
-  .autotrade { height: auto; overflow: visible; padding: 12px; }
+  .autotrade { height: auto; min-height: 0; width: 100%; max-width: 100%; overflow: visible; padding: 12px; }
   .autotrade-head .spacer { display: none; }
   .autotrade-head button.primary { margin-left: auto; }
-  .funding-filter-bar { display: grid; grid-template-columns: 1fr; gap: 6px; }
-  .fund-tab { justify-content: space-between; width: 100%; padding: 7px 10px; font-size: 12.5px; }
+  .funding-filter-bar { display: grid; grid-template-columns: 1fr; gap: 6px; width: 100%; min-width: 0; }
+  .fund-tab { flex-wrap: wrap; justify-content: space-between; width: 100%; min-width: 0; padding: 7px 10px; font-size: 12.5px; }
   .funding-split { grid-template-columns: 1fr; gap: 10px; }
   .dt-mode-switch { grid-template-columns: 1fr; }
   .larry-preset-actions { grid-template-columns: 1fr; }
   .funding-kpi > b { font-size: 18px; }
-  .autotrade-body { display: flex; flex-direction: column; gap: 12px; }
-  .bot-list { position: static; max-height: none; flex-direction: column; gap: 10px; overflow: visible; padding-right: 0; }
-  .bot-group-items { flex-direction: row; overflow-x: auto; overflow-y: visible; scrollbar-width: none; -webkit-overflow-scrolling: touch; padding-bottom: 2px; }
+  .autotrade-body { display: flex; flex-direction: column; align-items: stretch; gap: 12px; width: 100%; min-width: 0; }
+  .bot-list { position: static; top: auto; max-height: none; width: 100%; min-width: 0; flex-direction: column; gap: 10px; overflow: visible; padding-right: 0; }
+  .bot-group { width: 100%; min-width: 0; }
+  .bot-group-head { flex-wrap: wrap; min-width: 0; }
+  .bot-group-items { flex-direction: row; width: 100%; max-width: 100%; min-width: 0; overflow-x: auto; overflow-y: visible; scrollbar-width: none; -webkit-overflow-scrolling: touch; padding-bottom: 2px; }
   .bot-item { flex: 0 0 auto; min-width: 245px; max-width: 270px; }
-  .bot-detail { overflow: visible; padding-right: 0; min-width: 0; }
+  .bot-detail { overflow: visible; padding-right: 0; width: 100%; max-width: 100%; min-width: 0; }
   .bot-detail .account-head h3 { flex: 1 1 100%; }
 }
 .center > p { text-align: center; max-width: 420px; }

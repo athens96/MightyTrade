@@ -2,6 +2,19 @@
 
 이 프로젝트의 주요 변경 사항은 [Semantic Versioning](https://semver.org/lang/ko/) 규칙에 따라 기록됩니다.
 
+## [0.6.5] - 2026-12-04
+
+### Fixed & Improved
+- **모바일 자동매매 화면 하단 메뉴 사라짐 수정 및 전 화면 SPA 고정 네비게이션 셸 전환 (`MT-34`)**:
+  - **모바일 SPA 고정 앱 셸 (`styles.css`, `Layout.tsx`)**:
+    - 모바일(`<= 768px`) 앱 셸(`.app`)을 `height: 100dvh; overflow: hidden` 고정 Flex 레이아웃으로 전환해, 상단 헤더(`.topbar`)와 하단 탭 메뉴(`.tabbar`)가 스크롤·주소창 변화·콘텐츠 길이에 관계없이 항상 화면 위·아래에 고정되도록 개선(활성 탭 상단 강조 바 추가).
+    - 본문 영역(`<main>`)만 내부에서 부드럽게 스크롤되도록 분리하고, 하단 탭 전환 시 스크롤을 자동으로 맨 위로 초기화하며 현재 활성 탭을 다시 누르면 부드럽게 맨 위로 이동.
+  - **자동매매 모바일 가로 넘침 근본 수정 (`styles.css`)**:
+    - `.autotrade-body`가 데스크톱 `align-items: start`를 모바일 세로 Flex에 그대로 상속해 `.bot-list`·`.bot-detail`이 화면 너비를 넘어(933px) 하단 메뉴가 화면 아래로 밀리던 버그를 `align-items: stretch; width: 100%; min-width: 0`으로 근본 수정.
+    - `.trades-wrap`·`.bot-group-items`·`.bot-log`·`.fund-tab`·전 페이지 컨테이너에 가로 폭 제약을 보강해 `390×844` / `360×800` 전 6개 화면 가로 넘침 0건 확보.
+  - **데스크톱·태블릿 상단 메뉴 상시 고정 (`styles.css`)**:
+    - `.topbar`를 `position: sticky; top: 0`으로 고정해 자동매매·설정 등 긴 화면에서도 상단 메뉴가 항상 보이도록 개선.
+
 ## [0.6.4] - 2026-12-03
 
 ### Fixed & Improved
