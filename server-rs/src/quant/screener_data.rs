@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::market::ohlcv_cache::{incremental_fetch_days, OhlcvCache};
 use crate::quant::engine::Bars;
 
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36";
@@ -384,6 +385,15 @@ async fn fetch_us_intraday_one(ysym: &str, interval: &str, range_str: &str) -> O
 }
 
 pub async fn fetch_public_history(market: &str, symbols: &[String], period: &str) -> HashMap<String, Bars> {
+    fetch_public_history_cached(None, market, symbols, period).await
+}
+
+pub async fn fetch_public_history_cached(
+    cache: Option<&OhlcvCache>,
+    market: &str,
+    symbols: &[String],
+    period: &str,
+) -> HashMap<String, Bars> {
     let kr_count = match period {
         "1y" => 550,
         "3y" => 1100,
@@ -399,14 +409,29 @@ pub async fn fetch_public_history(market: &str, symbols: &[String], period: &str
         "10y" | "max" => "max",
         _ => "10y",
     };
+    let desired_days: i64 = match period {
+        "1y" => 400,
+        "3y" => 1150,
+        "5y" => 1900,
+        "10y" => 3700,
+        "max" => 0,
+        _ => 1900,
+    };
     let tag = if market == "KR" {
         kr_count.to_string()
     } else {
         us_range.to_string()
     };
     let now = now_secs();
+    let now_ts = Utc::now().timestamp();
+    let desired_start = if desired_days > 0 {
+        now_ts - desired_days * 86400
+    } else {
+        0
+    };
     let mut out = HashMap::new();
-    let mut missing = Vec::new();
+    // (symbol, optional incremental days to fetch)
+    let mut missing: Vec<(String, Option<i64>)> = Vec::new();
 
     for sym in symbols {
         let key = (market.to_string(), sym.clone(), tag.clone());
@@ -416,19 +441,45 @@ pub async fn fetch_public_history(market: &str, symbols: &[String], period: &str
                 continue;
             }
         }
-        missing.push(sym.clone());
+        if let Some(c) = cache {
+            let early = c.earliest_ts(market, sym, "1d");
+            let late = c.latest_ts(market, sym, "1d");
+            let inc = incremental_fetch_days(early, late, desired_start, now_ts);
+            if inc.is_some() && c.is_fresh(market, sym, "1d", 4 * 3600) {
+                if let Some(bars) = c.load_bars(market, sym, "1d", None) {
+                    if bars.len() >= 20 {
+                        BARS_CACHE.insert(key, (now + BARS_TTL, bars.clone()));
+                        out.insert(sym.clone(), bars);
+                        continue;
+                    }
+                }
+            }
+            missing.push((sym.clone(), inc));
+        } else {
+            missing.push((sym.clone(), None));
+        }
     }
 
     if !missing.is_empty() {
         let m = market.to_string();
         let fetched: Vec<(String, Option<Bars>)> = stream::iter(missing)
-            .map(|sym| {
+            .map(|(sym, inc_days)| {
                 let m = m.clone();
                 async move {
                     let b = if m == "KR" {
-                        fetch_kr_bars_one(&sym, kr_count).await
+                        let cnt = inc_days
+                            .map(|d| (d as usize).clamp(30, kr_count))
+                            .unwrap_or(kr_count);
+                        fetch_kr_bars_one(&sym, cnt).await
                     } else {
-                        fetch_us_bars_one(&sym, us_range).await
+                        let rng = match inc_days {
+                            Some(d) if d <= 25 => "1mo",
+                            Some(d) if d <= 80 => "3mo",
+                            Some(d) if d <= 170 => "6mo",
+                            Some(d) if d <= 360 => "1y",
+                            _ => us_range,
+                        };
+                        fetch_us_bars_one(&sym, rng).await
                     };
                     (sym, b)
                 }
@@ -442,11 +493,24 @@ pub async fn fetch_public_history(market: &str, symbols: &[String], period: &str
         }
         for (sym, b) in fetched {
             if let Some(bars) = b {
+                let merged = if let Some(c) = cache {
+                    c.upsert_bars(market, &sym, "1d", &bars);
+                    c.load_bars(market, &sym, "1d", None).unwrap_or(bars)
+                } else {
+                    bars
+                };
                 BARS_CACHE.insert(
                     (market.to_string(), sym.clone(), tag.clone()),
-                    (now + BARS_TTL, bars.clone()),
+                    (now + BARS_TTL, merged.clone()),
                 );
-                out.insert(sym, bars);
+                out.insert(sym, merged);
+            } else if let Some(c) = cache {
+                // Fallback to stale local SQLite cache on upstream failure / 429
+                if let Some(stale) = c.load_bars(market, &sym, "1d", None) {
+                    if stale.len() >= 20 {
+                        out.insert(sym, stale);
+                    }
+                }
             }
         }
     }
@@ -454,6 +518,15 @@ pub async fn fetch_public_history(market: &str, symbols: &[String], period: &str
 }
 
 pub async fn fetch_public_intraday(market: &str, symbol: &str, interval: &str) -> Option<Bars> {
+    fetch_public_intraday_cached(None, market, symbol, interval).await
+}
+
+pub async fn fetch_public_intraday_cached(
+    cache: Option<&OhlcvCache>,
+    market: &str,
+    symbol: &str,
+    interval: &str,
+) -> Option<Bars> {
     let now = now_secs();
     let key = (
         market.to_string(),
@@ -465,6 +538,16 @@ pub async fn fetch_public_intraday(market: &str, symbol: &str, interval: &str) -
             return Some(hit.1.clone());
         }
     }
+    if let Some(c) = cache {
+        if c.is_fresh(market, symbol, interval, 300) {
+            if let Some(bars) = c.load_bars(market, symbol, interval, None) {
+                if bars.len() >= 20 {
+                    BARS_CACHE.insert(key, (now + 300.0, bars.clone()));
+                    return Some(bars);
+                }
+            }
+        }
+    }
     let b = if market == "US" {
         fetch_us_intraday_one(&symbol.replace('.', "-"), interval, "60d").await
     } else {
@@ -473,19 +556,38 @@ pub async fn fetch_public_intraday(market: &str, symbol: &str, interval: &str) -
             None => fetch_us_intraday_one(&format!("{symbol}.KQ"), interval, "60d").await,
         }
     };
-    if let Some(ref bars) = b {
-        BARS_CACHE.insert(key, (now + 300.0, bars.clone()));
+    if let Some(bars) = b {
+        let merged = if let Some(c) = cache {
+            c.upsert_bars(market, symbol, interval, &bars);
+            c.load_bars(market, symbol, interval, None).unwrap_or(bars)
+        } else {
+            bars
+        };
+        BARS_CACHE.insert(key, (now + 300.0, merged.clone()));
+        return Some(merged);
     }
-    b
+    cache.and_then(|c| c.load_bars(market, symbol, interval, None))
 }
 
 pub async fn fetch_public_bars(market: &str, symbols: &[String], count: usize) -> HashMap<String, Bars> {
+    fetch_public_bars_cached(None, market, symbols, count).await
+}
+
+pub async fn fetch_public_bars_cached(
+    cache: Option<&OhlcvCache>,
+    market: &str,
+    symbols: &[String],
+    count: usize,
+) -> HashMap<String, Bars> {
     let bucket = if count > 350 { 520 } else { 320 };
     let range_str = if bucket > 350 { "2y" } else { "18mo" };
+    let desired_days: i64 = if bucket > 350 { 700 } else { 480 };
     let tag = format!("sc-{bucket}");
     let now = now_secs();
+    let now_ts = Utc::now().timestamp();
+    let desired_start = now_ts - desired_days * 86400;
     let mut out = HashMap::new();
-    let mut missing = Vec::new();
+    let mut missing: Vec<(String, Option<i64>)> = Vec::new();
     for sym in symbols {
         let key = (market.to_string(), sym.clone(), tag.clone());
         if let Some(hit) = BARS_CACHE.get(&key) {
@@ -494,18 +596,43 @@ pub async fn fetch_public_bars(market: &str, symbols: &[String], count: usize) -
                 continue;
             }
         }
-        missing.push(sym.clone());
+        if let Some(c) = cache {
+            let early = c.earliest_ts(market, sym, "1d");
+            let late = c.latest_ts(market, sym, "1d");
+            let inc = incremental_fetch_days(early, late, desired_start, now_ts);
+            if inc.is_some() && c.is_fresh(market, sym, "1d", 4 * 3600) {
+                if let Some(bars) = c.load_bars(market, sym, "1d", Some(desired_start)) {
+                    if bars.len() >= 20 {
+                        BARS_CACHE.insert(key, (now + BARS_TTL, bars.clone()));
+                        out.insert(sym.clone(), bars);
+                        continue;
+                    }
+                }
+            }
+            missing.push((sym.clone(), inc));
+        } else {
+            missing.push((sym.clone(), None));
+        }
     }
     if !missing.is_empty() {
         let m = market.to_string();
         let fetched: Vec<(String, Option<Bars>)> = stream::iter(missing)
-            .map(|sym| {
+            .map(|(sym, inc_days)| {
                 let m = m.clone();
                 async move {
                     let b = if m == "KR" {
-                        fetch_kr_bars_one(&sym, bucket).await
+                        let cnt = inc_days
+                            .map(|d| (d as usize).clamp(30, bucket))
+                            .unwrap_or(bucket);
+                        fetch_kr_bars_one(&sym, cnt).await
                     } else {
-                        fetch_us_bars_one(&sym, range_str).await
+                        let rng = match inc_days {
+                            Some(d) if d <= 25 => "1mo",
+                            Some(d) if d <= 80 => "3mo",
+                            Some(d) if d <= 170 => "6mo",
+                            _ => range_str,
+                        };
+                        fetch_us_bars_one(&sym, rng).await
                     };
                     (sym, b)
                 }
@@ -519,11 +646,24 @@ pub async fn fetch_public_bars(market: &str, symbols: &[String], count: usize) -
         }
         for (sym, b) in fetched {
             if let Some(bars) = b {
+                let merged = if let Some(c) = cache {
+                    c.upsert_bars(market, &sym, "1d", &bars);
+                    c.load_bars(market, &sym, "1d", Some(desired_start))
+                        .unwrap_or(bars)
+                } else {
+                    bars
+                };
                 BARS_CACHE.insert(
                     (market.to_string(), sym.clone(), tag.clone()),
-                    (now + BARS_TTL, bars.clone()),
+                    (now + BARS_TTL, merged.clone()),
                 );
-                out.insert(sym, bars);
+                out.insert(sym, merged);
+            } else if let Some(c) = cache {
+                if let Some(stale) = c.load_bars(market, &sym, "1d", Some(desired_start)) {
+                    if stale.len() >= 20 {
+                        out.insert(sym, stale);
+                    }
+                }
             }
         }
     }

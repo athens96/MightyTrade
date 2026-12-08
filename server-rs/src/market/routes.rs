@@ -12,6 +12,7 @@ fn no_store(v: Value) -> impl IntoResponse {
 
 use super::extras;
 use super::models::{Interval, Market};
+use super::research;
 use crate::auth::extractors::AuthUser;
 use crate::errors::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -27,6 +28,9 @@ pub fn router() -> Router<AppState> {
         .route("/investor-flow", get(investor_flow))
         .route("/orderbook", get(orderbook))
         .route("/regimes", get(regimes))
+        .route("/macro", get(macro_snapshot))
+        .route("/research", get(stock_research))
+        .route("/cache/stats", get(cache_stats))
 }
 
 #[derive(Deserialize)]
@@ -187,4 +191,28 @@ async fn regimes(
     let kr = crate::quant::market_timing::current_regime_snapshot(&state, uid, "KR", None, 20, 60, None).await;
     let us = crate::quant::market_timing::current_regime_snapshot(&state, uid, "US", None, 20, 60, None).await;
     Ok(Json(json!({ "KR": kr, "US": us })))
+}
+
+async fn macro_snapshot(
+    State(state): State<AppState>,
+    AuthUser(_): AuthUser,
+) -> ApiResult<impl IntoResponse> {
+    Ok(no_store(research::get_macro_snapshot(&state).await))
+}
+
+async fn stock_research(
+    State(state): State<AppState>,
+    AuthUser(_): AuthUser,
+    Query(q): Query<MarketSymbolQuery>,
+) -> ApiResult<impl IntoResponse> {
+    let market = Market::parse(q.market.as_deref().unwrap_or(""))?;
+    let symbol = parse_symbol(q.symbol.as_deref())?;
+    Ok(no_store(research::get_stock_research(&state, market, &symbol).await))
+}
+
+async fn cache_stats(
+    State(state): State<AppState>,
+    AuthUser(_): AuthUser,
+) -> Json<Value> {
+    Json(state.ohlcv_cache.stats())
 }

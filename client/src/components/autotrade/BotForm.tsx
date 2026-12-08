@@ -91,6 +91,7 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
   const [maxLossStreak, setMaxLossStreak] = useState(initial?.guard?.max_consecutive_losses ?? bot?.guard?.max_consecutive_losses ?? 0)
   const [cooldownDays, setCooldownDays] = useState(initial?.guard?.cooldown_days ?? bot?.guard?.cooldown_days ?? 0)
   const [dailyLossPct, setDailyLossPct] = useState(initial?.guard?.daily_loss_limit_pct ?? bot?.guard?.daily_loss_limit_pct ?? 0)
+  const [avoidEarningsDays, setAvoidEarningsDays] = useState(initial?.guard?.avoid_earnings_days ?? bot?.guard?.avoid_earnings_days ?? 0)
   const [mtMode, setMtMode] = useState<MarketTimingMode>(initial?.market_timing?.mode ?? bot?.market_timing?.mode ?? 'off')
   const [mtBench, setMtBench] = useState(initial?.market_timing?.benchmark ?? bot?.market_timing?.benchmark ?? '')
   const [rotPresets, setRotPresets] = useState<ScreenerPresetMeta[]>([])
@@ -301,6 +302,7 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
       max_consecutive_losses: maxLossStreak || 0,
       cooldown_days: cooldownDays || 0,
       daily_loss_limit_pct: dailyLossPct || 0,
+      avoid_earnings_days: avoidEarningsDays || 0,
     }
     try {
       if (isScalp) {
@@ -1488,6 +1490,12 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
               <input type="number" min={0} max={50} step={0.5} value={dailyLossPct}
                      title="전날 대비 당일 손실이 이 비율(%)을 넘으면 오늘 신규 매수를 중단합니다 (예: 5)"
                      onChange={(e) => setDailyLossPct(Math.max(0, Number(e.target.value)))} />
+            </label>
+            <label title="종목의 분기 실적발표일 전후 N일 동안은 급등락(어닝 쇼크) 위험을 피하기 위해 신규 진입을 자동으로 건너뜁니다 (0이면 끔)">
+              <span>실적발표 전후 회피 (일)</span>
+              <input type="number" min={0} max={14} step={1} value={avoidEarningsDays}
+                     title="실적발표일 전후 이 일수(예: 2~3일) 동안은 신규 매수를 자동으로 피합니다 (0이면 사용 안 함)"
+                     onChange={(e) => setAvoidEarningsDays(Math.max(0, Math.min(14, Math.floor(Number(e.target.value)))))} />
             </label>
           </div>
         </fieldset>

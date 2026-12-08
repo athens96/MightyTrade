@@ -150,6 +150,7 @@ export interface GuardRules {
   max_consecutive_losses?: number
   cooldown_days?: number
   daily_loss_limit_pct?: number
+  avoid_earnings_days?: number
 }
 
 export interface BotLedgerSnapshot {

@@ -28,9 +28,68 @@ export interface MarketRegime {
   ma_long_val: number | null
 }
 
+export interface MacroIndicator {
+  id: string
+  name: string
+  symbol: string
+  value: number | null
+  change_pct: number | null
+  unit: string
+  help: string
+}
+
+export interface MacroSnapshot {
+  source: string
+  updated_at: string
+  temperature: 'calm' | 'neutral' | 'caution' | 'fear'
+  temperature_label: string
+  summary: string
+  indicators: MacroIndicator[]
+}
+
+export interface StockResearch {
+  market: Market
+  symbol: string
+  source: string
+  updated_at: string
+  earnings: {
+    next_earnings_date: string | null
+    days_until_earnings: number | null
+    ex_dividend_date: string | null
+    revenue_growth_pct: number | null
+    eps_growth_pct: number | null
+    per: number | null
+    pbr: number | null
+    roe: number | null
+    dividend_yield_pct: number | null
+    market_cap: number | null
+  }
+  news: {
+    title: string
+    publisher: string
+    link: string
+    published_at: string | null
+  }[]
+  macro: MacroSnapshot
+  cache: {
+    cached_bars_1d: number
+    latest_date: string | null
+  }
+}
+
+export interface OhlcvCacheStats {
+  total_bars: number
+  total_series: number
+  by_interval: Record<string, { symbols: number; bars: number }>
+}
+
 export const marketApi = {
   overview: () => api<{ indices: IndexQuote[]; status: Record<'KR' | 'US', SessionStatus> }>('/market/overview', { cache: 'no-store' }),
   regimes: () => api<{ KR: MarketRegime; US: MarketRegime }>('/market/regimes', { cache: 'no-store' }),
+  macro: () => api<MacroSnapshot>('/market/macro', { cache: 'no-store' }),
+  research: (market: Market, symbol: string) =>
+    api<StockResearch>(`/market/research?${new URLSearchParams({ market, symbol })}`, { cache: 'no-store' }),
+  cacheStats: () => api<OhlcvCacheStats>('/market/cache/stats', { cache: 'no-store' }),
   warnings: (market: Market, symbol: string) =>
     api<{ items: StockWarning[] }>(`/market/warnings?${new URLSearchParams({ market, symbol })}`),
   investorFlow: (symbol: string, count = 20) =>

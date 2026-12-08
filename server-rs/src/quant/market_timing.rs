@@ -172,8 +172,13 @@ pub async fn load_benchmark_bars(
         } else {
             "5y"
         };
-        let pub_map =
-            screener_data::fetch_public_history(market_str, &[benchmark.to_string()], period).await;
+        let pub_map = screener_data::fetch_public_history_cached(
+            Some(&state.ohlcv_cache),
+            market_str,
+            &[benchmark.to_string()],
+            period,
+        )
+        .await;
         if let Some(b) = pub_map.get(benchmark) {
             if b.len() >= 30 {
                 return b.clone();

@@ -895,7 +895,7 @@ pub async fn run_screen(
         data_source = "연습용 가상 데이터";
     } else {
         let bar_count = if fit_spec.is_some() { 520 } else { 320 };
-        bars_map = sdata::fetch_public_bars(market.as_str(), &syms, bar_count).await;
+        bars_map = sdata::fetch_public_bars_cached(Some(&state.ohlcv_cache), market.as_str(), &syms, bar_count).await;
         let missing: Vec<String> = syms.iter().filter(|s| !bars_map.contains_key(*s)).take(5).cloned().collect();
         if !missing.is_empty() {
             let fetch_from = Utc::now().timestamp() - if fit_spec.is_some() { 850 } else { 480 } * 86400;

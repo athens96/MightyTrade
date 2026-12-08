@@ -14,6 +14,7 @@ use crate::integrations::broker::BrokerClient;
 use crate::integrations::kiwoom::{KiwoomClient, KiwoomHttpOverride};
 use crate::integrations::toss::{TossClient, TossHttpOverride};
 use crate::market::extras::ExtrasCache;
+use crate::market::ohlcv_cache::OhlcvCache;
 use crate::market::toss::TossMarketProvider;
 use crate::realtime::hub::Hub;
 use crate::storage::{init_storage, Store};
@@ -75,6 +76,7 @@ pub struct AppState {
     pub kiwoom_override: Option<Arc<dyn KiwoomHttpOverride>>,
     pub market_toss: Arc<TossMarketProvider>,
     pub market_extras: Arc<ExtrasCache>,
+    pub ohlcv_cache: Arc<OhlcvCache>,
     pub realtime_hub: Arc<Hub>,
     pub scheduler: Arc<SchedulerHandle>,
 }
@@ -83,6 +85,7 @@ impl AppState {
     pub fn new(config: Config) -> Result<Self, String> {
         config.validate_production()?;
         let store = init_storage(&config.storage_backend, &config.data_dir)?;
+        let ohlcv_cache = Arc::new(OhlcvCache::open(&config.data_dir)?);
         let crypto = Arc::new(Crypto::from_config(&config)?);
         let http = Client::builder()
             .timeout(Duration::from_secs_f64(config.toss_timeout_sec.max(1.0)))
@@ -105,6 +108,7 @@ impl AppState {
             kiwoom_override: None,
             market_toss: Arc::new(TossMarketProvider::new()),
             market_extras: Arc::new(ExtrasCache::new()),
+            ohlcv_cache,
             realtime_hub: Arc::new(Hub::new()),
             scheduler: Arc::new(SchedulerHandle::new()),
         })

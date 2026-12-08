@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use crate::autotrade::{bots, executor};
 use crate::errors::{ApiError, ApiResult};
-use crate::market::models::{Candle, Interval};
+use crate::market::models::{Candle, Interval, Market};
 use crate::state::AppState;
 use crate::users::repository::now_iso;
 
@@ -15,6 +15,7 @@ pub fn default_guard() -> Value {
         "max_consecutive_losses": 0,
         "cooldown_days": 0,
         "daily_loss_limit_pct": 0.0,
+        "avoid_earnings_days": 0,
     })
 }
 
@@ -36,6 +37,7 @@ pub fn validate_guard(raw: Option<&Value>) -> ApiResult<Value> {
     let streak = parse_num_or_zero(obj.get("max_consecutive_losses"))? as i64;
     let cooldown = parse_num_or_zero(obj.get("cooldown_days"))? as i64;
     let daily = parse_num_or_zero(obj.get("daily_loss_limit_pct"))?;
+    let avoid_earnings = parse_num_or_zero(obj.get("avoid_earnings_days"))? as i64;
 
     if !(0.0..=80.0).contains(&mdd) {
         return Err(ApiError::bad_request(
@@ -61,11 +63,18 @@ pub fn validate_guard(raw: Option<&Value>) -> ApiResult<Value> {
             "일일 손실 한도는 0 ~ 50% 범위여야 합니다",
         ));
     }
+    if !(0..=14).contains(&avoid_earnings) {
+        return Err(ApiError::bad_request(
+            "invalid_guard",
+            "실적발표일 전후 회피 일수는 0 ~ 14일 범위여야 합니다",
+        ));
+    }
     Ok(json!({
         "max_drawdown_pct": (mdd * 10000.0).round() / 10000.0,
         "max_consecutive_losses": streak,
         "cooldown_days": cooldown,
         "daily_loss_limit_pct": (daily * 10000.0).round() / 10000.0,
+        "avoid_earnings_days": avoid_earnings,
     }))
 }
 
@@ -74,6 +83,7 @@ pub struct GuardCfg {
     pub max_consecutive_losses: usize,
     pub cooldown_days: i64,
     pub daily_loss_limit_pct: f64,
+    pub avoid_earnings_days: i64,
 }
 
 pub fn guard_of(bot: &Value) -> GuardCfg {
@@ -95,7 +105,62 @@ pub fn guard_of(bot: &Value) -> GuardCfg {
             .and_then(|m| m.get("daily_loss_limit_pct"))
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0),
+        avoid_earnings_days: g
+            .and_then(|m| m.get("avoid_earnings_days"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
     }
+}
+
+/// Pure check: returns a Korean block reason if `today` falls within `[-avoid_days, +avoid_days]`
+/// of the upcoming `earnings_date` (`YYYY-MM-DD`).
+pub fn check_earnings_avoidance(
+    avoid_days: i64,
+    today: &str,
+    earnings_date: Option<&str>,
+) -> Option<String> {
+    if avoid_days <= 0 {
+        return None;
+    }
+    let ed_str = earnings_date?;
+    let td = NaiveDate::parse_from_str(today.get(..10).unwrap_or(today), "%Y-%m-%d").ok()?;
+    let ed = NaiveDate::parse_from_str(ed_str.get(..10).unwrap_or(ed_str), "%Y-%m-%d").ok()?;
+    let diff = (ed - td).num_days();
+    if diff.abs() <= avoid_days {
+        let d_tag = if diff > 0 {
+            format!("D-{diff}")
+        } else if diff == 0 {
+            "D-Day".to_string()
+        } else {
+            format!("D+{}", -diff)
+        };
+        return Some(format!(
+            "실적발표일({ed_str}, {d_tag}) 전후 {avoid_days}일 신규 진입 회피 보호 작동"
+        ));
+    }
+    None
+}
+
+pub async fn check_symbol_buy_allowed(
+    state: &AppState,
+    bot: &Value,
+    st: &Value,
+    today: &str,
+    current_equity: Option<f64>,
+    market: Market,
+    symbol: &str,
+) -> Option<String> {
+    if let Some(blk) = check_buy_allowed(bot, st, today, current_equity) {
+        return Some(blk);
+    }
+    let g = guard_of(bot);
+    if g.avoid_earnings_days > 0 && !symbol.is_empty() {
+        let ed = crate::market::research::next_earnings_date(state, market, symbol).await;
+        if let Some(blk) = check_earnings_avoidance(g.avoid_earnings_days, today, ed.as_deref()) {
+            return Some(blk);
+        }
+    }
+    None
 }
 
 pub fn acknowledge_on_enable(bot: &mut Value) {

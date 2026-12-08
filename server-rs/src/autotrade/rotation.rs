@@ -990,7 +990,7 @@ pub async fn run_rotation_backtest(
         } else {
             "3y"
         };
-        sdata::fetch_public_history(market.as_str(), &syms, p).await
+        sdata::fetch_public_history_cached(Some(&state.ohlcv_cache), market.as_str(), &syms, p).await
     } else {
         HashMap::new()
     };

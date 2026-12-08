@@ -1672,6 +1672,28 @@ pub async fn run_step(
                 if cur_trades >= cfg.max_trades_per_day {
                     break;
                 }
+                if let Some(blk) = protections::check_symbol_buy_allowed(
+                    state,
+                    bot,
+                    &bot["state"][&sk],
+                    today,
+                    Some(est_eq),
+                    market,
+                    &ev.symbol,
+                )
+                .await
+                {
+                    bots::log(
+                        state,
+                        bot,
+                        "skip",
+                        &format!("[멀티단타] {} 진입 보류: {blk}", ev.symbol),
+                        "warn",
+                        None,
+                    )
+                    .await;
+                    continue;
+                }
                 if ev.price <= 0.0 {
                     continue;
                 }

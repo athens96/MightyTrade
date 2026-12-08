@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
-import { marketApi, type FlowRecord, type OrderBook, type Tick } from '../../api/market'
+import { marketApi, type FlowRecord, type OrderBook, type StockResearch, type Tick } from '../../api/market'
 import type { Market } from '../../api/types'
 import type { StreamState } from '../../hooks/useRealtime'
+import { earningsDdayBadge, formatRatio, formatSignedPct, macroTone } from '../../lib/researchHub'
 import { compact, priceFormatter } from '../chart/format'
 import OrderTicket from '../trading/OrderTicket'
 
@@ -117,6 +118,115 @@ function Flow({ symbol }: { symbol: string }) {
   )
 }
 
+function Research({ market, symbol }: { market: Market; symbol: string }) {
+  const [data, setData] = useState<StockResearch | null>(null)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    let alive = true
+    setData(null)
+    setError('')
+    marketApi
+      .research(market, symbol)
+      .then((r) => alive && setData(r))
+      .catch((e) => alive && setError(e.message))
+    return () => {
+      alive = false
+    }
+  }, [market, symbol])
+
+  if (error) return <p className="muted small">{error}</p>
+  if (!data) return <p className="muted small">리서치 데이터 불러오는 중…</p>
+
+  const e = data.earnings
+  const edBadge = earningsDdayBadge(e.days_until_earnings, e.next_earnings_date)
+  return (
+    <div className="research-hub">
+      <div className="research-card" title={data.macro.summary}>
+        <div className="research-card-head">
+          <span className="small"><b>🌡️ 거시 시장 온도</b></span>
+          <span className={`risk-audit-badge ${macroTone(data.macro.temperature)}`}>{data.macro.temperature_label}</span>
+        </div>
+        <div className="research-macro-grid">
+          {data.macro.indicators.map((ind) => (
+            <div key={ind.id} className="research-kv" title={ind.help}>
+              <span className="muted small">{ind.name}</span>
+              <b>
+                {ind.value !== null ? `${ind.value.toLocaleString()}${ind.unit}` : '-'}{' '}
+                {ind.change_pct !== null && (
+                  <small className={ind.change_pct > 0 ? 'up' : ind.change_pct < 0 ? 'down' : 'muted'}>
+                    {ind.change_pct > 0 ? '+' : ''}{ind.change_pct.toFixed(1)}%
+                  </small>
+                )}
+              </b>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="research-card">
+        <div className="research-card-head">
+          <span className="small"><b>📅 실적 · 배당 · 핵심 재무</b></span>
+          <span className={`research-badge ${edBadge.tone}`} title={edBadge.help}>{edBadge.text}</span>
+        </div>
+        <div className="research-macro-grid">
+          <div className="research-kv" title="배당을 받기 위해 주식을 들고 있어야 하는 기준 직전일입니다">
+            <span className="muted small">배당락일</span>
+            <b>{e.ex_dividend_date ?? '-'}</b>
+          </div>
+          <div className="research-kv" title="최근 매출 성장률(전년 동기 대비)">
+            <span className="muted small">매출 성장률</span>
+            <b className={(e.revenue_growth_pct ?? 0) > 0 ? 'up' : (e.revenue_growth_pct ?? 0) < 0 ? 'down' : ''}>
+              {formatSignedPct(e.revenue_growth_pct)}
+            </b>
+          </div>
+          <div className="research-kv" title="주당순이익(EPS) 성장률(전년 동기 대비)">
+            <span className="muted small">EPS 성장률</span>
+            <b className={(e.eps_growth_pct ?? 0) > 0 ? 'up' : (e.eps_growth_pct ?? 0) < 0 ? 'down' : ''}>
+              {formatSignedPct(e.eps_growth_pct)}
+            </b>
+          </div>
+          <div className="research-kv" title="주가수익비율(PER) · 낮을수록 이익 대비 저평가">
+            <span className="muted small">PER / PBR</span>
+            <b>{formatRatio(e.per, '배')} / {formatRatio(e.pbr, '배')}</b>
+          </div>
+          <div className="research-kv" title="자기자본이익률(ROE) · 자본으로 얼마나 돈을 잘 버는지">
+            <span className="muted small">ROE / 배당률</span>
+            <b>{formatRatio(e.roe, '%')} / {formatRatio(e.dividend_yield_pct, '%')}</b>
+          </div>
+          <div className="research-kv" title="로컬 SQLite 영구 캐시에 누적 저장된 일봉 데이터 수입니다 (429 API 제한 절감)">
+            <span className="muted small">로컬 시계열 캐시</span>
+            <b>{data.cache.cached_bars_1d.toLocaleString()}일봉</b>
+          </div>
+        </div>
+      </div>
+
+      <div className="research-card">
+        <div className="research-card-head">
+          <span className="small"><b>📰 종목 최근 뉴스</b></span>
+          <span className="muted small">{data.news.length}건</span>
+        </div>
+        {data.news.length === 0 ? (
+          <p className="muted small" style={{ margin: '4px 0 0' }}>최근 수집된 뉴스 헤드라인이 없습니다.</p>
+        ) : (
+          <ul className="research-news-list">
+            {data.news.map((n, i) => (
+              <li key={i}>
+                {n.link ? (
+                  <a href={n.link} target="_blank" rel="noopener noreferrer">{n.title}</a>
+                ) : (
+                  <span>{n.title}</span>
+                )}
+                <small className="muted">{n.publisher}</small>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  )
+}
+
 interface Props {
   market: Market
   symbol: string
@@ -130,7 +240,7 @@ interface Props {
 
 /** Right column: live orderbook + ticks, and investor flows (KR). */
 export default function SidePanel({ market, symbol, name, lastPrice, book, ticks, state, prevClose }: Props) {
-  const [tab, setTab] = useState<'book' | 'order' | 'flow'>('book')
+  const [tab, setTab] = useState<'book' | 'order' | 'flow' | 'research'>('book')
   const [picked, setPicked] = useState<number | null>(null)
   useEffect(() => setPicked(null), [symbol])
   const pick = (p: number) => {
@@ -143,6 +253,7 @@ export default function SidePanel({ market, symbol, name, lastPrice, book, ticks
         <button className={tab === 'book' ? 'active' : ''} title="실시간 매수·매도 대기 물량(호가창)과 방금 체결된 내역을 봅니다" onClick={() => setTab('book')}>호가·체결</button>
         <button className={tab === 'order' ? 'active' : ''} title="호가창을 보면서 안전하게 매수·매도 주문을 넣습니다" onClick={() => setTab('order')}>주문</button>
         <button className={tab === 'flow' ? 'active' : ''} title="최근 20일간 개인·외국인·기관이 얼마나 사고팔았는지 확인합니다 (국내 종목 전용)" onClick={() => setTab('flow')}>수급</button>
+        <button className={tab === 'research' ? 'active' : ''} title="거시 시장 온도(VIX·환율·금리), 실적발표일, 재무 성장률, 종목 최신 뉴스를 한곳에서 봅니다" onClick={() => setTab('research')}>리서치</button>
         <div className="spacer" />
         {tab === 'book' && <span className={`stream-state ${state}`}><i className="dot" aria-hidden />{STATE_LABEL[state]}</span>}
       </div>
@@ -159,6 +270,7 @@ export default function SidePanel({ market, symbol, name, lastPrice, book, ticks
         </>
       )}
       {tab === 'flow' && (market === 'KR' ? <Flow symbol={symbol} /> : <p className="muted small">투자자별 수급은 국내 종목만 제공됩니다.</p>)}
+      {tab === 'research' && <Research market={market} symbol={symbol} />}
     </aside>
   )
 }

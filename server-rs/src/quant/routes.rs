@@ -194,8 +194,13 @@ async fn load_bars(
         let mut bars_opt: Option<Bars> = None;
         let mut candles: Vec<Candle> = Vec::new();
         if !is_mock {
-            if let Some(b) =
-                screener_data::fetch_public_intraday(s.market.as_str(), &s.symbol, tf).await
+            if let Some(b) = screener_data::fetch_public_intraday_cached(
+                Some(&state.ohlcv_cache),
+                s.market.as_str(),
+                &s.symbol,
+                tf,
+            )
+            .await
             {
                 candles = b.to_candles();
                 bars_opt = Some(b);
@@ -230,7 +235,8 @@ async fn load_bars(
     let mut bars_opt: Option<Bars> = None;
     let mut candles: Vec<Candle> = Vec::new();
     if !is_mock {
-        let pub_map = screener_data::fetch_public_history(
+        let pub_map = screener_data::fetch_public_history_cached(
+            Some(&state.ohlcv_cache),
             s.market.as_str(),
             &[s.symbol.clone()],
             &s.period,
@@ -742,7 +748,13 @@ async fn portfolio_backtest(
     let is_mock = market::provider_name(&state, market) != "toss";
     let syms: Vec<String> = assets.iter().map(|a| a.symbol.clone()).collect();
     let mut bars_by_sym: HashMap<String, Bars> = if !is_mock {
-        screener_data::fetch_public_history(market.as_str(), &syms, &period).await
+        screener_data::fetch_public_history_cached(
+            Some(&state.ohlcv_cache),
+            market.as_str(),
+            &syms,
+            &period,
+        )
+        .await
     } else {
         HashMap::new()
     };
@@ -1117,9 +1129,13 @@ async fn arena_route(
             .unwrap_or(0);
         let mut bars_opt: Option<Bars> = None;
         if !is_mock {
-            let pub_map =
-                screener_data::fetch_public_history(market.as_str(), &[symbol.clone()], &period)
-                    .await;
+            let pub_map = screener_data::fetch_public_history_cached(
+                Some(&state.ohlcv_cache),
+                market.as_str(),
+                &[symbol.clone()],
+                &period,
+            )
+            .await;
             if let Some(b) = pub_map.get(&symbol) {
                 bars_opt = Some(b.clone());
             }
@@ -1151,7 +1167,13 @@ async fn arena_route(
         let Ok(interval) = Interval::parse(tf) else { continue };
         let mut bars_opt: Option<Bars> = None;
         if !is_mock {
-            bars_opt = screener_data::fetch_public_intraday(market.as_str(), &symbol, tf).await;
+            bars_opt = screener_data::fetch_public_intraday_cached(
+                Some(&state.ohlcv_cache),
+                market.as_str(),
+                &symbol,
+                tf,
+            )
+            .await;
         }
         if bars_opt.is_none() {
             if let Ok((_, cs)) =

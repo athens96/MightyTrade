@@ -723,7 +723,17 @@ pub async fn run_paper(state: &AppState, bot: &mut Value, today: &str) -> ApiRes
     let o_open = today_bar.open;
     let est_eq = bot["state"]["paper"]["cash"].as_f64().unwrap_or(0.0)
         + bot["state"]["paper"]["position"]["qty"].as_f64().unwrap_or(0.0) * o_open;
-    let buy_block = protections::check_buy_allowed(bot, &bot["state"]["paper"], today, Some(est_eq));
+    let bot_sym = bot["symbol"].as_str().unwrap_or("").to_string();
+    let buy_block = protections::check_symbol_buy_allowed(
+        state,
+        bot,
+        &bot["state"]["paper"],
+        today,
+        Some(est_eq),
+        market,
+        &bot_sym,
+    )
+    .await;
 
     for o in &d.orders {
         let holding = bot["state"]["paper"]["position"]["qty"].as_f64().unwrap_or(0.0) > 0.0;
@@ -1597,7 +1607,16 @@ pub async fn run_live(state: &AppState, bot: &mut Value, today: &str) -> ApiResu
         + bot["state"]["live"].get("realized").and_then(|v| v.as_f64()).unwrap_or(0.0)
         + bot["state"]["live"]["position"]["qty"].as_f64().unwrap_or(0.0)
             * (current - bot["state"]["live"]["position"]["entry_price"].as_f64().unwrap_or(0.0));
-    let buy_block = protections::check_buy_allowed(bot, &bot["state"]["live"], today, Some(est_eq_live));
+    let buy_block = protections::check_symbol_buy_allowed(
+        state,
+        bot,
+        &bot["state"]["live"],
+        today,
+        Some(est_eq_live),
+        market,
+        &sym,
+    )
+    .await;
 
     for (n, o) in d.orders.iter().enumerate() {
         if (o.side == "buy" && expect_holding) || (o.side == "sell" && !expect_holding) {
@@ -1952,7 +1971,17 @@ pub async fn run_closing_bet(
         } else {
             cap + bot["state"]["live"].get("realized").and_then(|v| v.as_f64()).unwrap_or(0.0)
         };
-        if let Some(blk) = protections::check_buy_allowed(bot, &bot["state"][&sk], today, Some(est_eq)) {
+        if let Some(blk) = protections::check_symbol_buy_allowed(
+            state,
+            bot,
+            &bot["state"][&sk],
+            today,
+            Some(est_eq),
+            market,
+            &sym,
+        )
+        .await
+        {
             bots::log(state, bot, "skip", &format!("[종가베팅] 신규 진입 보류: {blk}"), "warn", None).await;
         } else if mode == "paper" {
             let qty = paper_qty(&bot["state"]["paper"], buy_o.qty, cur, c, d.mt_scale);
@@ -2199,7 +2228,16 @@ pub async fn run_intraday(
         let px = latest_bar.open;
         let est_eq = bot["state"]["paper"]["cash"].as_f64().unwrap_or(0.0)
             + bot["state"]["paper"]["position"]["qty"].as_f64().unwrap_or(0.0) * px;
-        let buy_block = protections::check_buy_allowed(bot, &bot["state"]["paper"], today, Some(est_eq));
+        let buy_block = protections::check_symbol_buy_allowed(
+            state,
+            bot,
+            &bot["state"]["paper"],
+            today,
+            Some(est_eq),
+            market,
+            &sym,
+        )
+        .await;
         for o in &d.orders {
             let holding = bot["state"]["paper"]["position"]["qty"].as_f64().unwrap_or(0.0) > 0.0;
             if (o.side == "buy" && holding) || (o.side == "sell" && !holding) {
@@ -2299,7 +2337,17 @@ pub async fn run_intraday(
         if o.side == "buy" {
             let realized = bot["state"]["live"].get("realized").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let eq = cap + realized + pq * (current - pep);
-            if let Some(blk) = protections::check_buy_allowed(bot, &bot["state"]["live"], today, Some(eq)) {
+            if let Some(blk) = protections::check_symbol_buy_allowed(
+                state,
+                bot,
+                &bot["state"]["live"],
+                today,
+                Some(eq),
+                market,
+                &sym,
+            )
+            .await
+            {
                 bots::log(state, bot, "skip", &format!("[분봉] 신규 매수 보류: {blk}"), "warn", None).await;
                 continue;
             }

@@ -847,7 +847,7 @@ pub async fn extract_candidates(
         }
         mp
     } else {
-        sdata::fetch_public_bars(m, &syms, 120).await
+        sdata::fetch_public_bars_cached(Some(&state.ohlcv_cache), m, &syms, 120).await
     };
 
     let flows_map: HashMap<String, Value> = if req.extractor == "smart_money_surge" && m == "KR" {

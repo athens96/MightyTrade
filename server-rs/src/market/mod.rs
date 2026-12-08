@@ -2,6 +2,8 @@ pub mod aggregate;
 pub mod extras;
 pub mod mock;
 pub mod models;
+pub mod ohlcv_cache;
+pub mod research;
 pub mod routes;
 pub mod toss;
 
@@ -54,10 +56,48 @@ pub async fn get_history(
     start_ts: i64,
 ) -> ApiResult<Vec<Candle>> {
     if is_live_provider(&provider_name(state, market)) {
-        state
+        let iv = interval.as_str();
+        let ttl = if interval == Interval::D1 { 4 * 3600 } else { 300 };
+        let early = state.ohlcv_cache.earliest_ts(market.as_str(), symbol, iv);
+        let late = state.ohlcv_cache.latest_ts(market.as_str(), symbol, iv);
+        let covers_start = early.is_some_and(|e| start_ts <= 0 || e <= start_ts + 14 * 86400);
+        if covers_start && state.ohlcv_cache.is_fresh(market.as_str(), symbol, iv, ttl) {
+            let cached = state.ohlcv_cache.load_candles(
+                market.as_str(),
+                symbol,
+                iv,
+                if start_ts > 0 { Some(start_ts) } else { None },
+            );
+            if cached.len() >= 20 {
+                return Ok(cached);
+            }
+        }
+        // Incremental fetch from latest cached timestamp when cache already covers start_ts
+        let fetch_from = if covers_start {
+            late.map(|l| (l - 5 * 86400).max(start_ts)).unwrap_or(start_ts)
+        } else {
+            start_ts
+        };
+        let fetched = state
             .market_toss
-            .get_history(state, user_id, market, symbol, interval, start_ts)
-            .await
+            .get_history(state, user_id, market, symbol, interval, fetch_from)
+            .await?;
+        if !fetched.is_empty() {
+            state
+                .ohlcv_cache
+                .upsert_candles(market.as_str(), symbol, iv, &fetched);
+        }
+        let merged = state.ohlcv_cache.load_candles(
+            market.as_str(),
+            symbol,
+            iv,
+            if start_ts > 0 { Some(start_ts) } else { None },
+        );
+        if !merged.is_empty() {
+            Ok(merged)
+        } else {
+            Ok(fetched)
+        }
     } else {
         Ok(mock::get_history(market, symbol, interval, start_ts))
     }
