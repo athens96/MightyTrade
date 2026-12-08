@@ -11,6 +11,7 @@ import {
 import { useAuth } from '../auth/AuthContext'
 import { FeatureGuideBox } from '../components/GuideBox'
 import KiwoomGuideModal from '../components/settings/KiwoomGuideModal'
+import McpDeskPanel from '../components/settings/McpDeskPanel'
 import NotificationGuideModal from '../components/settings/NotificationGuideModal'
 import TossGuideModal from '../components/settings/TossGuideModal'
 import { TELEGRAM_REMOTE_COMMANDS } from '../lib/botProtections'
@@ -1135,6 +1136,8 @@ export default function SettingsPage() {
         </form>
         {nMsg && <p className={nMsg.ok ? 'ok' : 'error'}>{nMsg.text}</p>}
       </section>
+
+      <McpDeskPanel />
 
       <section className="panel" style={{ marginTop: 18 }}>
         <h3>앱 버전 · 시스템 정보</h3>

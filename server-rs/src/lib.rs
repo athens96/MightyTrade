@@ -7,6 +7,7 @@ pub mod crypto;
 pub mod errors;
 pub mod integrations;
 pub mod market;
+pub mod mcp;
 pub mod quant;
 pub mod realtime;
 pub mod state;
@@ -38,6 +39,7 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/realtime", realtime::routes::router())
         .nest("/api/autotrade", autotrade::routes::router())
         .nest("/api/kiwoom", integrations::kiwoom_routes::router())
+        .nest("/api/mcp", mcp::router())
         .with_state(state)
 }
 
