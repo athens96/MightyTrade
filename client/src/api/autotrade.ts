@@ -152,6 +152,25 @@ export interface GuardRules {
   daily_loss_limit_pct?: number
 }
 
+export interface BotLedgerSnapshot {
+  funding: BotFunding
+  has_history: boolean
+  last_run_date: string | null
+  equity_now: number
+  invested_now: number
+  cash: number
+  pnl_now: number
+  return_pct: number | null
+  held_count: number
+  position: { qty: number; entry_price: number; entry_date: string | null }
+  positions?: Record<string, { qty: number; entry_price: number; peak_price?: number; name?: string }>
+  last_price: number | null
+  last_prices?: Record<string, number>
+  equity: { date: string; value: number }[]
+  trades: BotTrade[]
+  rebalances: BotRebalanceLog[]
+}
+
 export interface Bot {
   id: string
   kind: BotKind
@@ -210,6 +229,10 @@ export interface Bot {
   enabled: boolean
   created_at: string
   updated_at: string
+  ledgers?: {
+    real: BotLedgerSnapshot
+    virtual: BotLedgerSnapshot
+  }
   state: {
     position: { qty: number; entry_price: number; entry_date: string | null }
     positions?: Record<string, { qty: number; entry_price: number; peak_price?: number; name?: string }>
@@ -386,6 +409,56 @@ export interface OverviewScorecardItem {
   avg_slippage_bps: number | null
 }
 
+export interface OverviewEquityPoint {
+  date: string
+  capital_krw: number
+  equity_krw: number
+  pnl_krw: number
+  return_pct: number
+}
+
+export interface OverviewSheetHolding {
+  symbol: string
+  name: string
+  qty: number
+  entry_price: number
+  last_price: number
+  market_value: number
+  return_pct: number | null
+}
+
+export interface OverviewSheetRow {
+  bot_id: string
+  name: string
+  market: Market
+  kind: BotKind
+  category: BotCategory
+  mode: BotMode
+  funding: BotFunding
+  enabled: boolean
+  capital: number
+  capital_krw: number
+  invested: number
+  invested_krw: number
+  cash: number
+  cash_krw: number
+  equity: number
+  equity_krw: number
+  pnl: number
+  pnl_krw: number
+  return_pct: number | null
+  held_count: number
+  held_qty: number
+  held_summary: string
+  holdings: OverviewSheetHolding[]
+  trades: number
+  win_rate_pct: number | null
+  last_run_date: string | null
+  has_run: boolean
+  pending_approval_orders: number
+  tripped: boolean
+}
+
 export interface AutotradeOverview {
   total_bots: number
   enabled_bots: number
@@ -394,6 +467,12 @@ export interface AutotradeOverview {
   usd_krw_ref: number
   paper: LedgerGroupSummary
   live: LedgerGroupSummary
+  live_series?: OverviewEquityPoint[]
+  paper_series?: OverviewEquityPoint[]
+  sheets?: {
+    real: OverviewSheetRow[]
+    virtual: OverviewSheetRow[]
+  }
   combined_equity: { date: string; paper_return_pct: number | null; live_return_pct: number | null }[]
   duplicate_symbols: OverviewDuplicateSymbol[]
   upcoming: OverviewScheduleItem[]

@@ -474,6 +474,11 @@ async fn autotrade_all_6_bot_categories_protections_semi_webhook_killswitch() {
     assert_eq!(ov["paper"]["paper_bots"], 5);
     assert_eq!(ov["upcoming"][0]["mode"], "semi");
     assert!(!ov["duplicate_symbols"].as_array().unwrap().is_empty());
+    assert_eq!(ov["sheets"]["real"].as_array().unwrap().len(), 1);
+    assert_eq!(ov["sheets"]["real"][0]["funding"], "real");
+    assert_eq!(ov["sheets"]["virtual"].as_array().unwrap().len(), 5);
+    assert!(ov["live_series"].is_array());
+    assert!(ov["paper_series"].is_array());
 
     // 7. Protections circuit breaker trips on MDD >= 10% and re-enable clears lock
     {

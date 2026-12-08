@@ -336,6 +336,320 @@ fn next_schedule_label(bot: &Value) -> String {
     "매일 장 시작 1분 뒤 일봉 신호 실행".to_string()
 }
 
+fn bot_has_ledger_activity(bot: &Value, ledger: &str) -> bool {
+    let st = &bot["state"][ledger];
+    st.get("last_run_date").is_some_and(|v| !v.is_null())
+        || st
+            .get("equity")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty())
+        || st
+            .get("trades")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty())
+        || st
+            .get("rebalances")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty())
+        || bots::has_open_position(bot, Some(ledger))
+        || (ledger == "live"
+            && st
+                .get("realized")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                .abs()
+                > 1e-6)
+}
+
+fn symbol_display_name(bot: &Value, symbol: &str, pos_name: Option<&str>) -> String {
+    if let Some(n) = pos_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return n.to_string();
+    }
+    if let Some(n) = bot
+        .get("symbol_names")
+        .and_then(|v| v.get(symbol))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return n.to_string();
+    }
+    if let Some(assets) = bot.get("assets").and_then(|v| v.as_array()) {
+        for a in assets {
+            if a.get("symbol")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case(symbol))
+            {
+                if let Some(n) = a
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return n.to_string();
+                }
+            }
+        }
+    }
+    symbol.to_string()
+}
+
+fn format_qty_compact(qty: f64) -> String {
+    if (qty - qty.round()).abs() < 1e-6 {
+        format!("{}", qty.round() as i64)
+    } else {
+        format!("{:.2}", qty)
+    }
+}
+
+fn bot_holdings(bot: &Value, ledger: &str) -> Vec<Value> {
+    let st = &bot["state"][ledger];
+    let kind = bots::bot_kind(bot);
+    let mut rows: Vec<(f64, Value)> = Vec::new();
+    if matches!(kind, "rebalance" | "rotation" | "scalp" | "multi_daytrade") {
+        let last_prices = st.get("last_prices").and_then(|v| v.as_object());
+        if let Some(positions) = st.get("positions").and_then(|v| v.as_object()) {
+            for (sym, p) in positions {
+                let qty = p.get("qty").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                if qty <= 0.0 {
+                    continue;
+                }
+                let entry_price = p.get("entry_price").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let last_price = last_prices
+                    .and_then(|lp| lp.get(sym))
+                    .and_then(|v| v.as_f64())
+                    .filter(|&x| x > 0.0)
+                    .unwrap_or(entry_price);
+                let market_value = qty * last_price;
+                let ret_pct = if entry_price > 0.0 {
+                    Some(round_n((last_price / entry_price - 1.0) * 100.0, 2))
+                } else {
+                    None
+                };
+                let name = symbol_display_name(bot, sym, p.get("name").and_then(|v| v.as_str()));
+                rows.push((
+                    market_value,
+                    json!({
+                        "symbol": sym,
+                        "name": name,
+                        "qty": round_n(qty, 4),
+                        "entry_price": round_n(entry_price, 4),
+                        "last_price": round_n(last_price, 4),
+                        "market_value": round_n(market_value, 2),
+                        "return_pct": ret_pct,
+                    }),
+                ));
+            }
+        }
+    } else {
+        let pos = &st["position"];
+        let qty = pos.get("qty").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if qty > 0.0 {
+            let sym = bot
+                .get("symbol")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_uppercase();
+            let entry_price = pos
+                .get("entry_price")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let last_price = st
+                .get("last_price")
+                .and_then(|v| v.as_f64())
+                .filter(|&x| x > 0.0)
+                .unwrap_or(entry_price);
+            let market_value = qty * last_price;
+            let ret_pct = if entry_price > 0.0 {
+                Some(round_n((last_price / entry_price - 1.0) * 100.0, 2))
+            } else {
+                None
+            };
+            let name = symbol_display_name(bot, &sym, None);
+            rows.push((
+                market_value,
+                json!({
+                    "symbol": sym,
+                    "name": name,
+                    "qty": round_n(qty, 4),
+                    "entry_price": round_n(entry_price, 4),
+                    "last_price": round_n(last_price, 4),
+                    "market_value": round_n(market_value, 2),
+                    "return_pct": ret_pct,
+                }),
+            ));
+        }
+    }
+    rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    rows.into_iter().map(|(_, v)| v).collect()
+}
+
+fn group_equity_series(group: &[&Value], ledger: &str) -> Vec<Value> {
+    if group.is_empty() {
+        return vec![];
+    }
+    let mut all_dates = BTreeSet::new();
+    for b in group {
+        let st = &b["state"][ledger];
+        if let Some(arr) = st.get("equity").and_then(|v| v.as_array()) {
+            for pt in arr {
+                if let Some(d) = pt.get("date").and_then(|v| v.as_str()) {
+                    all_dates.insert(d.to_string());
+                }
+            }
+        }
+        if bot_has_ledger_activity(b, ledger) {
+            if let Some(lrd) = st.get("last_run_date").and_then(|v| v.as_str()) {
+                all_dates.insert(lrd.to_string());
+            }
+        }
+    }
+    if all_dates.is_empty() {
+        return vec![];
+    }
+    let all_vec: Vec<String> = all_dates.into_iter().collect();
+    let start = all_vec.len().saturating_sub(180);
+    let sorted_dates = &all_vec[start..];
+    let latest_date = sorted_dates.last().cloned();
+
+    let maps: Vec<HashMap<String, f64>> = group
+        .iter()
+        .map(|b| {
+            let mut mp = HashMap::new();
+            let st = &b["state"][ledger];
+            if let Some(arr) = st.get("equity").and_then(|v| v.as_array()) {
+                for pt in arr {
+                    if let (Some(d), Some(v)) = (
+                        pt.get("date").and_then(|x| x.as_str()),
+                        pt.get("value").and_then(|x| x.as_f64()),
+                    ) {
+                        mp.insert(d.to_string(), v);
+                    }
+                }
+            }
+            if bot_has_ledger_activity(b, ledger) {
+                let (eq_now, _) = bots::state_equity_and_invested(b, ledger);
+                if let Some(lrd) = st.get("last_run_date").and_then(|v| v.as_str()) {
+                    if latest_date.as_deref() == Some(lrd) || !mp.contains_key(lrd) {
+                        mp.insert(lrd.to_string(), eq_now);
+                    }
+                } else if let Some(ref ld) = latest_date {
+                    if mp.contains_key(ld) {
+                        mp.insert(ld.clone(), eq_now);
+                    }
+                }
+            }
+            mp
+        })
+        .collect();
+
+    let mut last: Vec<f64> = group
+        .iter()
+        .map(|b| b["capital"].as_f64().unwrap_or(0.0))
+        .collect();
+    let cap_krw: f64 = group
+        .iter()
+        .map(|b| b["capital"].as_f64().unwrap_or(0.0) * fx(b["market"].as_str().unwrap_or("KR")))
+        .sum();
+
+    let mut out = Vec::with_capacity(sorted_dates.len());
+    for d in sorted_dates {
+        for (i, mp) in maps.iter().enumerate() {
+            if let Some(&v) = mp.get(d) {
+                last[i] = v;
+            }
+        }
+        let eq_krw: f64 = last
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| v * fx(group[i]["market"].as_str().unwrap_or("KR")))
+            .sum();
+        let pnl_krw = eq_krw - cap_krw;
+        out.push(json!({
+            "date": d,
+            "capital_krw": cap_krw.round() as i64,
+            "equity_krw": eq_krw.round() as i64,
+            "pnl_krw": pnl_krw.round() as i64,
+            "return_pct": if cap_krw > 0.0 { round_n(pnl_krw / cap_krw * 100.0, 2) } else { 0.0 },
+        }));
+    }
+    out
+}
+
+fn build_sheet_rows(group: &[&Value], ledger: &str) -> Vec<Value> {
+    let funding = if ledger == "paper" { "virtual" } else { "real" };
+    let mut rows = Vec::with_capacity(group.len());
+    for b in group {
+        let mkt = b["market"].as_str().unwrap_or("KR");
+        let f = fx(mkt);
+        let cap = b["capital"].as_f64().unwrap_or(0.0);
+        let (eq, inv) = bots::state_equity_and_invested(b, ledger);
+        let pnl = eq - cap;
+        let cash = if ledger == "paper" {
+            b["state"]["paper"]
+                .get("cash")
+                .and_then(|v| v.as_f64())
+                .unwrap_or((eq - inv).max(0.0))
+        } else {
+            (eq - inv).max(0.0)
+        };
+        let stats = ledger_trade_stats(b, ledger);
+        let has_run = bot_has_ledger_activity(b, ledger);
+        let holdings = bot_holdings(b, ledger);
+        let held_qty: f64 = holdings
+            .iter()
+            .filter_map(|h| h.get("qty").and_then(|v| v.as_f64()))
+            .sum();
+        let held_summary = if holdings.is_empty() {
+            String::new()
+        } else if holdings.len() == 1 {
+            let h = &holdings[0];
+            let nm = h["name"].as_str().unwrap_or(h["symbol"].as_str().unwrap_or(""));
+            let q = h["qty"].as_f64().unwrap_or(0.0);
+            format!("{nm} {}주", format_qty_compact(q))
+        } else {
+            let h = &holdings[0];
+            let nm = h["name"].as_str().unwrap_or(h["symbol"].as_str().unwrap_or(""));
+            format!("{nm} 외 {}종목", holdings.len() - 1)
+        };
+        let st = &b["state"][ledger];
+        let prop = semi::active_proposal(st, None);
+        rows.push(json!({
+            "bot_id": b["id"],
+            "name": b["name"],
+            "market": mkt,
+            "kind": bots::bot_kind(b),
+            "category": bots::bot_category(b),
+            "mode": b["mode"],
+            "funding": funding,
+            "enabled": b.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+            "capital": round_n(cap, 2),
+            "capital_krw": (cap * f).round() as i64,
+            "invested": round_n(inv, 2),
+            "invested_krw": (inv * f).round() as i64,
+            "cash": round_n(cash, 2),
+            "cash_krw": (cash * f).round() as i64,
+            "equity": round_n(eq, 2),
+            "equity_krw": (eq * f).round() as i64,
+            "pnl": round_n(pnl, 2),
+            "pnl_krw": (pnl * f).round() as i64,
+            "return_pct": stats.return_pct,
+            "held_count": holdings.len(),
+            "held_qty": round_n(held_qty, 4),
+            "held_summary": held_summary,
+            "holdings": holdings,
+            "trades": stats.trades,
+            "win_rate_pct": stats.win_rate_pct,
+            "last_run_date": st.get("last_run_date").cloned().unwrap_or(Value::Null),
+            "has_run": has_run,
+            "pending_approval_orders": prop.as_ref().and_then(|p| p["orders"].as_array()).map(|a| a.len()).unwrap_or(0),
+            "tripped": st.get("tripped").is_some_and(|v| !v.is_null()),
+        }));
+    }
+    rows
+}
+
 fn combined_return_series(user_bots: &[Value]) -> Vec<Value> {
     let paper_bots: Vec<&Value> = user_bots
         .iter()
@@ -424,16 +738,20 @@ fn combined_return_series(user_bots: &[Value]) -> Vec<Value> {
         .map(|b| b["capital"].as_f64().unwrap_or(0.0) * fx(b["market"].as_str().unwrap_or("KR")))
         .sum();
 
+    let mut paper_seen = false;
+    let mut live_seen = false;
     let mut out = Vec::with_capacity(sorted_dates.len());
     for d in sorted_dates {
         for (i, mp) in paper_maps.iter().enumerate() {
             if let Some(&v) = mp.get(d) {
                 paper_last[i] = v;
+                paper_seen = true;
             }
         }
         for (i, mp) in live_maps.iter().enumerate() {
             if let Some(&v) = mp.get(d) {
                 live_last[i] = v;
+                live_seen = true;
             }
         }
         let p_eq: f64 = paper_last
@@ -448,8 +766,8 @@ fn combined_return_series(user_bots: &[Value]) -> Vec<Value> {
             .sum();
         out.push(json!({
             "date": d,
-            "paper_return_pct": if paper_cap_krw > 0.0 { Some(round_n((p_eq / paper_cap_krw - 1.0) * 100.0, 2)) } else { None },
-            "live_return_pct": if live_cap_krw > 0.0 { Some(round_n((l_eq / live_cap_krw - 1.0) * 100.0, 2)) } else { None },
+            "paper_return_pct": if paper_seen && paper_cap_krw > 0.0 { Some(round_n((p_eq / paper_cap_krw - 1.0) * 100.0, 2)) } else { None },
+            "live_return_pct": if live_seen && live_cap_krw > 0.0 { Some(round_n((l_eq / live_cap_krw - 1.0) * 100.0, 2)) } else { None },
         }));
     }
     out
@@ -602,6 +920,17 @@ pub fn build_overview(state: &AppState, uid: &str) -> Value {
         None
     };
 
+    let real_sorted: Vec<&Value> = sorted_bots
+        .iter()
+        .copied()
+        .filter(|b| matches!(b["mode"].as_str(), Some("live" | "semi")))
+        .collect();
+    let virtual_sorted: Vec<&Value> = sorted_bots
+        .iter()
+        .copied()
+        .filter(|b| b["mode"].as_str() == Some("paper"))
+        .collect();
+
     json!({
         "total_bots": user_bots.len(),
         "enabled_bots": enabled_bots,
@@ -610,6 +939,12 @@ pub fn build_overview(state: &AppState, uid: &str) -> Value {
         "usd_krw_ref": USD_KRW_REF,
         "paper": summarize_group(&paper_group, "paper"),
         "live": summarize_group(&live_group, "live"),
+        "live_series": group_equity_series(&live_group, "live"),
+        "paper_series": group_equity_series(&paper_group, "paper"),
+        "sheets": {
+            "real": build_sheet_rows(&real_sorted, "live"),
+            "virtual": build_sheet_rows(&virtual_sorted, "paper"),
+        },
         "combined_equity": combined_return_series(&user_bots),
         "duplicate_symbols": duplicate_symbols,
         "upcoming": upcoming,
@@ -720,5 +1055,62 @@ mod tests {
     fn mode_sort_rank_orders_real_before_virtual() {
         assert!(mode_sort_rank(Some("live")) < mode_sort_rank(Some("semi")));
         assert!(mode_sort_rank(Some("semi")) < mode_sort_rank(Some("paper")));
+    }
+
+    #[test]
+    fn separate_series_and_sheets_isolate_real_and_virtual_timelines_and_holdings() {
+        let mut b_live = sample_bot("1", "실거래 삼성", "KR", "live", true, 2_000_000.0, 2_050_000.0, 2_200_000.0, 10.0, 70_000.0);
+        b_live["symbol_names"] = json!({ "005930": "삼성전자" });
+        b_live["state"]["live"]["equity"] = json!([
+            { "date": "2026-02-01", "value": 2_000_000.0 },
+            { "date": "2026-02-02", "value": 2_200_000.0 }
+        ]);
+        b_live["state"]["live"]["last_run_date"] = json!("2026-02-02");
+
+        let mut b_paper = sample_bot("2", "모의 애플", "US", "paper", true, 1_000.0, 1_150.0, 1_000.0, 5.0, 100.0);
+        b_paper["symbol_names"] = json!({ "AAPL": "애플" });
+        b_paper["state"]["paper"]["equity"] = json!([
+            { "date": "2026-01-10", "value": 1_000.0 },
+            { "date": "2026-01-11", "value": 1_080.0 },
+            { "date": "2026-01-12", "value": 1_150.0 }
+        ]);
+        b_paper["state"]["paper"]["last_run_date"] = json!("2026-01-12");
+
+        let live_series = group_equity_series(&[&b_live], "live");
+        let paper_series = group_equity_series(&[&b_paper], "paper");
+
+        // Timelines must stay completely independent (paper's January dates must not leak into live)
+        assert_eq!(live_series.len(), 2);
+        assert_eq!(live_series[0]["date"], "2026-02-01");
+        assert_eq!(live_series[1]["date"], "2026-02-02");
+        assert_eq!(live_series[1]["equity_krw"], 2_200_000);
+        assert_eq!(live_series[1]["pnl_krw"], 200_000);
+        assert_eq!(live_series[1]["return_pct"], 10.0);
+
+        assert_eq!(paper_series.len(), 3);
+        assert_eq!(paper_series[0]["date"], "2026-01-10");
+        assert_eq!(paper_series[2]["date"], "2026-01-12");
+        assert_eq!(paper_series[2]["return_pct"], 15.0);
+
+        // Separate investment sheets keep real and virtual rows isolated with holdings metadata
+        let real_sheet = build_sheet_rows(&[&b_live], "live");
+        let virtual_sheet = build_sheet_rows(&[&b_paper], "paper");
+        assert_eq!(real_sheet.len(), 1);
+        assert_eq!(real_sheet[0]["funding"], "real");
+        assert_eq!(real_sheet[0]["equity"], 2_200_000.0);
+        assert_eq!(real_sheet[0]["held_count"], 1);
+        assert_eq!(real_sheet[0]["held_summary"], "삼성전자 10주");
+
+        assert_eq!(virtual_sheet.len(), 1);
+        assert_eq!(virtual_sheet[0]["funding"], "virtual");
+        assert_eq!(virtual_sheet[0]["equity"], 1_150.0);
+        assert_eq!(virtual_sheet[0]["held_summary"], "애플 5주");
+
+        // Individual bot public view exposes both ledgers independently
+        let pub_live = bots::public(&b_live);
+        assert_eq!(pub_live["ledgers"]["real"]["has_history"], true);
+        assert_eq!(pub_live["ledgers"]["real"]["equity_now"], 2_200_000.0);
+        assert_eq!(pub_live["ledgers"]["virtual"]["has_history"], true);
+        assert_eq!(pub_live["ledgers"]["virtual"]["equity_now"], 2_050_000.0);
     }
 }

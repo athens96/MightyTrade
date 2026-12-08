@@ -1319,6 +1319,103 @@ fn tail_slice(arr: Option<&Value>, n: usize) -> Value {
     Value::Array(a[start..].to_vec())
 }
 
+fn ledger_public_view(bot: &Value, ledger: &str) -> Value {
+    let st = &bot["state"][ledger];
+    let kind = bot_kind(bot);
+    let cap = bot.get("capital").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let (eq_now, inv_now) = state_equity_and_invested(bot, ledger);
+    let round2 = |v: f64| (v * 100.0).round() / 100.0;
+    let cash = if ledger == "paper" {
+        st.get("cash").and_then(|v| v.as_f64()).unwrap_or(cap)
+    } else {
+        (eq_now - inv_now).max(0.0)
+    };
+    let is_multi = matches!(kind, "rebalance" | "rotation" | "scalp" | "multi_daytrade");
+    let positions = if is_multi {
+        st.get("positions").cloned().unwrap_or_else(|| json!({}))
+    } else {
+        json!({})
+    };
+    let position = if is_multi {
+        let total_qty: f64 = positions
+            .as_object()
+            .map(|pm| {
+                pm.values()
+                    .map(|p| p.get("qty").and_then(|v| v.as_f64()).unwrap_or(0.0))
+                    .sum()
+            })
+            .unwrap_or(0.0);
+        json!({ "qty": total_qty, "entry_price": 0.0, "entry_date": Value::Null })
+    } else {
+        st.get("position")
+            .cloned()
+            .unwrap_or_else(|| json!({ "qty": 0, "entry_price": 0.0, "entry_date": Value::Null }))
+    };
+    let held_count: usize = if is_multi {
+        positions
+            .as_object()
+            .map(|pm| {
+                pm.values()
+                    .filter(|p| p.get("qty").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0)
+                    .count()
+            })
+            .unwrap_or(0)
+    } else if position
+        .get("qty")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0)
+        > 0.0
+    {
+        1
+    } else {
+        0
+    };
+    let has_history = st.get("last_run_date").is_some_and(|v| !v.is_null())
+        || st
+            .get("equity")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty())
+        || st
+            .get("trades")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty())
+        || st
+            .get("rebalances")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty())
+        || held_count > 0
+        || (ledger == "live"
+            && st
+                .get("realized")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                .abs()
+                > 1e-6);
+    let return_pct = if cap > 0.0 && has_history {
+        Some(round2((eq_now / cap - 1.0) * 100.0))
+    } else {
+        None
+    };
+    json!({
+        "funding": if ledger == "paper" { "virtual" } else { "real" },
+        "has_history": has_history,
+        "last_run_date": st.get("last_run_date").cloned().unwrap_or(Value::Null),
+        "equity_now": round2(eq_now),
+        "invested_now": round2(inv_now),
+        "cash": round2(cash),
+        "pnl_now": round2(eq_now - cap),
+        "return_pct": return_pct,
+        "held_count": held_count,
+        "position": position,
+        "positions": positions,
+        "last_price": st.get("last_price").cloned().unwrap_or(Value::Null),
+        "last_prices": st.get("last_prices").cloned().unwrap_or_else(|| json!({})),
+        "equity": tail_slice(st.get("equity"), 400),
+        "trades": if matches!(kind, "rebalance" | "rotation") { json!([]) } else { tail_slice(st.get("trades"), 50) },
+        "rebalances": if matches!(kind, "rebalance" | "rotation") { tail_slice(st.get("rebalances"), 30) } else { json!([]) },
+    })
+}
+
 pub fn public(bot: &Value) -> Value {
     let mut out = Map::new();
     if let Some(obj) = bot.as_object() {
@@ -1344,6 +1441,13 @@ pub fn public(bot: &Value) -> Value {
     out.insert(
         "funding".to_string(),
         json!(if is_paper { "virtual" } else { "real" }),
+    );
+    out.insert(
+        "ledgers".to_string(),
+        json!({
+            "real": ledger_public_view(bot, "live"),
+            "virtual": ledger_public_view(bot, "paper"),
+        }),
     );
 
     if matches!(kind, "rebalance" | "rotation" | "scalp" | "multi_daytrade") {

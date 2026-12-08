@@ -10,6 +10,7 @@ import {
   createSeriesMarkers,
   type ISeriesMarkersPluginApi,
   type IChartApi,
+  type IPriceLine,
   type ISeriesApi,
   type MouseEventParams,
   type SeriesType,
@@ -101,23 +102,32 @@ export interface ChartMarker {
   text?: string
 }
 
+export interface ChartPriceLine {
+  price: number
+  color: string
+  title: string
+  dashed?: boolean
+}
+
 interface Props {
   candles: Candle[]
   market: Market
   interval: Interval
   indicators: IndicatorConfig[]
   viewKey: string // visible range resets when this changes (symbol / interval)
-  markers?: ChartMarker[] // e.g. backtest buy/sell points
+  markers?: ChartMarker[] // e.g. backtest buy/sell points or bot trade markers
+  priceLines?: ChartPriceLine[] // e.g. bot real vs virtual entry price lines
   visibleFrom?: number // bar index the initial view starts at (default: last ~150 bars)
   logScale?: boolean // logarithmic price axis (long backtests)
 }
 
-export default function TradingChart({ candles, market, interval, indicators, viewKey, markers, visibleFrom, logScale }: Props) {
+export default function TradingChart({ candles, market, interval, indicators, viewKey, markers, priceLines, visibleFrom, logScale }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
   const chartRef = useRef<IChartApi | null>(null)
   const candleRef = useRef<ISeriesApi<'Candlestick'> | null>(null)
   const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null)
+  const priceLinesRef = useRef<IPriceLine[]>([])
   const builtRef = useRef<Built>({ key: '', series: new Map(), bands: [] })
   const viewKeyRef = useRef('')
   const [hover, setHover] = useState<number | null>(null)
@@ -210,6 +220,7 @@ export default function TradingChart({ candles, market, interval, indicators, vi
       chart.remove()
       chartRef.current = null
       markersRef.current = null
+      priceLinesRef.current = []
       builtRef.current = { key: '', series: new Map(), bands: [] }
     }
   }, [])
@@ -303,6 +314,30 @@ export default function TradingChart({ candles, market, interval, indicators, vi
       [...(markers ?? [])].sort((a, b) => a.time - b.time).map((m) => ({ ...m, time: toDisp(m.time) })),
     )
   }, [markers, intraday])
+
+  useEffect(() => {
+    const candleSeries = candleRef.current
+    if (!candleSeries) return
+    for (const pl of priceLinesRef.current) {
+      try {
+        candleSeries.removePriceLine(pl)
+      } catch {
+        // ignore if already removed
+      }
+    }
+    priceLinesRef.current = (priceLines ?? [])
+      .filter((pl) => Number.isFinite(pl.price) && pl.price > 0)
+      .map((pl) =>
+        candleSeries.createPriceLine({
+          price: pl.price,
+          color: pl.color,
+          lineWidth: pl.dashed ? 1 : 2,
+          lineStyle: pl.dashed ? LineStyle.Dashed : LineStyle.Solid,
+          axisLabelVisible: true,
+          title: pl.title,
+        }),
+      )
+  }, [priceLines])
 
   // ------------------------------------------------------------------ legend
   const n = candles.length

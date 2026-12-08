@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
+import { autotradeApi, type Bot } from '../api/autotrade'
 import { ApiError } from '../api/client'
 import { marketApi, type StockWarning } from '../api/market'
 import MarketBar from '../components/dashboard/MarketBar'
@@ -14,6 +15,13 @@ import ChartDiagnosis from '../components/chart/ChartDiagnosis'
 import TradingChart from '../components/chart/TradingChart'
 import { DEFAULT_INDICATORS, sanitize, type IndicatorConfig } from '../indicators/registry'
 import { FeatureGuideBox } from '../components/GuideBox'
+import {
+  buildBotChartArtifacts,
+  collectMarketBotSymbols,
+  extractBotChartOverlay,
+  MODE_SHORT_LABEL,
+  type BotMarketStock,
+} from '../lib/botFunding'
 import { FEATURE_GUIDES } from '../lib/featureGuides'
 import { investingUrl } from '../lib/externalLinks'
 
@@ -69,6 +77,9 @@ export default function DashboardPage() {
   const [lastQuoteAt, setLastQuoteAt] = useState<number | null>(null)
   const [refreshingQuotes, setRefreshingQuotes] = useState(false)
   const [quotesError, setQuotesError] = useState('')
+  const [bots, setBots] = useState<Bot[]>([])
+  const [showRealOverlay, setShowRealOverlay] = useState(true)
+  const [showVirtualOverlay, setShowVirtualOverlay] = useState(true)
   const settingsRef = useRef<Settings | null>(null)
   const saveTimer = useRef<number | undefined>(undefined)
   const quotesBusyRef = useRef(false)
@@ -118,9 +129,37 @@ export default function DashboardPage() {
     marketApi.watchlist().then(({ items }) => setWatchlist(items)).catch((e) => setError(e.message))
   }, [])
 
+  useEffect(() => {
+    const loadBots = () => {
+      autotradeApi.bots().then((r) => setBots(r.items)).catch(() => undefined)
+    }
+    loadBots()
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') loadBots()
+    }, 60_000)
+    return () => window.clearInterval(timer)
+  }, [])
+
   const items = watchlist.filter((w) => w.market === market)
+  const botStocks = useMemo(() => collectMarketBotSymbols(bots, market), [bots, market])
   const [quotes, setQuotes] = useState<Record<string, WatchQuote>>({})
-  const symbolsKey = items.map((w) => w.symbol).join(',')
+  const symbolsKey = useMemo(() => {
+    const seen = new Set<string>()
+    const list: string[] = []
+    for (const sym of [
+      ...items.map((w) => w.symbol),
+      ...botStocks.real.map((b) => b.symbol),
+      ...botStocks.virtual.map((b) => b.symbol),
+    ]) {
+      const up = sym.trim().toUpperCase()
+      if (up && !seen.has(up)) {
+        seen.add(up)
+        list.push(up)
+        if (list.length >= 40) break
+      }
+    }
+    return list.join(',')
+  }, [items, botStocks])
 
   const fetchWatchQuotes = useCallback(
     async (force = false) => {
@@ -334,6 +373,55 @@ export default function DashboardPage() {
     marketApi.warnings(selected.market, selected.symbol).then((r) => setWarnings(r.items)).catch(() => undefined)
   }, [selected])
 
+  const botOverlay = useMemo(
+    () => (selected ? extractBotChartOverlay(bots, selected.market, selected.symbol) : { real: [], virtual: [] }),
+    [bots, selected],
+  )
+  const hasBotOverlay = botOverlay.real.length > 0 || botOverlay.virtual.length > 0
+  const chartBotArtifacts = useMemo(
+    () =>
+      buildBotChartArtifacts(botOverlay, liveCandles, {
+        showReal: showRealOverlay,
+        showVirtual: showVirtualOverlay,
+      }),
+    [botOverlay, liveCandles, showRealOverlay, showVirtualOverlay],
+  )
+  const fmtMarketPx = useMemo(() => priceFormatter(selected?.market ?? market), [selected?.market, market])
+
+  const renderBotStockRow = (b: BotMarketStock) => {
+    const rowQuote: WatchQuote | undefined =
+      selected?.market === b.market && selected?.symbol === b.symbol && shown
+        ? shown
+        : quotes[b.symbol]
+    const livePx = rowQuote?.price
+    const holdRet = b.held && b.avgEntryPrice && livePx ? (livePx / b.avgEntryPrice - 1) * 100 : null
+    return (
+      <li
+        key={`${b.funding}:${b.symbol}`}
+        className={`bot-wl-row ${b.funding}${selected?.symbol === b.symbol && selected?.market === b.market ? ' active' : ''}`}
+        title={`${b.funding === 'real' ? '💰 실제 투자' : '🧪 가상 투자'} 봇 (${b.botNames.join(', ')})${b.held && b.avgEntryPrice ? ` · 보유 ${b.totalQty.toLocaleString()}주 · 평단 ${priceFormatter(b.market)(b.avgEntryPrice)}` : ' · 신호 감시 중'}`}
+        onClick={() => setSelected({ market: b.market, symbol: b.symbol, name: b.name })}
+      >
+        <WatchCandle q={rowQuote} market={market} />
+        <div className="wl-left">
+          <span className="wl-name">{b.name}</span>
+          <span className="muted small bot-wl-meta">
+            <span>{b.symbol}</span>
+            {b.held ? (
+              <span className={`bot-wl-pill ${b.funding}`}>
+                보유 {b.totalQty.toLocaleString()}주
+                {holdRet != null && ` ${holdRet >= 0 ? '+' : ''}${holdRet.toFixed(1)}%`}
+              </span>
+            ) : (
+              <span className="bot-wl-pill watch">감시 {b.botCount}봇</span>
+            )}
+          </span>
+        </div>
+        <WatchPrice q={rowQuote} market={market} />
+      </li>
+    )
+  }
+
   const refreshLabel = refreshMs > 0 ? `자동 ${refreshMs / 1000}초` : '자동 꺼짐'
 
   return (
@@ -405,6 +493,30 @@ export default function DashboardPage() {
           <p className="small warn" style={{ marginTop: 6 }} title={quotesError}>
             시세 갱신 지연: {quotesError}
           </p>
+        )}
+
+        {(botStocks.real.length > 0 || botStocks.virtual.length > 0) && (
+          <div className="dash-bot-sections">
+            {botStocks.real.length > 0 && (
+              <div className="dash-bot-group real">
+                <div className="dash-bot-group-head real">
+                  <span>💰 봇 실제 투자 ({botStocks.real.length})</span>
+                  <Link to="/auto" className="muted small">관리 →</Link>
+                </div>
+                <ul className="watchlist dash-bot-list">{botStocks.real.map(renderBotStockRow)}</ul>
+              </div>
+            )}
+            {botStocks.virtual.length > 0 && (
+              <div className="dash-bot-group virtual">
+                <div className="dash-bot-group-head virtual">
+                  <span>🧪 봇 가상 투자 ({botStocks.virtual.length})</span>
+                  <Link to="/auto" className="muted small">관리 →</Link>
+                </div>
+                <ul className="watchlist dash-bot-list">{botStocks.virtual.map(renderBotStockRow)}</ul>
+              </div>
+            )}
+            <div className="dash-wl-head muted small">관심종목 ({items.length})</div>
+          </div>
         )}
 
         <ul className="watchlist">
@@ -489,12 +601,91 @@ export default function DashboardPage() {
           livePrice={shown?.price ?? null}
           activeIndicators={indicators}
         />
+        {hasBotOverlay && (
+          <div className="bot-chart-strip">
+            {botOverlay.real.length > 0 && (
+              <div className="bot-chart-lane real">
+                <div className="bot-chart-lane-head">
+                  <span className="funding-pill real">💰 실제 투자 봇</span>
+                  <button
+                    type="button"
+                    className={`small funding-filter-btn real${showRealOverlay ? ' active' : ''}`}
+                    title="차트에서 실제 투자 봇의 평균 진입가 실선과 매매 마커를 켜거나 끕니다"
+                    onClick={() => setShowRealOverlay((v) => !v)}
+                  >
+                    {showRealOverlay ? '차트 표시 중 ✓' : '차트 숨김'}
+                  </button>
+                </div>
+                <div className="bot-chart-chips">
+                  {botOverlay.real.map((e) => {
+                    const px = shown?.price ?? e.lastPrice
+                    const ret = e.held && e.entryPrice > 0 && px ? (px / e.entryPrice - 1) * 100 : e.returnPct
+                    return (
+                      <span key={e.botId} className="bot-chart-chip real">
+                        <b>{e.botName}</b>
+                        <span className={`mode-badge compact ${e.mode}`}>{MODE_SHORT_LABEL[e.mode]}</span>
+                        {e.held ? (
+                          <span>
+                            {e.qty.toLocaleString()}주 · 평단 {fmtMarketPx(e.entryPrice)}
+                            {ret != null && (
+                              <b className={ret >= 0 ? ' up' : ' down'}> ({ret >= 0 ? '+' : ''}{ret.toFixed(2)}%)</b>
+                            )}
+                          </span>
+                        ) : (
+                          <span className="muted">{e.enabled ? '감시 중' : '대기'}</span>
+                        )}
+                      </span>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+            {botOverlay.virtual.length > 0 && (
+              <div className="bot-chart-lane virtual">
+                <div className="bot-chart-lane-head">
+                  <span className="funding-pill virtual">🧪 가상 투자 봇</span>
+                  <button
+                    type="button"
+                    className={`small funding-filter-btn virtual${showVirtualOverlay ? ' active' : ''}`}
+                    title="차트에서 가상(모의) 투자 봇의 평균 진입가 점선과 매매 마커를 켜거나 끕니다"
+                    onClick={() => setShowVirtualOverlay((v) => !v)}
+                  >
+                    {showVirtualOverlay ? '차트 표시 중 ✓' : '차트 숨김'}
+                  </button>
+                </div>
+                <div className="bot-chart-chips">
+                  {botOverlay.virtual.map((e) => {
+                    const px = shown?.price ?? e.lastPrice
+                    const ret = e.held && e.entryPrice > 0 && px ? (px / e.entryPrice - 1) * 100 : e.returnPct
+                    return (
+                      <span key={e.botId} className="bot-chart-chip virtual">
+                        <b>{e.botName}</b>
+                        {e.held ? (
+                          <span>
+                            {e.qty.toLocaleString()}주 · 평단 {fmtMarketPx(e.entryPrice)}
+                            {ret != null && (
+                              <b className={ret >= 0 ? ' up' : ' down'}> ({ret >= 0 ? '+' : ''}{ret.toFixed(2)}%)</b>
+                            )}
+                          </span>
+                        ) : (
+                          <span className="muted">{e.enabled ? '감시 중' : '대기'}</span>
+                        )}
+                      </span>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
         <TradingChart
           candles={liveCandles}
           market={selected?.market ?? market}
           interval={interval}
           indicators={indicators}
           viewKey={`${selected?.market}:${selected?.symbol}:${interval}`}
+          priceLines={chartBotArtifacts.priceLines}
+          markers={chartBotArtifacts.markers}
         />
         <p className="muted small">data: {provider}</p>
         <FeatureGuideBox guide={FEATURE_GUIDES.dashboard} />

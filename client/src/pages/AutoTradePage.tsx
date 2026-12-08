@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { autotradeApi, PREFILL_KEY, type AutotradeOverview, type Bot, type BotCategory, type BotEvent, type BotInput, type BotMode, type Evaluation, type ExtractMode, type ExtractorMeta } from '../api/autotrade'
+import { autotradeApi, PREFILL_KEY, type AutotradeOverview, type Bot, type BotCategory, type BotEvent, type BotFunding, type BotInput, type BotLedgerSnapshot, type BotMode, type Evaluation, type ExtractMode, type ExtractorMeta } from '../api/autotrade'
 import { ApiError } from '../api/client'
 import { marketApi, type MarketRegime } from '../api/market'
 import { quantApi, type PortfolioModelMeta, type StrategyMeta } from '../api/quant'
@@ -57,36 +57,164 @@ function botPnl(b: Bot): number | null {
   return last ? (last.value / b.capital - 1) * 100 : null
 }
 
-/** Equity over trading days (single series: the title names it). Hover shows the value. */
-function Sparkline({ points, bot }: { points: { date: string; value: number }[]; bot: Bot }) {
+/** Equity over trading days for a specific ledger (real vs virtual). Hover shows the value and return%. */
+function Sparkline({
+  points,
+  bot,
+  funding,
+}: {
+  points: { date: string; value: number }[]
+  bot: Bot
+  funding: BotFunding
+}) {
   const [hover, setHover] = useState<number | null>(null)
-  const real = isRealMode(bot.mode)
+  const real = funding === 'real'
   const stroke = real ? '#f0883e' : '#4fc3f7'
   if (points.length < 2) {
-    return <p className="muted small">실행 기록이 쌓이면 {real ? '실제' : '가상(모의)'} 자산 추이가 표시됩니다.</p>
+    return (
+      <div className={`funding-chart-card ${funding}`}>
+        <div className="funding-chart-head">
+          <b className={real ? 'funding-text-real' : 'funding-text-virtual'}>
+            {real ? '💰 실제 투자 자산 차트' : '🧪 가상 투자 자산 차트'}
+          </b>
+          {points.length === 1 && (
+            <span className="small">
+              {points[0].date} · <b>{money(bot, points[0].value)}</b>
+            </span>
+          )}
+        </div>
+        <p className="muted small funding-chart-empty">
+          {real
+            ? '실제 계좌 실행 기록이 2일 이상 쌓이면 실제 자산 추이 차트가 표시됩니다.'
+            : '가상(모의) 실행 기록이 2일 이상 쌓이면 가상 자산 추이 차트가 표시됩니다.'}
+        </p>
+      </div>
+    )
   }
-  const W = 600, H = 120, P = 6
+  const W = 600, H = 124, P = 8
   const vals = points.map((p) => p.value)
-  const lo = Math.min(...vals), hi = Math.max(...vals)
+  const lo = Math.min(...vals, bot.capital), hi = Math.max(...vals, bot.capital)
   const x = (i: number) => P + (i / (points.length - 1)) * (W - 2 * P)
   const y = (v: number) => (hi === lo ? H / 2 : H - P - ((v - lo) / (hi - lo)) * (H - 2 * P))
   const d = points.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.value).toFixed(1)}`).join('')
-  const h = hover ?? points.length - 1
+  const h = Math.max(0, Math.min(points.length - 1, hover ?? points.length - 1))
+  const curVal = points[h].value
+  const curRet = bot.capital > 0 ? (curVal / bot.capital - 1) * 100 : null
   return (
-    <div className="svg-chart">
-      <div className="small muted">
-        {real ? '💰 실제 자산 추이' : '🧪 가상(모의) 자산 추이'} · {points[h].date} <b className="plain">{money(bot, points[h].value)}</b>
+    <div className={`funding-chart-card ${funding}`}>
+      <div className="funding-chart-head">
+        <b className={real ? 'funding-text-real' : 'funding-text-virtual'}>
+          {real ? '💰 실제 투자 자산 차트' : '🧪 가상 투자 자산 차트'}
+        </b>
+        <span className="small">
+          <span className="muted">{points[h].date}</span>{' '}
+          <b className="plain">{money(bot, curVal)}</b>{' '}
+          <span className={cls(curRet)}>({pct(curRet)})</span>
+        </span>
       </div>
-      <svg className="spark" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" role="img" aria-label={real ? '봇 실제 자산 추이' : '봇 가상 자산 추이'}
-           onMouseMove={(e) => {
-             const r = (e.currentTarget as SVGSVGElement).getBoundingClientRect()
-             setHover(Math.round((((e.clientX - r.left) / r.width) * W - P) / ((W - 2 * P) / (points.length - 1))))
-           }}
-           onMouseLeave={() => setHover(null)}>
-        <line x1={P} x2={W - P} y1={y(bot.capital)} y2={y(bot.capital)} className="axis-zero" />
-        <path d={d} fill="none" stroke={stroke} strokeWidth={2.2} strokeDasharray={real ? undefined : '5 3'} />
-        <circle cx={x(h)} cy={y(points[h].value)} r={4} fill={stroke} stroke="#111418" strokeWidth={2} />
-      </svg>
+      <div className="svg-chart">
+        <svg className="spark" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" role="img" aria-label={real ? '봇 실제 자산 추이' : '봇 가상 자산 추이'}
+             onMouseMove={(e) => {
+               const r = (e.currentTarget as SVGSVGElement).getBoundingClientRect()
+               const idx = Math.round((((e.clientX - r.left) / r.width) * W - P) / ((W - 2 * P) / (points.length - 1)))
+               setHover(Math.max(0, Math.min(points.length - 1, idx)))
+             }}
+             onMouseLeave={() => setHover(null)}>
+          <line x1={P} x2={W - P} y1={y(bot.capital)} y2={y(bot.capital)} className="axis-zero" strokeDasharray="3 3" />
+          <path d={d} fill="none" stroke={stroke} strokeWidth={real ? 2.4 : 2.1} strokeDasharray={real ? undefined : '5 3'} />
+          <line x1={x(h)} x2={x(h)} y1={P} y2={H - P} className="crosshair" />
+          <circle cx={x(h)} cy={y(curVal)} r={4} fill={stroke} stroke="#111418" strokeWidth={2} />
+        </svg>
+      </div>
+    </div>
+  )
+}
+
+function LedgerRecordsSheet({
+  bot,
+  ledger,
+  funding,
+  isRebal,
+}: {
+  bot: Bot
+  ledger: BotLedgerSnapshot
+  funding: BotFunding
+  isRebal: boolean
+}) {
+  const real = funding === 'real'
+  const showSymbolCol = bot.kind === 'multi_daytrade' || bot.kind === 'scalp'
+  return (
+    <div className={`funding-sheet-card ${funding}`}>
+      <div className="funding-sheet-head">
+        <div>
+          <b className={real ? 'funding-text-real' : 'funding-text-virtual'}>
+            {real
+              ? (isRebal ? '💰 실제 투자 리밸런싱 시트' : '💰 실제 투자 매매 시트')
+              : (isRebal ? '🧪 가상 투자 리밸런싱 시트' : '🧪 가상 투자 매매 시트')}
+          </b>{' '}
+          <span className="muted small">
+            {ledger.has_history
+              ? `평가 ${money(bot, ledger.equity_now)} (${pct(ledger.return_pct)}) · 투입 ${money(bot, ledger.invested_now)}`
+              : '기록 없음'}
+          </span>
+        </div>
+        <span className="small muted">
+          {isRebal ? `${ledger.rebalances.length}회` : `${ledger.trades.length}건`}
+        </span>
+      </div>
+      {isRebal ? (
+        <div className="trades-wrap">
+          <table className="trades left-first">
+            <thead><tr><th>날짜</th><th>사유</th><th>목표 비중</th><th>주문</th></tr></thead>
+            <tbody>
+              {[...ledger.rebalances].reverse().map((r, i) => (
+                <tr key={i} className={real ? 'funding-row-real' : 'funding-row-virtual'}>
+                  <td>{r.date}</td>
+                  <td className="small">{r.reason}</td>
+                  <td className="small muted">{Object.entries(r.weights).filter(([, w]) => w > 0).map(([k, w]) => `${k} ${w.toFixed(0)}%`).join(' · ')}</td>
+                  <td>{r.trades}건</td>
+                </tr>
+              ))}
+              {!ledger.rebalances.length && (
+                <tr><td colSpan={4} className="muted">{real ? '아직 실제 투자 리밸런싱 기록이 없습니다.' : '아직 가상(모의) 리밸런싱 기록이 없습니다.'}</td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <div className="trades-wrap">
+          <table className="trades">
+            <thead>
+              <tr>
+                {showSymbolCol && <th>종목</th>}
+                <th>진입</th><th>진입가</th><th>수량</th><th>청산</th><th>청산가</th><th>손익</th><th>수익률</th><th>사유</th>
+              </tr>
+            </thead>
+            <tbody>
+              {[...ledger.trades].reverse().map((t, i) => (
+                <tr key={i} className={real ? 'funding-row-real' : 'funding-row-virtual'}>
+                  {showSymbolCol && <td style={{ textAlign: 'left' }}><b>{t.symbol ?? '-'}</b></td>}
+                  <td>{t.entry_date}</td>
+                  <td>{money(bot, t.entry_price)}</td>
+                  <td>{t.qty.toLocaleString()}</td>
+                  <td>{t.exit_date ?? <span className="muted">보유 중</span>}</td>
+                  <td>{t.exit_price != null ? money(bot, t.exit_price) : '-'}</td>
+                  <td className={cls(t.pnl)}>{t.pnl != null ? money(bot, t.pnl) : '-'}</td>
+                  <td className={cls(t.return_pct)}>{pct(t.return_pct)}</td>
+                  <td className="muted small">{t.entry_reason}{t.exit_reason && ` → ${t.exit_reason}`}</td>
+                </tr>
+              ))}
+              {!ledger.trades.length && (
+                <tr>
+                  <td colSpan={showSymbolCol ? 9 : 8} className="muted">
+                    {real ? '아직 실제 투자 매매 기록이 없습니다.' : '아직 가상(모의) 매매 기록이 없습니다.'}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   )
 }
@@ -105,6 +233,8 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
   const [editing, setEditing] = useState(false)
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
+  const [ledgerTab, setLedgerTab] = useState<'real' | 'virtual' | 'split'>(() => (isRealMode(bot.mode) ? 'real' : 'virtual'))
+  const [logFilter, setLogFilter] = useState<FundingFilter>('all')
   const isRebal = bot.kind === 'rebalance' || bot.kind === 'rotation'
   const isRot = bot.kind === 'rotation'
   const isScalp = bot.kind === 'scalp'
@@ -124,8 +254,10 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
     setConfirmLive(false)
     setWhSecret('')
     setWhCopied('')
+    setLedgerTab(isRealMode(bot.mode) ? 'real' : 'virtual')
+    setLogFilter('all')
     loadEvents()
-  }, [bot.id, loadEvents])
+  }, [bot.id, bot.mode, loadEvents])
 
   const act = async (label: string, fn: () => Promise<{ bot?: Bot } | void>) => {
     setBusy(label)
@@ -1014,61 +1146,133 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
         )}
       </div>
 
-      <Sparkline points={s.equity} bot={bot} />
+      {(() => {
+        const emptySnap = (funding: BotFunding): BotLedgerSnapshot => ({
+          funding,
+          has_history: false,
+          last_run_date: null,
+          equity_now: bot.capital,
+          invested_now: 0,
+          cash: bot.capital,
+          pnl_now: 0,
+          return_pct: null,
+          held_count: 0,
+          position: { qty: 0, entry_price: 0, entry_date: null },
+          positions: {},
+          last_price: null,
+          last_prices: {},
+          equity: [],
+          trades: [],
+          rebalances: [],
+        })
+        const activeSnap = (funding: BotFunding): BotLedgerSnapshot => ({
+          funding,
+          has_history: botHasRun(bot),
+          last_run_date: s.last_run_date,
+          equity_now: eqNow,
+          invested_now: s.invested_now ?? 0,
+          cash: s.cash ?? Math.max(0, eqNow - (s.invested_now ?? 0)),
+          pnl_now: s.pnl_now ?? (eqNow - bot.capital),
+          return_pct: pnlPct,
+          held_count: heldSymbols || (pos.qty > 0 ? 1 : 0),
+          position: pos,
+          positions: s.positions,
+          last_price: s.last_price,
+          last_prices: s.last_prices,
+          equity: s.equity,
+          trades: s.trades,
+          rebalances: s.rebalances ?? [],
+        })
+        const realLedger = bot.ledgers?.real ?? (real ? activeSnap('real') : emptySnap('real'))
+        const virtualLedger = bot.ledgers?.virtual ?? (!real ? activeSnap('virtual') : emptySnap('virtual'))
+        const realCount = isRebal ? realLedger.rebalances.length : realLedger.trades.length
+        const virtualCount = isRebal ? virtualLedger.rebalances.length : virtualLedger.trades.length
+        const filteredEvents = filterByFunding(events, logFilter)
+        return (
+          <>
+            <div className="funding-section-bar" style={{ marginTop: 4 }}>
+              <span className="small">
+                <b>📊 이 봇의 실제 · 가상 장부 차트 · 시트</b>{' '}
+                <span className="muted">· 모드를 바꾸지 않아도 실제 기록과 가상 기록을 따로 확인할 수 있습니다</span>
+              </span>
+              <div className="tabs">
+                <button
+                  type="button"
+                  className={ledgerTab === 'real' ? 'active small' : 'small'}
+                  title="이 봇의 실제 계좌(실거래·반자동) 자산 차트와 매매 시트만 봅니다"
+                  onClick={() => setLedgerTab('real')}
+                >
+                  💰 실제 ({realCount})
+                </button>
+                <button
+                  type="button"
+                  className={ledgerTab === 'virtual' ? 'active small' : 'small'}
+                  title="이 봇의 가상(모의투자) 자산 차트와 매매 시트만 봅니다"
+                  onClick={() => setLedgerTab('virtual')}
+                >
+                  🧪 가상 ({virtualCount})
+                </button>
+                <button
+                  type="button"
+                  className={ledgerTab === 'split' ? 'active small' : 'small'}
+                  title="실제 투자와 가상 투자의 차트와 시트를 나란히 분리해서 비교합니다"
+                  onClick={() => setLedgerTab('split')}
+                >
+                  ⚖️ 따로 비교
+                </button>
+              </div>
+            </div>
 
-      {isRebal ? (
-        <>
-          <h4>리밸런싱 기록 ({MODE_DETAIL_LABEL[bot.mode]})</h4>
-          <div className="trades-wrap">
-            <table className="trades left-first">
-              <thead><tr><th>날짜</th><th>사유</th><th>목표 비중</th><th>주문</th></tr></thead>
-              <tbody>
-                {[...(s.rebalances ?? [])].reverse().map((r, i) => (
-                  <tr key={i}>
-                    <td>{r.date}</td>
-                    <td className="small">{r.reason}</td>
-                    <td className="small muted">{Object.entries(r.weights).filter(([, w]) => w > 0).map(([k, w]) => `${k} ${w.toFixed(0)}%`).join(' · ')}</td>
-                    <td>{r.trades}건</td>
-                  </tr>
-                ))}
-                {!(s.rebalances ?? []).length && <tr><td colSpan={4} className="muted">아직 리밸런싱 기록이 없습니다.</td></tr>}
-              </tbody>
-            </table>
-          </div>
-        </>
-      ) : (
-        <>
-          <h4>매매 기록 ({MODE_DETAIL_LABEL[bot.mode]})</h4>
-          <div className="trades-wrap">
-            <table className="trades">
-              <thead><tr><th>진입</th><th>진입가</th><th>수량</th><th>청산</th><th>청산가</th><th>손익</th><th>수익률</th><th>사유</th></tr></thead>
-              <tbody>
-                {[...s.trades].reverse().map((t, i) => (
-                  <tr key={i}>
-                    <td>{t.entry_date}</td><td>{money(bot, t.entry_price)}</td><td>{t.qty.toLocaleString()}</td>
-                    <td>{t.exit_date ?? <span className="muted">보유 중</span>}</td><td>{t.exit_price != null ? money(bot, t.exit_price) : '-'}</td>
-                    <td className={cls(t.pnl)}>{t.pnl != null ? money(bot, t.pnl) : '-'}</td><td className={cls(t.return_pct)}>{pct(t.return_pct)}</td>
-                    <td className="muted small">{t.entry_reason}{t.exit_reason && ` → ${t.exit_reason}`}</td>
-                  </tr>
-                ))}
-                {!s.trades.length && <tr><td colSpan={8} className="muted">아직 매매가 없습니다.</td></tr>}
-              </tbody>
-            </table>
-          </div>
-        </>
-      )}
+            {ledgerTab === 'split' ? (
+              <>
+                <div className="funding-charts-grid">
+                  <Sparkline points={realLedger.equity} bot={bot} funding="real" />
+                  <Sparkline points={virtualLedger.equity} bot={bot} funding="virtual" />
+                </div>
+                <div className="funding-sheets-stack">
+                  <LedgerRecordsSheet bot={bot} ledger={realLedger} funding="real" isRebal={isRebal} />
+                  <LedgerRecordsSheet bot={bot} ledger={virtualLedger} funding="virtual" isRebal={isRebal} />
+                </div>
+              </>
+            ) : ledgerTab === 'real' ? (
+              <>
+                <Sparkline points={realLedger.equity} bot={bot} funding="real" />
+                <LedgerRecordsSheet bot={bot} ledger={realLedger} funding="real" isRebal={isRebal} />
+              </>
+            ) : (
+              <>
+                <Sparkline points={virtualLedger.equity} bot={bot} funding="virtual" />
+                <LedgerRecordsSheet bot={bot} ledger={virtualLedger} funding="virtual" isRebal={isRebal} />
+              </>
+            )}
 
-      <h4>실행 로그</h4>
-      <div className="bot-log">
-        {events.map((e) => (
-          <div key={e.id} className={`log-row ${e.level}`}>
-            <span className="muted">{new Date(e.at).toLocaleString('ko-KR', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })}</span>
-            <span className={`mode-badge ${e.mode}`}>{MODE_SHORT_LABEL[e.mode]}</span>
-            <span>{e.message}</span>
-          </div>
-        ))}
-        {!events.length && <p className="muted small">기록이 없습니다.</p>}
-      </div>
+            <div className="account-head" style={{ marginTop: 4 }}>
+              <h4 style={{ margin: 0 }}>실행 로그</h4>
+              <div className="tabs">
+                <button type="button" className={logFilter === 'all' ? 'active small' : 'small'} onClick={() => setLogFilter('all')}>
+                  전체 ({events.length})
+                </button>
+                <button type="button" className={logFilter === 'real' ? 'active small' : 'small'} onClick={() => setLogFilter('real')}>
+                  💰 실제 ({events.filter((e) => isRealMode(e.mode)).length})
+                </button>
+                <button type="button" className={logFilter === 'virtual' ? 'active small' : 'small'} onClick={() => setLogFilter('virtual')}>
+                  🧪 가상 ({events.filter((e) => !isRealMode(e.mode)).length})
+                </button>
+              </div>
+            </div>
+            <div className="bot-log">
+              {filteredEvents.map((e) => (
+                <div key={e.id} className={`log-row ${e.level}`}>
+                  <span className="muted">{new Date(e.at).toLocaleString('ko-KR', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })}</span>
+                  <span className={`mode-badge ${e.mode}`}>{MODE_SHORT_LABEL[e.mode]}</span>
+                  <span>{e.message}</span>
+                </div>
+              ))}
+              {!filteredEvents.length && <p className="muted small">해당 구분의 기록이 없습니다.</p>}
+            </div>
+          </>
+        )
+      })()}
 
       {editing && (
         <BotForm strategies={strategies} portfolioModels={portfolioModels} bot={bot} initial={bot} onClose={() => setEditing(false)}
