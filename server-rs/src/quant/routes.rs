@@ -12,6 +12,7 @@ use std::time::Instant;
 use crate::auth::extractors::AuthUser;
 use crate::errors::{ApiError, ApiResult};
 use crate::market::{self, models::{Candle, Interval, Market}};
+use crate::quant::arena;
 use crate::quant::data::cost_defaults;
 use crate::quant::engine::{buy_and_hold, run_backtest, Bars, Costs, RiskRules};
 use crate::quant::market_timing;
@@ -37,6 +38,7 @@ pub fn router() -> Router<AppState> {
         .route("/strategies", get(strategies))
         .route("/defaults", get(defaults))
         .route("/backtest", post(backtest))
+        .route("/arena", post(arena_route))
         .route("/tearsheet", post(tearsheet_route))
         .route("/optimize", post(optimize_route))
         .route("/walkforward", post(walkforward_route))
@@ -1021,4 +1023,221 @@ async fn tearsheet_route(
     let trades_opt = body.get("trades").and_then(|v| v.as_array()).map(|a| a.as_slice());
     let ts = build_tearsheet(&times, &eq, bench_opt.as_deref(), trades_opt);
     Ok(Json(ts))
+}
+
+async fn arena_route(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    body: Option<Json<Value>>,
+) -> ApiResult<Json<Value>> {
+    let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let uid = user["id"].as_str().unwrap_or("");
+    let market = Market::parse(body.get("market").and_then(|v| v.as_str()).unwrap_or(""))?;
+    let symbol = body
+        .get("symbol")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_uppercase();
+    if !QUANT_SYMBOL_RE.is_match(&symbol) {
+        return Err(ApiError::code_only(400, "invalid_symbol"));
+    }
+    let period = body
+        .get("period")
+        .and_then(|v| v.as_str())
+        .unwrap_or("5y")
+        .to_string();
+    let days_opt = period_days(&period).ok_or_else(|| ApiError::code_only(400, "invalid_period"))?;
+    let category = body
+        .get("category")
+        .and_then(|v| v.as_str())
+        .unwrap_or("all")
+        .to_string();
+    let sort_by = body
+        .get("sort_by")
+        .and_then(|v| v.as_str())
+        .unwrap_or("sharpe")
+        .to_string();
+    let risk = RiskRules::from_value(body.get("risk"))
+        .map_err(|e| ApiError::bad_request("invalid_risk", e))?;
+    let mt_cfg = market_timing::validate_market_timing(body.get("market_timing"), market.as_str())?;
+    let def = if body.get("commission_pct").is_none() {
+        cost_defaults(&state, uid, market).await
+    } else {
+        json!({})
+    };
+    let capital = parse_num(
+        &body,
+        "capital",
+        def.get("capital").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        1.0,
+        1e13,
+    )?;
+    let costs = Costs {
+        commission_pct: parse_num(
+            &body,
+            "commission_pct",
+            def.get("commission_pct").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            0.0,
+            5.0,
+        )?,
+        tax_pct: parse_num(
+            &body,
+            "tax_pct",
+            def.get("tax_pct").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            0.0,
+            5.0,
+        )?,
+        slippage_pct: parse_num(
+            &body,
+            "slippage_pct",
+            def.get("slippage_pct").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            0.0,
+            5.0,
+        )?,
+    };
+
+    let t0 = Instant::now();
+    let specs = arena::filter_specs(&category);
+    let mut needed_tfs: Vec<&'static str> = Vec::new();
+    for sp in &specs {
+        if !needed_tfs.contains(&sp.timeframe) {
+            needed_tfs.push(sp.timeframe);
+        }
+    }
+
+    let is_mock = market::provider_name(&state, market) != "toss";
+    let mut tf_data: HashMap<String, arena::TimeframeData> = HashMap::new();
+
+    if needed_tfs.contains(&"1d") {
+        let now = Utc::now().timestamp();
+        let start_ts = days_opt.map(|d| now - d * 86400).unwrap_or(0);
+        let fetch_from = days_opt
+            .map(|_| start_ts - ((260.0 * 1.6 + 15.0) * 86400.0) as i64)
+            .unwrap_or(0);
+        let mut bars_opt: Option<Bars> = None;
+        if !is_mock {
+            let pub_map =
+                screener_data::fetch_public_history(market.as_str(), &[symbol.clone()], &period)
+                    .await;
+            if let Some(b) = pub_map.get(&symbol) {
+                bars_opt = Some(b.clone());
+            }
+        }
+        let bars = match bars_opt {
+            Some(b) => b,
+            None => {
+                let cs =
+                    market::get_history(&state, uid, market, &symbol, Interval::D1, fetch_from)
+                        .await?;
+                Bars::from_candles(&cs)
+            }
+        };
+        let first = bars
+            .time
+            .iter()
+            .position(|&t| t >= start_ts)
+            .unwrap_or(0);
+        tf_data.insert(
+            "1d".to_string(),
+            arena::TimeframeData {
+                bars,
+                base_start: first,
+            },
+        );
+    }
+
+    for tf in needed_tfs.iter().copied().filter(|&t| t != "1d") {
+        let Ok(interval) = Interval::parse(tf) else { continue };
+        let mut bars_opt: Option<Bars> = None;
+        if !is_mock {
+            bars_opt = screener_data::fetch_public_intraday(market.as_str(), &symbol, tf).await;
+        }
+        if bars_opt.is_none() {
+            if let Ok((_, cs)) =
+                market::get_candles(&state, uid, market, &symbol, interval, 400).await
+            {
+                bars_opt = Some(Bars::from_candles(&cs));
+            }
+        }
+        if let Some(bars) = bars_opt {
+            tf_data.insert(
+                tf.to_string(),
+                arena::TimeframeData {
+                    bars,
+                    base_start: 0,
+                },
+            );
+        }
+    }
+
+    let mt_mode = mt_cfg["mode"].as_str().unwrap_or("off").to_string();
+    let daily_regimes = if mt_mode != "off" {
+        if let Some(d1) = tf_data.get("1d") {
+            if !d1.bars.is_empty() {
+                let bench = mt_cfg["benchmark"].as_str().unwrap_or("069500");
+                let bench_bars = market_timing::load_benchmark_bars(
+                    &state,
+                    uid,
+                    market.as_str(),
+                    bench,
+                    d1.bars.time[0],
+                )
+                .await;
+                Some(market_timing::align_regimes_to_bars(
+                    &d1.bars,
+                    &bench_bars,
+                    mt_cfg["ma_short"].as_u64().unwrap_or(20) as usize,
+                    mt_cfg["ma_long"].as_u64().unwrap_or(60) as usize,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let sort_c = sort_by.clone();
+    let mt_c = mt_mode.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        arena::run_arena(
+            &tf_data,
+            &specs,
+            capital,
+            costs,
+            risk,
+            daily_regimes.as_deref(),
+            &mt_c,
+            &sort_c,
+        )
+    })
+    .await
+    .map_err(|e| ApiError::internal("worker_error", e.to_string()))?;
+
+    let mut out = serde_json::Map::new();
+    out.insert("market".to_string(), json!(market.as_str()));
+    out.insert("symbol".to_string(), json!(symbol));
+    out.insert("category".to_string(), json!(category));
+    out.insert("period_code".to_string(), json!(period));
+    out.insert("capital".to_string(), json!(capital));
+    out.insert(
+        "currency".to_string(),
+        json!(if market == Market::KR { "KRW" } else { "USD" }),
+    );
+    out.insert("costs".to_string(), json!(costs));
+    out.insert("risk".to_string(), risk.to_value());
+    out.insert("market_timing".to_string(), mt_cfg);
+    out.insert(
+        "elapsed_sec".to_string(),
+        json!((t0.elapsed().as_secs_f64() * 100.0).round() / 100.0),
+    );
+    if let Some(ro) = res.as_object() {
+        for (k, v) in ro {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(Json(Value::Object(out)))
 }

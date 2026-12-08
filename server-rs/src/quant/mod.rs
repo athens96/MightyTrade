@@ -1,3 +1,4 @@
+pub mod arena;
 pub mod data;
 pub mod engine;
 pub mod fundamentals;

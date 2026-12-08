@@ -530,6 +530,82 @@ export interface RotationBacktestResult {
   tearsheet?: TearSheet
 }
 
+export type ArenaCategory = 'all' | 'swing' | 'daytrade' | 'daily'
+export type ArenaSortKey =
+  | 'sharpe'
+  | 'total_return_pct'
+  | 'cagr_pct'
+  | 'mdd_pct'
+  | 'calmar'
+  | 'sortino'
+  | 'win_rate_pct'
+  | 'profit_factor'
+
+export interface ArenaCurvePoint {
+  time: number
+  date: string
+  return_pct: number
+}
+
+export interface ArenaRow {
+  rank: number
+  strategy: string
+  name: string
+  category: StrategyCategory
+  timeframe: Interval
+  theory: string
+  summary: string
+  params: Record<string, number>
+  metrics?: Metrics
+  benchmark?: Metrics
+  risk_audit?: {
+    verdict: 'PASS' | 'CAUTION' | 'FAIL'
+    grade: 'KEEP' | 'CAUTION' | 'KILL'
+    grade_label: string
+    passed: number
+    warned: number
+    failed: number
+    summary: string
+  }
+  curve?: ArenaCurvePoint[]
+  error: string | null
+}
+
+export interface ArenaRequest {
+  market: Market
+  symbol: string
+  period: Period
+  category?: ArenaCategory
+  sort_by?: ArenaSortKey
+  risk?: RiskRules
+  market_timing?: MarketTimingRules
+  capital: number
+  commission_pct: number
+  tax_pct: number
+  slippage_pct: number
+}
+
+export interface ArenaResult {
+  market: Market
+  symbol: string
+  category: ArenaCategory
+  period_code: Period
+  period: { start: number; end: number } | null
+  capital: number
+  currency: string
+  risk?: RiskRules
+  market_timing?: MarketTimingRules
+  elapsed_sec: number
+  total: number
+  completed: number
+  failed_runs: number
+  summary: { keep: number; caution: number; kill: number }
+  sort_by: ArenaSortKey
+  benchmark: Metrics
+  benchmark_curve: ArenaCurvePoint[]
+  items: ArenaRow[]
+}
+
 export const quantApi = {
   strategies: () => api<{ items: StrategyMeta[]; objectives: Record<string, string> }>('/quant/strategies'),
   optimize: (req: GridRequest) => api<OptimizeResult>('/quant/optimize', { method: 'POST', json: req }),
@@ -537,6 +613,7 @@ export const quantApi = {
   montecarlo: (req: MonteCarloRequest) => api<MonteCarloResult>('/quant/montecarlo', { method: 'POST', json: req }),
   defaults: (market: Market) => api<CostDefaults>(`/quant/defaults?market=${market}`),
   backtest: (req: BacktestRequest) => api<BacktestResult>('/quant/backtest', { method: 'POST', json: req }),
+  arena: (req: ArenaRequest) => api<ArenaResult>('/quant/arena', { method: 'POST', json: req }),
   tearsheet: (req: { equity: { time?: number; date?: string; equity?: number; value?: number; benchmark?: number }[]; benchmark?: number[] }) =>
     api<TearSheet>('/quant/tearsheet', { method: 'POST', json: req }),
   portfolioModels: () => api<{ items: PortfolioModelMeta[]; rebalance_modes: Record<RebalanceMode, string> }>('/quant/portfolio/models'),

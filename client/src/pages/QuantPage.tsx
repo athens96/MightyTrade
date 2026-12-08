@@ -2,6 +2,9 @@ import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { marketApi } from '../api/market'
 import {
   quantApi,
+  type ArenaCategory,
+  type ArenaResult,
+  type ArenaSortKey,
   type AxisRange,
   type BacktestRequest,
   type BacktestResult,
@@ -24,6 +27,7 @@ import {
 } from '../api/quant'
 import type { Instrument, Market, WatchItem } from '../api/types'
 import { MOBILE, useMediaQuery } from '../hooks/useMediaQuery'
+import ArenaView from '../components/quant/ArenaView'
 import BacktestView from '../components/quant/BacktestView'
 import { FeatureGuideBox, StrategyGuideBox } from '../components/GuideBox'
 import MonteCarloView from '../components/quant/MonteCarloView'
@@ -32,10 +36,11 @@ import PortfolioView from '../components/quant/PortfolioView'
 import KiwoomConditionsPanel from '../components/quant/KiwoomConditionsPanel'
 import ScreenerView from '../components/quant/ScreenerView'
 import WalkForwardView from '../components/quant/WalkForwardView'
+import { ARENA_SORT_LABELS } from '../lib/arena'
 import { FEATURE_GUIDES } from '../lib/featureGuides'
 import { getParamHint } from '../lib/paramHints'
 
-type Mode = 'backtest' | 'optimize' | 'walkforward' | 'montecarlo' | 'portfolio' | 'screener'
+type Mode = 'backtest' | 'arena' | 'optimize' | 'walkforward' | 'montecarlo' | 'portfolio' | 'screener'
 
 const ROLE_LABELS: Record<PortfolioRole, string> = {
   offensive: '공격',
@@ -46,6 +51,7 @@ const ROLE_LABELS: Record<PortfolioRole, string> = {
 
 const MODES: { id: Mode; label: string; hint: string; tip: string }[] = [
   { id: 'backtest', label: '백테스트', hint: '설정 하나로 과거 성과 확인', tip: '선택한 종목과 전략 하나로 과거 몇 년간 매매했을 때의 수익률·낙폭·매매 내역을 확인합니다' },
+  { id: 'arena', label: '전략 토너먼트', hint: '18종 전략을 한 번에 병렬 비교', tip: '종목 하나에 대해 18종 전체 전략을 동시에 병렬 백테스트해 6-Gate 통과 여부와 순위를 한눈에 비교합니다' },
   { id: 'optimize', label: '최적화', hint: '파라미터 조합을 격자로 비교', tip: '전략 숫자(예: 평균선 일수)를 여러 개로 바꿔가며 넓고 안정적인 구간을 격자 지도로 찾습니다' },
   { id: 'walkforward', label: '워크포워드', hint: '처음 보는 기간에도 통하는지 검증', tip: '과거 구간으로 공부한 설정이 처음 보는 미래 구간에서도 통하는지 실전처럼 검증합니다' },
   { id: 'montecarlo', label: '몬테카를로', hint: '매매 순서·구성의 운을 제거', tip: '매매 순서나 구성을 수천 번 무작위로 섞어 백테스트 성적이 단순한 운이었는지 확인합니다' },
@@ -96,6 +102,8 @@ interface Form {
   trailingStopPct: number
   mtMode: MarketTimingMode
   mtBenchmark: Record<Market, string>
+  arenaCategory: ArenaCategory
+  arenaSortBy: ArenaSortKey
 }
 
 const DEFAULT_FORM: Form = {
@@ -133,6 +141,8 @@ const DEFAULT_FORM: Form = {
   trailingStopPct: 0,
   mtMode: 'off',
   mtBenchmark: { KR: '069500', US: 'SPY' },
+  arenaCategory: 'all',
+  arenaSortBy: 'sharpe',
 }
 
 const loadForm = (): Form => {
@@ -175,6 +185,7 @@ export default function QuantPage() {
   const [error, setError] = useState('')
   const [results, setResults] = useState<{
     backtest?: BacktestResult
+    arena?: ArenaResult
     optimize?: OptimizeResult
     walkforward?: WalkForwardResult
     montecarlo?: MonteCarloResult
@@ -241,9 +252,10 @@ export default function QuantPage() {
   const xKey = form.xKey[sid] ?? meta?.params[0]?.key ?? ''
   const yKey = form.yKey[sid] ?? meta?.params[1]?.key ?? ''
   const gridMode = form.mode === 'optimize' || form.mode === 'walkforward'
+  const isArena = form.mode === 'arena'
   const isPortfolio = form.mode === 'portfolio'
   const isScreener = form.mode === 'screener'
-  const isIntraday = !isPortfolio && !isScreener && !!meta && meta.timeframe !== '1d'
+  const isIntraday = !isPortfolio && !isScreener && !isArena && !!meta && meta.timeframe !== '1d'
   const wfBlockedByIntraday = form.mode === 'walkforward' && isIntraday
 
   const scPreset = screenerPresets.find((p) => p.id === form.screenerPreset) ?? screenerPresets[0]
@@ -320,6 +332,42 @@ export default function QuantPage() {
           top_n: form.screenerTopN,
         })
         setResults((s) => ({ ...s, screener: r }))
+        if (isMobile) setFormOpen(false)
+      } catch (err) {
+        setError((err as Error).message)
+      } finally {
+        setRunning(false)
+      }
+      return
+    }
+    if (mode === 'arena') {
+      if (!costs || !form.symbol.trim()) return
+      setRunning(true)
+      setError('')
+      try {
+        const r = await quantApi.arena({
+          market: form.market,
+          symbol: form.symbol.trim().toUpperCase(),
+          period: form.period,
+          category: form.arenaCategory,
+          sort_by: form.arenaSortBy,
+          risk: {
+            stop_loss_pct: form.stopLossPct || 0,
+            take_profit_pct: form.takeProfitPct || 0,
+            trailing_stop_pct: form.trailingStopPct || 0,
+          },
+          market_timing: {
+            mode: form.mtMode,
+            benchmark: form.mtBenchmark?.[form.market] ?? (form.market === 'KR' ? '069500' : 'SPY'),
+            ma_short: 20,
+            ma_long: 60,
+          },
+          capital: costs.capital,
+          commission_pct: costs.commission_pct,
+          tax_pct: costs.tax_pct,
+          slippage_pct: costs.slippage_pct,
+        })
+        setResults((s) => ({ ...s, arena: r }))
         if (isMobile) setFormOpen(false)
       } catch (err) {
         setError((err as Error).message)
@@ -515,29 +563,58 @@ export default function QuantPage() {
               )}
             </div>
 
-            <label title="검증할 투자 전략(일봉 스윙 또는 장중 분봉 단타)을 선택합니다">
-              <span>전략</span>
-              <select value={sid} title="검증할 투자 전략(일봉 스윙 또는 장중 분봉 단타)을 선택합니다" onChange={(e) => set('strategy', e.target.value)}>
-                <optgroup label="스윙 전략 (일봉 · 추세/평균회귀/모멘텀)">
-                  {strategies.filter((s) => s.category !== 'daytrade').map((s) => (
-                    <option key={s.id} value={s.id}>{s.name}</option>
-                  ))}
-                </optgroup>
-                <optgroup label="단타 전략 (장중·분봉 · 당일 청산)">
-                  {strategies.filter((s) => s.category === 'daytrade').map((s) => (
-                    <option key={s.id} value={s.id}>{s.name} ({s.timeframe})</option>
-                  ))}
-                </optgroup>
-              </select>
-            </label>
-            {meta && (
+            {!isArena && (
               <>
-                <p className="muted small strategy-desc">
-                  {meta.theory && <><b>[{meta.category === 'daytrade' ? '단타' : '스윙'} · {meta.timeframe}]</b> {meta.theory}<br /></>}
-                  {meta.description}
-                </p>
-                <StrategyGuideBox theory={meta.theory} guide={meta.guide} />
+                <label title="검증할 투자 전략(일봉 스윙 또는 장중 분봉 단타)을 선택합니다">
+                  <span>전략</span>
+                  <select value={sid} title="검증할 투자 전략(일봉 스윙 또는 장중 분봉 단타)을 선택합니다" onChange={(e) => set('strategy', e.target.value)}>
+                    <optgroup label="스윙 전략 (일봉 · 추세/평균회귀/모멘텀)">
+                      {strategies.filter((s) => s.category !== 'daytrade').map((s) => (
+                        <option key={s.id} value={s.id}>{s.name}</option>
+                      ))}
+                    </optgroup>
+                    <optgroup label="단타 전략 (장중·분봉 · 당일 청산)">
+                      {strategies.filter((s) => s.category === 'daytrade').map((s) => (
+                        <option key={s.id} value={s.id}>{s.name} ({s.timeframe})</option>
+                      ))}
+                    </optgroup>
+                  </select>
+                </label>
+                {meta && (
+                  <>
+                    <p className="muted small strategy-desc">
+                      {meta.theory && <><b>[{meta.category === 'daytrade' ? '단타' : '스윙'} · {meta.timeframe}]</b> {meta.theory}<br /></>}
+                      {meta.description}
+                    </p>
+                    <StrategyGuideBox theory={meta.theory} guide={meta.guide} />
+                  </>
+                )}
               </>
+            )}
+            {isArena && (
+              <fieldset className="costs">
+                <legend>🏆 전략 토너먼트 설정</legend>
+                <label title="비교할 전략 그룹을 고릅니다 (전체 18종 병렬 비교 기본)">
+                  <span>비교 대상 전략</span>
+                  <select value={form.arenaCategory} onChange={(e) => set('arenaCategory', e.target.value as ArenaCategory)}>
+                    <option value="all">전체 18종 전략 (스윙 + 단타 모두)</option>
+                    <option value="daily">일봉 전략만 (13종 · 동일 기간 정밀 비교)</option>
+                    <option value="swing">스윙 전략만 (10종 · 일봉)</option>
+                    <option value="daytrade">단타 전략만 (8종 · 일봉+분봉)</option>
+                  </select>
+                </label>
+                <label title="순위표 1위를 결정할 기본 정렬 지표를 고릅니다">
+                  <span>기본 정렬 기준</span>
+                  <select value={form.arenaSortBy} onChange={(e) => set('arenaSortBy', e.target.value as ArenaSortKey)}>
+                    {Object.entries(ARENA_SORT_LABELS).map(([k, label]) => (
+                      <option key={k} value={k}>{label}</option>
+                    ))}
+                  </select>
+                </label>
+                <p className="muted small" style={{ margin: '4px 0 0' }}>
+                  각 전략의 기본 파라미터로 6-Gate 리스크 검열까지 병렬 계산합니다.
+                </p>
+              </fieldset>
             )}
           </>
         )}
@@ -707,17 +784,19 @@ export default function QuantPage() {
 
         {meta && !gridMode && !isPortfolio && !isScreener && (
           <>
-            <div className="params">
-              {meta.params.map((p) => {
-                const tip = getParamHint(sid, p.key, p.label, p.min, p.max)
-                return (
-                  <label className="param" key={p.key} title={tip}>
-                    <span>{p.label}</span>
-                    <input type="number" min={p.min} max={p.max} step={p.step} value={params[p.key]} title={tip} onChange={(e) => setParam(p.key, Number(e.target.value))} />
-                  </label>
-                )
-              })}
-            </div>
+            {!isArena && (
+              <div className="params">
+                {meta.params.map((p) => {
+                  const tip = getParamHint(sid, p.key, p.label, p.min, p.max)
+                  return (
+                    <label className="param" key={p.key} title={tip}>
+                      <span>{p.label}</span>
+                      <input type="number" min={p.min} max={p.max} step={p.step} value={params[p.key]} title={tip} onChange={(e) => setParam(p.key, Number(e.target.value))} />
+                    </label>
+                  )
+                })}
+              </div>
+            )}
             <fieldset className="costs">
               <legend>공통 보호막 · 익절/손절 (0이면 끔)</legend>
               {num('공통 손절 (%)', form.stopLossPct, (v) => set('stopLossPct', Math.max(0, Math.min(80, v))), 0.5, undefined, '매수가 대비 이 비율(%)만큼 떨어지면 전략 신호를 기다리지 않고 즉시 손절합니다 (0이면 사용 안 함)')}
@@ -953,6 +1032,13 @@ export default function QuantPage() {
         <FeatureGuideBox guide={FEATURE_GUIDES.quant} />
         {!current && <div className="placeholder muted">왼쪽에서 설정하고 실행하세요.</div>}
         {form.mode === 'backtest' && results.backtest && <BacktestView result={results.backtest} title={titleOf(results.backtest)} />}
+        {form.mode === 'arena' && results.arena && (
+          <ArenaView
+            result={results.arena}
+            symbolLabel={symbolName(results.arena.symbol)}
+            onInspect={(stratId) => backtestFromScreener(results.arena!.symbol, stratId)}
+          />
+        )}
         {form.mode === 'optimize' && results.optimize && (
           <OptimizeView result={results.optimize} title={titleOf(results.optimize)}
                         objectiveLabel={objectives[results.optimize.objective] ?? results.optimize.objective} onPick={pickParams} />
