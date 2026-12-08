@@ -587,10 +587,45 @@ pub fn build_tearsheet(
     bench: Option<&[f64]>,
     trades: Option<&[Value]>,
 ) -> Value {
-    let mut m = performance(times, equity);
+    let n = times.len().min(equity.len());
+    let needs_norm = n >= 2 && !times[..n].windows(2).all(|w| w[0] < w[1]);
+    let (owned_t, owned_e, owned_b);
+    let (ts_slice, eq_slice, bench_slice): (&[i64], &[f64], Option<&[f64]>) = if needs_norm {
+        let mut rows: Vec<(i64, usize, f64, Option<f64>)> = (0..n)
+            .map(|i| (times[i], i, equity[i], bench.and_then(|b| b.get(i).copied())))
+            .collect();
+        rows.sort_by_key(|r| (r.0, r.1));
+        let mut dedup: Vec<(i64, f64, Option<f64>)> = Vec::with_capacity(rows.len());
+        for (t, _idx, e, b) in rows {
+            if let Some(last) = dedup.last_mut() {
+                if last.0 == t {
+                    last.1 = e;
+                    last.2 = b;
+                    continue;
+                }
+            }
+            dedup.push((t, e, b));
+        }
+        owned_t = dedup.iter().map(|r| r.0).collect::<Vec<_>>();
+        owned_e = dedup.iter().map(|r| r.1).collect::<Vec<_>>();
+        owned_b = if bench.is_some() && dedup.iter().all(|r| r.2.is_some()) {
+            Some(dedup.iter().filter_map(|r| r.2).collect::<Vec<_>>())
+        } else {
+            None
+        };
+        (&owned_t, &owned_e, owned_b.as_deref())
+    } else {
+        (
+            &times[..n],
+            &equity[..n],
+            bench.map(|b| &b[..n.min(b.len())]),
+        )
+    };
+
+    let mut m = performance(ts_slice, eq_slice);
     if let Some(obj) = m.as_object_mut() {
-        if let Some(b) = bench {
-            if let Some(rel) = benchmark_relative(times, equity, b).as_object() {
+        if let Some(b) = bench_slice {
+            if let Some(rel) = benchmark_relative(ts_slice, eq_slice, b).as_object() {
                 for (k, v) in rel {
                     obj.insert(k.clone(), v.clone());
                 }
@@ -606,15 +641,15 @@ pub fn build_tearsheet(
     }
     let mut root = Map::new();
     root.insert("metrics".to_string(), m);
-    root.insert("monthly_returns".to_string(), monthly_returns(times, equity));
+    root.insert("monthly_returns".to_string(), monthly_returns(ts_slice, eq_slice));
     root.insert(
         "top_drawdowns".to_string(),
-        Value::Array(top_drawdowns(times, equity, 5)),
+        Value::Array(top_drawdowns(ts_slice, eq_slice, 5)),
     );
-    root.insert("rolling".to_string(), rolling_stats(times, equity, None));
+    root.insert("rolling".to_string(), rolling_stats(ts_slice, eq_slice, None));
     root.insert(
         "underwater".to_string(),
-        Value::Array(underwater_series(times, equity)),
+        Value::Array(underwater_series(ts_slice, eq_slice)),
     );
     Value::Object(root)
 }

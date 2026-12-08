@@ -1003,39 +1003,62 @@ async fn tearsheet_route(
             format!("티어시트 입력 시계열은 최대 {MAX_TEARSHEET_POINTS}개까지 지원합니다"),
         ));
     }
-    let mut times = Vec::with_capacity(pts.len());
-    let mut eq = Vec::with_capacity(pts.len());
-    let mut bench_inline = Vec::with_capacity(pts.len());
-    let mut all_have_bench = !pts.is_empty();
-    for p in pts {
+    let ext_bench: Option<Vec<Option<f64>>> = body
+        .get("benchmark")
+        .and_then(|v| v.as_array())
+        .filter(|arr| arr.len() == pts.len())
+        .map(|arr| {
+            arr.iter()
+                .map(|v| v.as_f64().filter(|x| x.is_finite() && *x > 0.0))
+                .collect()
+        });
+
+    let mut rows: Vec<(i64, usize, f64, Option<f64>)> = Vec::with_capacity(pts.len());
+    for (idx, p) in pts.iter().enumerate() {
         let Some(t) = parse_point_time(p) else { continue };
-        let Some(e) = p
-            .get("equity")
-            .or_else(|| p.get("value"))
-            .and_then(|v| v.as_f64())
-            .filter(|x| x.is_finite())
-        else {
+        let Some(raw_eq) = p.get("equity").or_else(|| p.get("value")).filter(|v| !v.is_null()) else {
             continue;
         };
-        times.push(t);
-        eq.push(e);
-        if let Some(b) = p.get("benchmark").and_then(|v| v.as_f64()).filter(|x| x.is_finite()) {
-            bench_inline.push(b);
+        let Some(e) = raw_eq.as_f64().filter(|x| x.is_finite() && *x > 0.0) else {
+            return Err(ApiError::bad_request(
+                "invalid_equity",
+                "자산 평가액(equity/value)은 0보다 큰 유한한 숫자여야 합니다",
+            ));
+        };
+        let b = if let Some(ref ext) = ext_bench {
+            ext[idx]
         } else {
-            all_have_bench = false;
-        }
+            p.get("benchmark")
+                .and_then(|v| v.as_f64())
+                .filter(|x| x.is_finite() && *x > 0.0)
+        };
+        rows.push((t, idx, e, b));
     }
-    if times.len() < 2 {
+
+    // Sort chronologically and deduplicate identical timestamps (keeping the latest entry)
+    rows.sort_by_key(|r| (r.0, r.1));
+    let mut dedup: Vec<(i64, f64, Option<f64>)> = Vec::with_capacity(rows.len());
+    for (t, _idx, e, b) in rows {
+        if let Some(last) = dedup.last_mut() {
+            if last.0 == t {
+                last.1 = e;
+                last.2 = b;
+                continue;
+            }
+        }
+        dedup.push((t, e, b));
+    }
+
+    if dedup.len() < 2 {
         return Err(ApiError::bad_request(
             "not_enough_data",
-            "티어시트 계산을 위해 최소 2개 이상의 자산 시계열이 필요합니다",
+            "티어시트 계산을 위해 서로 다른 시점의 자산 시계열이 최소 2개 이상 필요합니다",
         ));
     }
-    let bench_opt: Option<Vec<f64>> = if let Some(arr) = body.get("benchmark").and_then(|v| v.as_array()) {
-        let vals: Vec<f64> = arr.iter().filter_map(|v| v.as_f64()).collect();
-        if vals.len() == eq.len() { Some(vals) } else { None }
-    } else if all_have_bench && bench_inline.len() == eq.len() {
-        Some(bench_inline)
+    let times: Vec<i64> = dedup.iter().map(|r| r.0).collect();
+    let eq: Vec<f64> = dedup.iter().map(|r| r.1).collect();
+    let bench_opt: Option<Vec<f64>> = if dedup.iter().all(|r| r.2.is_some()) {
+        Some(dedup.iter().filter_map(|r| r.2).collect())
     } else {
         None
     };

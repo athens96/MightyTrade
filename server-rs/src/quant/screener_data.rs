@@ -424,6 +424,7 @@ pub async fn fetch_public_history_cached(
     };
     let now = now_secs();
     let now_ts = Utc::now().timestamp();
+    let is_max = desired_days <= 0;
     let desired_start = if desired_days > 0 {
         now_ts - desired_days * 86400
     } else {
@@ -444,7 +445,15 @@ pub async fn fetch_public_history_cached(
         if let Some(c) = cache {
             let early = c.earliest_ts(market, sym, "1d");
             let late = c.latest_ts(market, sym, "1d");
-            let inc = incremental_fetch_days(early, late, desired_start, now_ts);
+            let inc = if is_max {
+                if c.has_full_history(market, sym, "1d") {
+                    early.and_then(|e| incremental_fetch_days(Some(e), late, e.max(1), now_ts))
+                } else {
+                    None
+                }
+            } else {
+                incremental_fetch_days(early, late, desired_start, now_ts)
+            };
             if inc.is_some() && c.is_fresh(market, sym, "1d", 4 * 3600) {
                 if let Some(bars) = c.load_bars(market, sym, "1d", None) {
                     if bars.len() >= 20 {
@@ -462,9 +471,10 @@ pub async fn fetch_public_history_cached(
 
     if !missing.is_empty() {
         let m = market.to_string();
-        let fetched: Vec<(String, Option<Bars>)> = stream::iter(missing)
+        let fetched: Vec<(String, bool, Option<Bars>)> = stream::iter(missing)
             .map(|(sym, inc_days)| {
                 let m = m.clone();
+                let full_max_fetch = is_max && inc_days.is_none();
                 async move {
                     let b = if m == "KR" {
                         let cnt = inc_days
@@ -481,7 +491,7 @@ pub async fn fetch_public_history_cached(
                         };
                         fetch_us_bars_one(&sym, rng).await
                     };
-                    (sym, b)
+                    (sym, full_max_fetch, b)
                 }
             })
             .buffer_unordered(12)
@@ -491,10 +501,13 @@ pub async fn fetch_public_history_cached(
         if BARS_CACHE.len() > MAX_BARS_CACHE {
             BARS_CACHE.clear();
         }
-        for (sym, b) in fetched {
+        for (sym, full_max_fetch, b) in fetched {
             if let Some(bars) = b {
                 let merged = if let Some(c) = cache {
-                    c.upsert_bars(market, &sym, "1d", &bars);
+                    let inserted = c.upsert_bars(market, &sym, "1d", &bars);
+                    if inserted > 0 && full_max_fetch {
+                        c.mark_full_history(market, &sym, "1d");
+                    }
                     c.load_bars(market, &sym, "1d", None).unwrap_or(bars)
                 } else {
                     bars

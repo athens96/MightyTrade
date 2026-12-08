@@ -254,10 +254,9 @@ async fn get_bot_tearsheet(
         _ => if bot_mode == "paper" { "paper" } else { "live" },
     };
     let st = &bot["state"][ledger_key];
-    let mut times = Vec::new();
-    let mut eq = Vec::new();
+    let mut rows: Vec<(i64, usize, f64)> = Vec::new();
     if let Some(arr) = st.get("equity").and_then(|v| v.as_array()) {
-        for p in arr {
+        for (idx, p) in arr.iter().enumerate() {
             let t = p.get("time").and_then(|v| v.as_i64()).or_else(|| {
                 p.get("date")
                     .and_then(|v| v.as_str())
@@ -269,11 +268,23 @@ async fn get_bot_tearsheet(
                 .get("equity")
                 .or_else(|| p.get("value"))
                 .and_then(|v| v.as_f64())
-                .filter(|x| x.is_finite());
+                .filter(|x| x.is_finite() && *x > 0.0);
             if let (Some(ts), Some(ev)) = (t, val) {
-                times.push(ts);
-                eq.push(ev);
+                rows.push((ts, idx, ev));
             }
+        }
+    }
+    rows.sort_by_key(|r| (r.0, r.1));
+    let mut times = Vec::with_capacity(rows.len());
+    let mut eq = Vec::with_capacity(rows.len());
+    for (ts, _idx, ev) in rows {
+        if times.last().copied() == Some(ts) {
+            if let Some(last_eq) = eq.last_mut() {
+                *last_eq = ev;
+            }
+        } else {
+            times.push(ts);
+            eq.push(ev);
         }
     }
     let trades_norm: Vec<Value> = st

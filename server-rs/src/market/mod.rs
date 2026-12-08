@@ -60,7 +60,11 @@ pub async fn get_history(
         let ttl = if interval == Interval::D1 { 4 * 3600 } else { 300 };
         let early = state.ohlcv_cache.earliest_ts(market.as_str(), symbol, iv);
         let late = state.ohlcv_cache.latest_ts(market.as_str(), symbol, iv);
-        let covers_start = early.is_some_and(|e| start_ts <= 0 || e <= start_ts + 14 * 86400);
+        let covers_start = if start_ts <= 0 {
+            early.is_some() && state.ohlcv_cache.has_full_history(market.as_str(), symbol, iv)
+        } else {
+            early.is_some_and(|e| e <= start_ts + 14 * 86400)
+        };
         if covers_start && state.ohlcv_cache.is_fresh(market.as_str(), symbol, iv, ttl) {
             let cached = state.ohlcv_cache.load_candles(
                 market.as_str(),
@@ -83,9 +87,14 @@ pub async fn get_history(
             .get_history(state, user_id, market, symbol, interval, fetch_from)
             .await?;
         if !fetched.is_empty() {
-            state
+            let inserted = state
                 .ohlcv_cache
                 .upsert_candles(market.as_str(), symbol, iv, &fetched);
+            if inserted > 0 && start_ts <= 0 && !covers_start {
+                state
+                    .ohlcv_cache
+                    .mark_full_history(market.as_str(), symbol, iv);
+            }
         }
         let merged = state.ohlcv_cache.load_candles(
             market.as_str(),

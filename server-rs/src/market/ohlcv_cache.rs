@@ -4,6 +4,7 @@ use chrono::Utc;
 use parking_lot::Mutex;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -46,6 +47,7 @@ CREATE TABLE IF NOT EXISTS earnings_events (
 
 pub struct OhlcvCache {
     conn: Mutex<Connection>,
+    full_history_synced: Mutex<HashSet<(String, String, String)>>,
 }
 
 impl OhlcvCache {
@@ -67,7 +69,24 @@ impl OhlcvCache {
             .map_err(|e| format!("ohlcv schema failed: {e}"))?;
         Ok(Self {
             conn: Mutex::new(conn),
+            full_history_synced: Mutex::new(HashSet::new()),
         })
+    }
+
+    pub(crate) fn mark_full_history(&self, market: &str, symbol: &str, interval: &str) {
+        self.full_history_synced.lock().insert((
+            market.to_uppercase(),
+            symbol.to_uppercase(),
+            interval.to_string(),
+        ));
+    }
+
+    pub(crate) fn has_full_history(&self, market: &str, symbol: &str, interval: &str) -> bool {
+        self.full_history_synced.lock().contains(&(
+            market.to_uppercase(),
+            symbol.to_uppercase(),
+            interval.to_string(),
+        ))
     }
 
     pub fn upsert_candles(
@@ -96,18 +115,34 @@ impl OhlcvCache {
                 return 0;
             };
             for c in candles {
-                if !c.close.is_finite() || c.close <= 0.0 {
+                if !c.open.is_finite()
+                    || !c.high.is_finite()
+                    || !c.low.is_finite()
+                    || !c.close.is_finite()
+                    || c.open <= 0.0
+                    || c.high <= 0.0
+                    || c.low <= 0.0
+                    || c.close <= 0.0
+                {
                     continue;
                 }
+                let vol = if c.volume.is_finite() && c.volume >= 0.0 {
+                    c.volume
+                } else {
+                    0.0
+                };
                 if stmt
                     .execute(params![
-                        &mkt, &sym, interval, c.time, c.open, c.high, c.low, c.close, c.volume
+                        &mkt, &sym, interval, c.time, c.open, c.high, c.low, c.close, vol
                     ])
                     .is_ok()
                 {
                     inserted += 1;
                 }
             }
+        }
+        if inserted == 0 {
+            return 0;
         }
         let count: i64 = tx
             .query_row(
@@ -312,18 +347,23 @@ impl OhlcvCache {
     }
 }
 
-/// Incremental fetch window helper: given the latest cached timestamp and desired lookback days,
+/// Incremental fetch window helper: given the latest cached timestamp and desired lookback start,
 /// returns how many days to fetch from the upstream API (small delta when cache already exists).
+/// Returns `None` (full fetch required) when `desired_start_ts <= 0` (unbounded `"max"` request)
+/// or when cached history does not reach back to `desired_start_ts`.
 pub fn incremental_fetch_days(
     earliest_cached: Option<i64>,
     latest_cached: Option<i64>,
     desired_start_ts: i64,
     now_ts: i64,
 ) -> Option<i64> {
+    if desired_start_ts <= 0 {
+        return None;
+    }
     match (earliest_cached, latest_cached) {
         (Some(early), Some(late)) => {
             // If cached history does not cover desired_start_ts (with 14-day weekend/holiday slack), need full fetch
-            if desired_start_ts > 0 && early > desired_start_ts + 14 * 86400 {
+            if early > desired_start_ts + 14 * 86400 {
                 return None;
             }
             let gap_days = ((now_ts - late).max(0) / 86400) + 5;

@@ -230,6 +230,39 @@ fn parse_trade_time(t: &Value) -> Option<DateTime<Utc>> {
         .map(|ndt| ndt.and_utc())
 }
 
+fn parse_explicit_exit_at(t: &Value) -> Option<DateTime<Utc>> {
+    let raw = t.get("exit_at").and_then(|v| v.as_str())?;
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn extend_lock_until(st: &mut Value, candidate: DateTime<Utc>, reason: &str) {
+    let keep_existing = st
+        .get("lock_until")
+        .and_then(|v| v.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .is_some_and(|existing| existing.with_timezone(&Utc) >= candidate);
+    if !keep_existing {
+        st["lock_until"] = json!(candidate.to_rfc3339());
+        st["lock_reason"] = json!(reason);
+    }
+}
+
+fn extend_symbol_lock(st: &mut Value, sym: &str, candidate: DateTime<Utc>) {
+    if !st["symbol_locks"].is_object() {
+        st["symbol_locks"] = json!({});
+    }
+    let keep_existing = st["symbol_locks"]
+        .get(sym)
+        .and_then(|v| v.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .is_some_and(|existing| existing.with_timezone(&Utc) >= candidate);
+    if !keep_existing {
+        st["symbol_locks"][sym] = json!(candidate.to_rfc3339());
+    }
+}
+
 /// Evaluates Freqtrade-style multi-layer protections (StoplossGuard window, SymbolCooldown, LowProfitGuard)
 /// against recent closed trades and returns an active lock reason if blocked at `now`.
 pub fn check_multilayer_locks(
@@ -254,17 +287,18 @@ pub fn check_multilayer_locks(
         }
     }
 
-    // 2. Per-symbol cooldown lock
+    // 2. Per-symbol cooldown lock (case-insensitive symbol key lookup)
     if let Some(sym) = symbol.filter(|s| !s.is_empty()) {
+        let sym_up = sym.to_uppercase();
         if let Some(until) = st
             .get("symbol_locks")
-            .and_then(|m| m.get(sym))
+            .and_then(|m| m.get(&sym_up).or_else(|| m.get(sym)))
             .and_then(|v| v.as_str())
         {
             if let Ok(dt) = DateTime::parse_from_rfc3339(until) {
                 if now < dt.with_timezone(&Utc) {
                     return Some(format!(
-                        "{sym} 종목 단기 손절 쿨다운 보호 중 (~{})",
+                        "{sym_up} 종목 단기 손절 쿨다운 보호 중 (~{})",
                         dt.with_timezone(&Utc).format("%m-%d %H:%M UTC")
                     ));
                 }
@@ -279,15 +313,27 @@ pub fn check_multilayer_locks(
         .and_then(|v| v.as_array())
         .map(|a| a.as_slice())
         .unwrap_or(&[]);
-    let closed: Vec<&Value> = trades
-        .iter()
-        .filter(|t| {
-            t.get("exit_date").is_some_and(|v| !v.is_null())
-                && t.get("pnl").is_some_and(|v| !v.is_null())
-        })
-        .collect();
+    let is_closed = |t: &&Value| {
+        t.get("exit_date").is_some_and(|v| !v.is_null())
+            && t.get("pnl").is_some_and(|v| !v.is_null())
+    };
+    let total_closed = trades.iter().filter(is_closed).count() as u64;
+    let reset_t_idx = st
+        .get("guard_reset_trade_idx")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let effective_trades = if reset_t_idx <= trades.len() {
+        &trades[reset_t_idx..]
+    } else {
+        &[][..]
+    };
+    let closed: Vec<&Value> = effective_trades.iter().filter(is_closed).collect();
 
-    if g.stoploss_window_hours > 0 && g.stoploss_limit_count > 0 {
+    let sl_already_handled = st
+        .get("last_stoploss_lock_closed")
+        .and_then(|v| v.as_u64())
+        == Some(total_closed);
+    if !sl_already_handled && g.stoploss_window_hours > 0 && g.stoploss_limit_count > 0 {
         let cutoff = now - Duration::hours(g.stoploss_window_hours);
         let loss_cnt = closed
             .iter()
@@ -304,7 +350,11 @@ pub fn check_multilayer_locks(
         }
     }
 
-    if g.symbol_cooldown_hours > 0 {
+    let sym_already_handled = st
+        .get("last_symbol_lock_closed")
+        .and_then(|v| v.as_u64())
+        == Some(total_closed);
+    if !sym_already_handled && g.symbol_cooldown_hours > 0 {
         if let Some(sym) = symbol.filter(|s| !s.is_empty()) {
             let cutoff = now - Duration::hours(g.symbol_cooldown_hours);
             let recent_sym_loss = closed.iter().rev().any(|t| {
@@ -319,26 +369,42 @@ pub fn check_multilayer_locks(
             });
             if recent_sym_loss {
                 return Some(format!(
-                    "{sym} 종목 단기 쿨다운 보호 ({}시간 내 손절 이력)",
+                    "{} 종목 단기 쿨다운 보호 ({}시간 내 손절 이력)",
+                    sym.to_uppercase(),
                     g.symbol_cooldown_hours
                 ));
             }
         }
     }
 
-    if g.low_profit_min_trades > 0 && closed.len() >= g.low_profit_min_trades {
+    let lp_already_handled = st
+        .get("last_low_profit_lock_closed")
+        .and_then(|v| v.as_u64())
+        == Some(total_closed);
+    if !lp_already_handled && g.low_profit_min_trades > 0 && closed.len() >= g.low_profit_min_trades {
         let slice = &closed[closed.len() - g.low_profit_min_trades..];
-        let rets: Vec<f64> = slice
-            .iter()
-            .filter_map(|t| t.get("return_pct").and_then(|v| v.as_f64()))
-            .collect();
-        if rets.len() == g.low_profit_min_trades {
-            let avg = rets.iter().sum::<f64>() / rets.len() as f64;
-            if avg < g.low_profit_min_pct {
-                return Some(format!(
-                    "저수익 구간 자동 보호 작동 (최근 {}회 평균 {avg:+.2}% < 기준 {:+.1}%)",
-                    g.low_profit_min_trades, g.low_profit_min_pct
-                ));
+        let expired_by_exit_at = if g.low_profit_lock_hours > 0 {
+            slice
+                .iter()
+                .filter_map(|t| parse_explicit_exit_at(t))
+                .max()
+                .is_some_and(|latest| now >= latest + Duration::hours(g.low_profit_lock_hours))
+        } else {
+            false
+        };
+        if !expired_by_exit_at {
+            let rets: Vec<f64> = slice
+                .iter()
+                .filter_map(|t| t.get("return_pct").and_then(|v| v.as_f64()))
+                .collect();
+            if rets.len() == g.low_profit_min_trades {
+                let avg = rets.iter().sum::<f64>() / rets.len() as f64;
+                if avg < g.low_profit_min_pct {
+                    return Some(format!(
+                        "저수익 구간 자동 보호 작동 (최근 {}회 평균 {avg:+.2}% < 기준 {:+.1}%)",
+                        g.low_profit_min_trades, g.low_profit_min_pct
+                    ));
+                }
             }
         }
     }
@@ -408,7 +474,28 @@ pub fn acknowledge_on_enable(bot: &mut Value) {
             .and_then(|s| s.get_mut(m))
             .and_then(|s| s.as_object_mut())
         {
-            if st.remove("tripped").is_some() {
+            let had_tripped = st.remove("tripped").is_some();
+            let had_lock_until = st
+                .remove("lock_until")
+                .and_then(|v| v.as_str().map(|s| !s.is_empty()))
+                .unwrap_or(false);
+            let _ = st.remove("lock_reason");
+            let had_sym_locks = st
+                .remove("symbol_locks")
+                .and_then(|v| v.as_object().map(|map| !map.is_empty()))
+                .unwrap_or(false);
+            if had_tripped || had_lock_until || had_sym_locks {
+                st.remove("last_symbol_lock_closed");
+                st.remove("last_stoploss_lock_closed");
+                st.remove("last_low_profit_lock_closed");
+                let tr_len = st
+                    .get("trades")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                st.insert("guard_reset_trade_idx".to_string(), json!(tr_len));
+            }
+            if had_tripped {
                 let eq_len = st
                     .get("equity")
                     .and_then(|v| v.as_array())
@@ -421,14 +508,8 @@ pub fn acknowledge_on_enable(bot: &mut Value) {
                     .and_then(|e| e.get("value"))
                     .and_then(|v| v.as_f64())
                     .unwrap_or(capital);
-                let tr_len = st
-                    .get("trades")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0);
                 st.insert("guard_reset_equity_idx".to_string(), json!(eq_len));
                 st.insert("guard_reset_baseline".to_string(), json!(baseline));
-                st.insert("guard_reset_trade_idx".to_string(), json!(tr_len));
             }
         }
     }
@@ -644,64 +725,118 @@ pub async fn evaluate_after_step(
     }
 
     // 4. Freqtrade-style multi-layer temporary locks (StoplossGuard window, SymbolCooldown, LowProfitGuard)
+    // Only evaluate newly closed trades once so locks expire properly instead of extending infinitely on every tick.
     let now = Utc::now();
+    let total_closed = closed.len();
+    let reset_t_idx = bot["state"][&sk]
+        .get("guard_reset_trade_idx")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let effective_closed: Vec<&Value> = if reset_t_idx <= trades.len() {
+        trades[reset_t_idx..]
+            .iter()
+            .filter(|t| {
+                t.get("exit_date").is_some_and(|v| !v.is_null())
+                    && t.get("pnl").is_some_and(|v| !v.is_null())
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     if g.symbol_cooldown_hours > 0 {
-        if let Some(last_t) = closed.last() {
-            if last_t.get("pnl").and_then(|v| v.as_f64()).unwrap_or(0.0) < 0.0 {
-                let sym = last_t
-                    .get("symbol")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| bot.get("symbol").and_then(|v| v.as_str()))
-                    .unwrap_or("")
-                    .to_uppercase();
-                if !sym.is_empty() {
-                    let until = (now + Duration::hours(g.symbol_cooldown_hours)).to_rfc3339();
-                    if !bot["state"][&sk]["symbol_locks"].is_object() {
-                        bot["state"][&sk]["symbol_locks"] = json!({});
+        let prev_closed = bot["state"][&sk]
+            .get("last_symbol_lock_closed")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        if total_closed > prev_closed {
+            let delta = (total_closed - prev_closed).min(effective_closed.len());
+            let newly_closed = &effective_closed[effective_closed.len() - delta..];
+            for t in newly_closed {
+                if t.get("pnl").and_then(|v| v.as_f64()).unwrap_or(0.0) < 0.0 {
+                    let sym = t
+                        .get("symbol")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| bot.get("symbol").and_then(|v| v.as_str()))
+                        .unwrap_or("")
+                        .to_uppercase();
+                    if !sym.is_empty() {
+                        extend_symbol_lock(
+                            &mut bot["state"][&sk],
+                            &sym,
+                            now + Duration::hours(g.symbol_cooldown_hours),
+                        );
                     }
-                    bot["state"][&sk]["symbol_locks"][&sym] = json!(until);
                 }
             }
+            bot["state"][&sk]["last_symbol_lock_closed"] = json!(total_closed);
         }
     }
     if g.stoploss_window_hours > 0 && g.stoploss_limit_count > 0 && g.stoploss_lock_hours > 0 {
-        let cutoff = now - Duration::hours(g.stoploss_window_hours);
-        let loss_cnt = closed
-            .iter()
-            .filter(|t| {
-                t.get("pnl").and_then(|v| v.as_f64()).unwrap_or(0.0) < 0.0
-                    && parse_trade_time(t).is_some_and(|dt| dt >= cutoff)
-            })
-            .count();
-        if loss_cnt >= g.stoploss_limit_count {
-            let reason = format!(
-                "단기 손절 보호막 ({}시간 내 {}회 손실 → {}시간 휴식)",
-                g.stoploss_window_hours, loss_cnt, g.stoploss_lock_hours
-            );
-            bot["state"][&sk]["lock_until"] =
-                json!((now + Duration::hours(g.stoploss_lock_hours)).to_rfc3339());
-            bot["state"][&sk]["lock_reason"] = json!(reason);
-            bots::log(state, bot, "protection", &format!("🛡️ {reason}"), "warn", None).await;
+        let prev_closed = bot["state"][&sk]
+            .get("last_stoploss_lock_closed")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        if total_closed > prev_closed {
+            let delta = (total_closed - prev_closed).min(effective_closed.len());
+            let newly_closed = &effective_closed[effective_closed.len() - delta..];
+            let has_new_loss = newly_closed
+                .iter()
+                .any(|t| t.get("pnl").and_then(|v| v.as_f64()).unwrap_or(0.0) < 0.0);
+            if has_new_loss {
+                let cutoff = now - Duration::hours(g.stoploss_window_hours);
+                let loss_cnt = effective_closed
+                    .iter()
+                    .filter(|t| {
+                        t.get("pnl").and_then(|v| v.as_f64()).unwrap_or(0.0) < 0.0
+                            && parse_trade_time(t).is_some_and(|dt| dt >= cutoff)
+                    })
+                    .count();
+                if loss_cnt >= g.stoploss_limit_count {
+                    let reason = format!(
+                        "단기 손절 보호막 ({}시간 내 {}회 손실 → {}시간 휴식)",
+                        g.stoploss_window_hours, loss_cnt, g.stoploss_lock_hours
+                    );
+                    extend_lock_until(
+                        &mut bot["state"][&sk],
+                        now + Duration::hours(g.stoploss_lock_hours),
+                        &reason,
+                    );
+                    bots::log(state, bot, "protection", &format!("🛡️ {reason}"), "warn", None).await;
+                }
+            }
+            bot["state"][&sk]["last_stoploss_lock_closed"] = json!(total_closed);
         }
     }
-    if g.low_profit_min_trades > 0 && g.low_profit_lock_hours > 0 && closed.len() >= g.low_profit_min_trades {
-        let slice = &closed[closed.len() - g.low_profit_min_trades..];
-        let rets: Vec<f64> = slice
-            .iter()
-            .filter_map(|t| t.get("return_pct").and_then(|v| v.as_f64()))
-            .collect();
-        if rets.len() == g.low_profit_min_trades {
-            let avg = rets.iter().sum::<f64>() / rets.len() as f64;
-            if avg < g.low_profit_min_pct {
-                let reason = format!(
-                    "저수익 구간 보호막 (최근 {}회 평균 {avg:+.2}% < {:+.1}% → {}시간 휴식)",
-                    g.low_profit_min_trades, g.low_profit_min_pct, g.low_profit_lock_hours
-                );
-                bot["state"][&sk]["lock_until"] =
-                    json!((now + Duration::hours(g.low_profit_lock_hours)).to_rfc3339());
-                bot["state"][&sk]["lock_reason"] = json!(reason);
-                bots::log(state, bot, "protection", &format!("🛡️ {reason}"), "warn", None).await;
+    if g.low_profit_min_trades > 0 && g.low_profit_lock_hours > 0 {
+        let prev_closed = bot["state"][&sk]
+            .get("last_low_profit_lock_closed")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        if total_closed > prev_closed {
+            if effective_closed.len() >= g.low_profit_min_trades {
+                let slice = &effective_closed[effective_closed.len() - g.low_profit_min_trades..];
+                let rets: Vec<f64> = slice
+                    .iter()
+                    .filter_map(|t| t.get("return_pct").and_then(|v| v.as_f64()))
+                    .collect();
+                if rets.len() == g.low_profit_min_trades {
+                    let avg = rets.iter().sum::<f64>() / rets.len() as f64;
+                    if avg < g.low_profit_min_pct {
+                        let reason = format!(
+                            "저수익 구간 보호막 (최근 {}회 평균 {avg:+.2}% < {:+.1}% → {}시간 휴식)",
+                            g.low_profit_min_trades, g.low_profit_min_pct, g.low_profit_lock_hours
+                        );
+                        extend_lock_until(
+                            &mut bot["state"][&sk],
+                            now + Duration::hours(g.low_profit_lock_hours),
+                            &reason,
+                        );
+                        bots::log(state, bot, "protection", &format!("🛡️ {reason}"), "warn", None).await;
+                    }
+                }
             }
+            bot["state"][&sk]["last_low_profit_lock_closed"] = json!(total_closed);
         }
     }
 
