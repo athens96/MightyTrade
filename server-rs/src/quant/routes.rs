@@ -2,6 +2,7 @@ use axum::extract::{Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
+use futures_util::future::join_all;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::Deserialize;
@@ -1151,7 +1152,18 @@ async fn arena_route(
     let is_mock = market::provider_name(&state, market) != "toss";
     let mut tf_data: HashMap<String, arena::TimeframeData> = HashMap::new();
 
-    if needed_tfs.contains(&"1d") {
+    // Fetch 1d history and all needed intraday timeframes concurrently instead of serially
+    let need_d1 = needed_tfs.contains(&"1d");
+    let intraday_tfs: Vec<&'static str> = needed_tfs
+        .iter()
+        .copied()
+        .filter(|&t| t != "1d")
+        .collect();
+
+    let d1_fut = async {
+        if !need_d1 {
+            return Ok::<Option<arena::TimeframeData>, ApiError>(None);
+        }
         let now = Utc::now().timestamp();
         let start_ts = days_opt.map(|d| now - d * 86400).unwrap_or(0);
         let fetch_from = days_opt
@@ -1184,42 +1196,54 @@ async fn arena_route(
             .iter()
             .position(|&t| t >= start_ts)
             .unwrap_or(0);
-        tf_data.insert(
-            "1d".to_string(),
-            arena::TimeframeData {
-                bars,
-                base_start: first,
-            },
-        );
-    }
+        Ok(Some(arena::TimeframeData {
+            bars,
+            base_start: first,
+        }))
+    };
 
-    for tf in needed_tfs.iter().copied().filter(|&t| t != "1d") {
-        let Ok(interval) = Interval::parse(tf) else { continue };
-        let mut bars_opt: Option<Bars> = None;
-        if !is_mock {
-            bars_opt = screener_data::fetch_public_intraday_cached(
-                Some(&state.ohlcv_cache),
-                market.as_str(),
-                &symbol,
-                tf,
-            )
-            .await;
-        }
-        if bars_opt.is_none() {
-            if let Ok((_, cs)) =
-                market::get_candles(&state, uid, market, &symbol, interval, 400).await
-            {
-                bars_opt = Some(Bars::from_candles(&cs));
+    let intraday_fut = join_all(intraday_tfs.into_iter().map(|tf| {
+        let state_c = state.clone();
+        let sym_c = symbol.clone();
+        let uid_s = uid.to_string();
+        async move {
+            let Ok(interval) = Interval::parse(tf) else {
+                return (tf, None);
+            };
+            let mut bars_opt: Option<Bars> = None;
+            if !is_mock {
+                bars_opt = screener_data::fetch_public_intraday_cached(
+                    Some(&state_c.ohlcv_cache),
+                    market.as_str(),
+                    &sym_c,
+                    tf,
+                )
+                .await;
             }
-        }
-        if let Some(bars) = bars_opt {
-            tf_data.insert(
-                tf.to_string(),
-                arena::TimeframeData {
+            if bars_opt.is_none() {
+                if let Ok((_, cs)) =
+                    market::get_candles(&state_c, &uid_s, market, &sym_c, interval, 400).await
+                {
+                    bars_opt = Some(Bars::from_candles(&cs));
+                }
+            }
+            (
+                tf,
+                bars_opt.map(|bars| arena::TimeframeData {
                     bars,
                     base_start: 0,
-                },
-            );
+                }),
+            )
+        }
+    }));
+
+    let (d1_res, intraday_res) = tokio::join!(d1_fut, intraday_fut);
+    if let Some(d1) = d1_res? {
+        tf_data.insert("1d".to_string(), d1);
+    }
+    for (tf, data_opt) in intraday_res {
+        if let Some(data) = data_opt {
+            tf_data.insert(tf.to_string(), data);
         }
     }
 

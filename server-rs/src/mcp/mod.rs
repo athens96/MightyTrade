@@ -17,6 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
+use futures_util::future::join_all;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -399,12 +400,13 @@ async fn execute_tool(
             let market = Market::parse(args["market"].as_str().unwrap_or(""))
                 .map_err(|e| (-32602, e.message, None))?;
             let symbol = parse_valid_symbol(args["symbol"].as_str())?;
-            let quote = market::get_quote(state, uid, market, &symbol)
-                .await
-                .map_err(|e| (-32000, e.message, None))?;
-            let (_, candles) = market::get_candles(state, uid, market, &symbol, Interval::D1, 120)
-                .await
-                .map_err(|e| (-32000, e.message, None))?;
+            let (quote_res, candles_res, res) = tokio::join!(
+                market::get_quote(state, uid, market, &symbol),
+                market::get_candles(state, uid, market, &symbol, Interval::D1, 120),
+                research::get_stock_research(state, market, &symbol),
+            );
+            let quote = quote_res.map_err(|e| (-32000, e.message, None))?;
+            let (_, candles) = candles_res.map_err(|e| (-32000, e.message, None))?;
             let closes: Vec<f64> = candles.iter().map(|c| c.close).collect();
             let sma20 = ind::sma(&closes, 20).last().copied().flatten();
             let sma60 = ind::sma(&closes, 60).last().copied().flatten();
@@ -415,7 +417,6 @@ async fn execute_tool(
                 (Some(c), Some(s20), Some(s60)) if c < s20 && s20 < s60 => "하락 역배열",
                 _ => "횡보/혼조",
             };
-            let res = research::get_stock_research(state, market, &symbol).await;
             Ok(json!({
                 "market": market.as_str(),
                 "symbol": symbol,
@@ -472,22 +473,63 @@ async fn execute_tool(
             let period = args["period"].as_str().unwrap_or("3y");
             let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
             let risk = RiskRules::from_value(args.get("risk")).map_err(|e| (-32602, e, None))?;
-            let mut strat = (spec.build)(&params).map_err(|e| (-32602, e, None))?;
-            let (bars, start) = load_bars_for_mcp(state, uid, market, &symbol, spec.timeframe, period, strat.warmup())
-                .await
-                .map_err(|e| (-32000, e.message, None))?;
-            let def = cost_defaults(state, uid, market).await;
+            let strat_probe = (spec.build)(&params).map_err(|e| (-32602, e, None))?;
+            let warmup = strat_probe.warmup();
+            let params_json = strat_probe.params_json();
+            let (bars_res, def) = tokio::join!(
+                load_bars_for_mcp(state, uid, market, &symbol, spec.timeframe, period, warmup),
+                cost_defaults(state, uid, market),
+            );
+            let (bars, start) = bars_res.map_err(|e| (-32000, e.message, None))?;
             let capital = def["capital"].as_f64().unwrap_or(10_000_000.0);
             let costs = Costs {
                 commission_pct: def["commission_pct"].as_f64().unwrap_or(0.015),
                 tax_pct: def["tax_pct"].as_f64().unwrap_or(0.0),
                 slippage_pct: def["slippage_pct"].as_f64().unwrap_or(0.05),
             };
-            let bt = run_backtest(&bars, strat.as_mut(), capital, costs, start, true, risk, None, "off")
-                .map_err(|e| (-32000, e, None))?;
-            let trades_slice = bt["trades"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
-            let audit = risk_audit::audit_backtest(&bt["metrics"], &bt["benchmark"], trades_slice, spec.timeframe);
-            if name == "audit_strategy_risk" {
+            let is_audit_only = name == "audit_strategy_risk";
+            let tf_str = spec.timeframe;
+            // Offload CPU-heavy backtest simulation from the Tokio async worker thread
+            let bt = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+                let mut strat = (spec.build)(&params)?;
+                if is_audit_only {
+                    let out = crate::quant::engine::run_backtest_for_arena(
+                        &bars,
+                        strat.as_mut(),
+                        capital,
+                        costs,
+                        start,
+                        true,
+                        risk,
+                        None,
+                        "off",
+                        None,
+                    )?;
+                    let audit = risk_audit::audit_backtest(&out.metrics, &out.benchmark, &out.trades, tf_str);
+                    Ok(json!({
+                        "metrics": out.metrics,
+                        "benchmark": out.benchmark,
+                        "risk_audit": audit,
+                    }))
+                } else {
+                    let bt = run_backtest(&bars, strat.as_mut(), capital, costs, start, true, risk, None, "off")?;
+                    let trades_slice = bt["trades"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
+                    let audit = risk_audit::audit_backtest(&bt["metrics"], &bt["benchmark"], trades_slice, tf_str);
+                    Ok(json!({
+                        "metrics": bt["metrics"],
+                        "benchmark": bt["benchmark"],
+                        "risk_audit": audit,
+                        "top_drawdowns": bt["tearsheet"]["top_drawdowns"],
+                        "monthly_returns": bt["tearsheet"]["monthly_returns"],
+                        "trades_count": trades_slice.len(),
+                    }))
+                }
+            })
+            .await
+            .map_err(|e| (-32000, e.to_string(), None))?
+            .map_err(|e| (-32000, e, None))?;
+
+            if is_audit_only {
                 Ok(json!({
                     "market": market.as_str(),
                     "symbol": symbol,
@@ -495,7 +537,7 @@ async fn execute_tool(
                     "strategy_name": spec.name,
                     "metrics": bt["metrics"],
                     "benchmark": bt["benchmark"],
-                    "risk_audit": audit,
+                    "risk_audit": bt["risk_audit"],
                 }))
             } else {
                 Ok(json!({
@@ -503,13 +545,13 @@ async fn execute_tool(
                     "symbol": symbol,
                     "strategy": spec.id,
                     "strategy_name": spec.name,
-                    "params": strat.params_json(),
+                    "params": params_json,
                     "metrics": bt["metrics"],
                     "benchmark": bt["benchmark"],
-                    "risk_audit": audit,
-                    "top_drawdowns": bt["tearsheet"]["top_drawdowns"],
-                    "monthly_returns": bt["tearsheet"]["monthly_returns"],
-                    "trades_count": trades_slice.len(),
+                    "risk_audit": bt["risk_audit"],
+                    "top_drawdowns": bt["top_drawdowns"],
+                    "monthly_returns": bt["monthly_returns"],
+                    "trades_count": bt["trades_count"],
                 }))
             }
         }
@@ -523,17 +565,28 @@ async fn execute_tool(
             let category = args["category"].as_str().unwrap_or("all");
             let sort_by = args["sort_by"].as_str().unwrap_or("sharpe").to_string();
             let specs = arena::filter_specs(category);
-            let mut tf_data: HashMap<String, TimeframeData> = HashMap::new();
-            let mut seen_tf = Vec::new();
+            let mut seen_tf: Vec<&'static str> = Vec::new();
             for sp in &specs {
                 if !seen_tf.contains(&sp.timeframe) {
                     seen_tf.push(sp.timeframe);
-                    if let Ok((bars, start)) = load_bars_for_mcp(state, uid, market, &symbol, sp.timeframe, period, 0).await {
-                        tf_data.insert(sp.timeframe.to_string(), TimeframeData { bars, base_start: start });
-                    }
                 }
             }
-            let def = cost_defaults(state, uid, market).await;
+            let (tf_results, def) = tokio::join!(
+                join_all(seen_tf.into_iter().map(|tf| {
+                    let sym_c = symbol.clone();
+                    async move {
+                        let loaded = load_bars_for_mcp(state, uid, market, &sym_c, tf, period, 0).await;
+                        (tf, loaded)
+                    }
+                })),
+                cost_defaults(state, uid, market),
+            );
+            let mut tf_data: HashMap<String, TimeframeData> = HashMap::new();
+            for (tf, loaded) in tf_results {
+                if let Ok((bars, start)) = loaded {
+                    tf_data.insert(tf.to_string(), TimeframeData { bars, base_start: start });
+                }
+            }
             let capital = def["capital"].as_f64().unwrap_or(10_000_000.0);
             let costs = Costs {
                 commission_pct: def["commission_pct"].as_f64().unwrap_or(0.015),
@@ -573,15 +626,22 @@ async fn execute_tool(
             } else {
                 HashMap::new()
             };
-            for sym in &syms {
-                if !bars_by_sym.contains_key(sym) {
-                    let cs = market::get_history(state, uid, market, sym, Interval::D1, fetch_from)
-                        .await
-                        .map_err(|e| (-32000, e.message, None))?;
-                    bars_by_sym.insert(sym.clone(), Bars::from_candles(&cs));
-                }
+            let missing_syms: Vec<String> = syms
+                .iter()
+                .filter(|s| !bars_by_sym.contains_key(*s))
+                .cloned()
+                .collect();
+            let (fallback_results, def) = tokio::join!(
+                join_all(missing_syms.into_iter().map(|sym| async move {
+                    let res = market::get_history(state, uid, market, &sym, Interval::D1, fetch_from).await;
+                    (sym, res)
+                })),
+                cost_defaults(state, uid, market),
+            );
+            for (sym, res) in fallback_results {
+                let cs = res.map_err(|e| (-32000, e.message, None))?;
+                bars_by_sym.insert(sym, Bars::from_candles(&cs));
             }
-            let def = cost_defaults(state, uid, market).await;
             let capital = def["capital"].as_f64().unwrap_or(10_000_000.0);
             let costs = Costs {
                 commission_pct: def["commission_pct"].as_f64().unwrap_or(0.015),
@@ -642,8 +702,10 @@ async fn execute_tool(
                 .get("watchlists", uid)
                 .and_then(|r| r.get("items").cloned())
                 .unwrap_or_else(|| json!([]));
-            let kr = market_timing::current_regime_snapshot(state, uid, "KR", None, 20, 60, None).await;
-            let us = market_timing::current_regime_snapshot(state, uid, "US", None, 20, 60, None).await;
+            let (kr, us) = tokio::join!(
+                market_timing::current_regime_snapshot(state, uid, "KR", None, 20, 60, None),
+                market_timing::current_regime_snapshot(state, uid, "US", None, 20, 60, None),
+            );
             Ok(json!({
                 "watchlist": wl,
                 "regimes": { "KR": kr, "US": us },

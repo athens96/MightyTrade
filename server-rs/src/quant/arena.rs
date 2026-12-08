@@ -5,7 +5,7 @@ use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-use crate::quant::engine::{buy_and_hold, run_backtest, Bars, Costs, RiskRules};
+use crate::quant::engine::{buy_and_hold, run_backtest_for_arena, Bars, Costs, RiskRules};
 use crate::quant::metrics::performance;
 use crate::quant::risk_audit;
 use crate::quant::strategies::{all_specs, StrategySpec};
@@ -26,37 +26,33 @@ fn round2(x: f64) -> f64 {
     (x * 100.0).round() / 100.0
 }
 
-fn downsample_return_curve(equity_pts: &[Value], max_pts: usize) -> Vec<Value> {
-    if equity_pts.is_empty() {
+fn downsample_equity_slices(times: &[i64], equity: &[f64], max_pts: usize) -> Vec<Value> {
+    let n = times.len().min(equity.len());
+    if n == 0 {
         return Vec::new();
     }
-    let start_eq = equity_pts[0]["equity"].as_f64().unwrap_or(0.0);
+    let r4 = |x: f64| (x * 10000.0).round() / 10000.0;
+    let start_eq = r4(equity[0]);
     if start_eq <= 0.0 {
         return Vec::new();
     }
-    let n = equity_pts.len();
     let stride = (n / max_pts.max(2)).max(1);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity((n / stride) + 2);
     for i in (0..n).step_by(stride) {
-        let p = &equity_pts[i];
-        let t = p["time"].as_i64().unwrap_or(0);
-        let eq = p["equity"].as_f64().unwrap_or(start_eq);
+        let eq = r4(equity[i]);
         out.push(json!({
-            "time": t,
-            "date": day_str(t),
+            "time": times[i],
+            "date": day_str(times[i]),
             "return_pct": round2((eq / start_eq - 1.0) * 100.0),
         }));
     }
-    if let Some(last) = equity_pts.last() {
-        let lt = last["time"].as_i64().unwrap_or(0);
-        if out.last().and_then(|v| v["time"].as_i64()) != Some(lt) {
-            let eq = last["equity"].as_f64().unwrap_or(start_eq);
-            out.push(json!({
-                "time": lt,
-                "date": day_str(lt),
-                "return_pct": round2((eq / start_eq - 1.0) * 100.0),
-            }));
-        }
+    if out.last().and_then(|v| v["time"].as_i64()) != Some(times[n - 1]) {
+        let eq = r4(equity[n - 1]);
+        out.push(json!({
+            "time": times[n - 1],
+            "date": day_str(times[n - 1]),
+            "return_pct": round2((eq / start_eq - 1.0) * 100.0),
+        }));
     }
     out
 }
@@ -136,6 +132,22 @@ pub fn run_arena(
     market_timing_mode: &str,
     sort_by: &str,
 ) -> Value {
+    // Precompute buy-and-hold benchmark once per timeframe at base_start so strategies sharing
+    // the same (timeframe, base_start) avoid repeating buy_and_hold + performance() work.
+    let base_benchmarks: HashMap<&str, (usize, Vec<f64>, Value)> = tf_data
+        .iter()
+        .filter_map(|(tf, data)| {
+            let s = data.base_start.min(data.bars.len().saturating_sub(1));
+            if data.bars.len() >= 2 && s < data.bars.len() - 1 {
+                let bh = buy_and_hold(&data.bars, s, data.bars.len(), capital, costs, true);
+                let bm = performance(&data.bars.time[s..], &bh);
+                Some((tf.as_str(), (s, bh, bm)))
+            } else {
+                None
+            }
+        })
+        .collect();
+
     let mut rows: Vec<Value> = specs
         .par_iter()
         .map(|spec| {
@@ -193,8 +205,12 @@ pub fn run_arena(
             } else {
                 "off"
             };
+            let pre_bench = base_benchmarks
+                .get(spec.timeframe)
+                .filter(|(bs, _, _)| *bs == start)
+                .map(|(_, bh, bm)| (bh.as_slice(), bm));
 
-            match run_backtest(
+            match run_backtest_for_arena(
                 &data.bars,
                 strat.as_mut(),
                 capital,
@@ -204,25 +220,18 @@ pub fn run_arena(
                 risk.clone(),
                 reg,
                 mt,
+                pre_bench,
             ) {
                 Ok(bt) => {
-                    let trades = bt["trades"]
-                        .as_array()
-                        .map(|a| a.as_slice())
-                        .unwrap_or(&[]);
-                    let eq_pts = bt["equity"]
-                        .as_array()
-                        .map(|a| a.as_slice())
-                        .unwrap_or(&[]);
                     let audit = risk_audit::audit_backtest(
-                        &bt["metrics"],
-                        &bt["benchmark"],
-                        trades,
+                        &bt.metrics,
+                        &bt.benchmark,
+                        &bt.trades,
                         spec.timeframe,
                     );
                     let verdict = audit["verdict"].as_str().unwrap_or("FAIL");
                     let (grade, grade_label) = grade_from_verdict(verdict);
-                    let curve = downsample_return_curve(eq_pts, 120);
+                    let curve = downsample_equity_slices(&data.bars.time[start..], &bt.equity, 120);
                     json!({
                         "strategy": spec.id,
                         "name": spec.name,
@@ -231,8 +240,8 @@ pub fn run_arena(
                         "theory": spec.theory,
                         "summary": spec.summary,
                         "params": params_json,
-                        "metrics": bt["metrics"],
-                        "benchmark": bt["benchmark"],
+                        "metrics": bt.metrics,
+                        "benchmark": bt.benchmark,
                         "risk_audit": {
                             "verdict": verdict,
                             "grade": grade,
@@ -301,22 +310,17 @@ pub fn run_arena(
         }
     }
 
-    let (benchmark_metrics, benchmark_curve, period_obj) = if let Some(d1) = tf_data.get("1d") {
-        let s = d1.base_start.min(d1.bars.len().saturating_sub(1));
-        if d1.bars.len() >= 2 && s < d1.bars.len() - 1 {
-            let bh = buy_and_hold(&d1.bars, s, d1.bars.len(), capital, costs, true);
-            let times = &d1.bars.time[s..];
+    let (benchmark_metrics, benchmark_curve, period_obj) =
+        if let (Some(d1), Some((s, bh, bm))) = (tf_data.get("1d"), base_benchmarks.get("1d")) {
+            let times = &d1.bars.time[*s..];
             (
-                performance(times, &bh),
-                downsample_bench_curve(times, &bh, 120),
+                bm.clone(),
+                downsample_bench_curve(times, bh, 120),
                 json!({ "start": times[0], "end": times[times.len() - 1] }),
             )
         } else {
             (json!({}), vec![], json!(null))
-        }
-    } else {
-        (json!({}), vec![], json!(null))
-    };
+        };
 
     json!({
         "total": rows.len(),

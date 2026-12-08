@@ -9,7 +9,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::errors::{ApiError, ApiResult};
 use crate::market::models::Market;
 use crate::quant::engine::{Bars, Costs};
-use crate::quant::metrics::{benchmark_relative, build_tearsheet, drawdown_series, performance};
+use crate::quant::metrics::{
+    benchmark_relative, build_tearsheet_with_metrics, drawdown_series, performance,
+};
 use crate::quant::strategies::{
     params_to_json, quant151::solve_linear, resolve_params, Param, ResolvedParams,
 };
@@ -1747,11 +1749,14 @@ pub fn run_portfolio_backtest(
                 m.insert(k.clone(), v.clone());
             }
         }
+    }
+    let tearsheet_metrics = metrics.clone();
+    if let Some(m) = metrics.as_object_mut() {
         m.insert("rebalances".to_string(), json!(rebalances.len()));
         m.insert("trades".to_string(), json!(total_trades));
     }
-    let tearsheet = build_tearsheet(seg_times, &equity, Some(&bench), None);
     let dd = drawdown_series(&equity);
+    let tearsheet = build_tearsheet_with_metrics(seg_times, &equity, Some(&dd), tearsheet_metrics);
     let r4 = |x: f64| (x * 10000.0).round() / 10000.0;
     let eq_pts: Vec<Value> = seg_times
         .iter()

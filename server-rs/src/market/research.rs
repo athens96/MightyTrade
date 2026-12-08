@@ -15,6 +15,7 @@ use crate::state::AppState;
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36";
 const MACRO_TTL_SECS: f64 = 900.0;
 const RESEARCH_TTL_SECS: f64 = 1800.0;
+const MAX_RESEARCH_CACHE: usize = 512;
 
 static HTTP: Lazy<Client> = Lazy::new(|| {
     Client::builder()
@@ -420,10 +421,10 @@ pub async fn get_stock_research(state: &AppState, market: Market, symbol: &str) 
     let sym = symbol.trim().to_uppercase();
     let cache_key = format!("{}:{}", market.as_str(), sym);
     let is_mock = crate::market::provider_name(state, market) == "mock";
-    let macro_snap = get_macro_snapshot(state).await;
     let cache_info = state.ohlcv_cache.symbol_summary(market.as_str(), &sym);
 
     if is_mock {
+        let macro_snap = get_macro_snapshot(state).await;
         let stored_ed = state
             .ohlcv_cache
             .get_earnings_date(market.as_str(), &sym)
@@ -470,7 +471,7 @@ pub async fn get_stock_research(state: &AppState, market: Market, symbol: &str) 
     if let Some(hit) = RESEARCH_CACHE.get(&cache_key) {
         if hit.0 > now {
             let mut val = hit.1.clone();
-            val["macro"] = macro_snap;
+            val["macro"] = get_macro_snapshot(state).await;
             val["cache"] = cache_info;
             return val;
         }
@@ -482,7 +483,9 @@ pub async fn get_stock_research(state: &AppState, market: Market, symbol: &str) 
         sym.clone()
     };
 
-    let (cal_res, fund_map, news) = tokio::join!(
+    // Fetch macro snapshot concurrently with stock-specific calendar, fundamentals, and news
+    let (macro_snap, cal_res, fund_map, news) = tokio::join!(
+        get_macro_snapshot(state),
         fetch_yahoo_calendar_and_growth(&y_sym),
         fundamentals::get_fundamentals(market.as_str(), std::slice::from_ref(&sym), false),
         async {
@@ -531,6 +534,56 @@ pub async fn get_stock_research(state: &AppState, market: Market, symbol: &str) 
         "cache": cache_info,
     });
 
-    RESEARCH_CACHE.insert(cache_key, (now + RESEARCH_TTL_SECS, out.clone()));
+    cache_research_entry(cache_key, now + RESEARCH_TTL_SECS, now, out.clone());
     out
+}
+
+fn cache_research_entry(key: String, expires_at: f64, now: f64, val: Value) {
+    if RESEARCH_CACHE.len() >= MAX_RESEARCH_CACHE {
+        RESEARCH_CACHE.retain(|_, (exp, _)| *exp > now);
+        if RESEARCH_CACHE.len() >= MAX_RESEARCH_CACHE {
+            // Evict soonest-expiring half to cap memory without dropping the entire working set
+            let mut entries: Vec<(String, f64)> = RESEARCH_CACHE
+                .iter()
+                .map(|r| (r.key().clone(), r.value().0))
+                .collect();
+            entries.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let drop_count = (entries.len() / 2).max(1);
+            for (k, _) in entries.into_iter().take(drop_count) {
+                RESEARCH_CACHE.remove(&k);
+            }
+        }
+    }
+    RESEARCH_CACHE.insert(key, (expires_at, val));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn research_cache_prunes_expired_and_caps_memory_growth() {
+        RESEARCH_CACHE.clear();
+        let now = 10_000.0;
+        // Fill past MAX_RESEARCH_CACHE with half expired and half active
+        for i in 0..(MAX_RESEARCH_CACHE + 120) {
+            let exp = if i < 200 {
+                now - 10.0 // already expired
+            } else {
+                now + 100.0 + i as f64 // active, monotonically newer expiry
+            };
+            cache_research_entry(format!("TEST:{i}"), exp, now, json!({ "i": i }));
+            assert!(
+                RESEARCH_CACHE.len() <= MAX_RESEARCH_CACHE,
+                "RESEARCH_CACHE exceeded cap: {} > {}",
+                RESEARCH_CACHE.len(),
+                MAX_RESEARCH_CACHE
+            );
+        }
+        // Expired entries must have been pruned and freshest entries retained
+        assert!(RESEARCH_CACHE.get("TEST:0").is_none());
+        let newest_key = format!("TEST:{}", MAX_RESEARCH_CACHE + 119);
+        assert!(RESEARCH_CACHE.get(&newest_key).is_some());
+        RESEARCH_CACHE.clear();
+    }
 }

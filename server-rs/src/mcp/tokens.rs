@@ -3,6 +3,7 @@
 //! Raw tokens (`mt_mcp_<48 hex>`) are returned ONCE at creation time and stored solely
 //! as SHA-256 hashes so database compromise cannot reveal reusable credentials.
 
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -14,6 +15,7 @@ use crate::users::repository::{get_user, now_iso, status_of};
 
 pub const MCP_TOKENS: &str = "mcp_tokens";
 pub const VALID_SCOPES: [&str; 3] = ["read", "paper", "semi_propose"];
+const LAST_USED_WRITE_INTERVAL_SECS: i64 = 60;
 
 #[derive(Debug, Clone)]
 pub struct VerifiedMcpToken {
@@ -208,9 +210,19 @@ pub fn authenticate_bearer(state: &AppState, bearer: Option<&str>) -> ApiResult<
     }
 
     let token_id = matched["id"].as_str().unwrap_or("").to_string();
-    let mut updated = matched.clone();
-    updated["last_used_at"] = json!(now_iso());
-    state.store.put(MCP_TOKENS, &token_id, updated);
+    // Throttle `last_used_at` SQLite writes to at most once per 60s per token to avoid
+    // write-lock contention during bursty read-only MCP tool calls.
+    let now_dt = Utc::now();
+    let should_update_last_used = matched
+        .get("last_used_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .is_none_or(|prev| (now_dt - prev.with_timezone(&Utc)).num_seconds() >= LAST_USED_WRITE_INTERVAL_SECS);
+    if should_update_last_used {
+        let mut updated = matched.clone();
+        updated["last_used_at"] = json!(now_dt.to_rfc3339());
+        state.store.put(MCP_TOKENS, &token_id, updated);
+    }
 
     let scopes = matched["scopes"]
         .as_array()

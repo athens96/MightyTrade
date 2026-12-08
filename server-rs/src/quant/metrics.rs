@@ -482,8 +482,13 @@ pub fn top_drawdowns(times: &[i64], equity: &[f64], limit: usize) -> Vec<Value> 
         .collect()
 }
 
-pub fn rolling_stats(times: &[i64], equity: &[f64], requested_window: Option<usize>) -> Value {
-    let n = times.len().min(equity.len());
+fn rolling_stats_with_dd(
+    times: &[i64],
+    equity: &[f64],
+    dd: &[f64],
+    requested_window: Option<usize>,
+) -> Value {
+    let n = times.len().min(equity.len()).min(dd.len());
     if n < 6 {
         return json!({ "window": 0, "series": [] });
     }
@@ -501,7 +506,6 @@ pub fn rolling_stats(times: &[i64], equity: &[f64], requested_window: Option<usi
     }
 
     let ppy = periods_per_year(&times[..n]);
-    let dd = drawdown_series(&equity[..n]);
     let mut rets = vec![0.0; n];
     for i in 1..n {
         if equity[i - 1] > 0.0 {
@@ -512,7 +516,7 @@ pub fn rolling_stats(times: &[i64], equity: &[f64], requested_window: Option<usi
 
     let total_pts = n - window;
     let stride = (total_pts / 240).max(1);
-    let mut series = Vec::new();
+    let mut series = Vec::with_capacity((total_pts / stride) + 2);
     for i in (window..n).step_by(stride) {
         let slice = &rets[i + 1 - window..=i];
         let mean = slice.iter().sum::<f64>() / window as f64;
@@ -556,14 +560,22 @@ pub fn rolling_stats(times: &[i64], equity: &[f64], requested_window: Option<usi
     })
 }
 
-pub fn underwater_series(times: &[i64], equity: &[f64]) -> Vec<Value> {
+pub fn rolling_stats(times: &[i64], equity: &[f64], requested_window: Option<usize>) -> Value {
     let n = times.len().min(equity.len());
+    if n < 6 {
+        return json!({ "window": 0, "series": [] });
+    }
+    let dd = drawdown_series(&equity[..n]);
+    rolling_stats_with_dd(&times[..n], &equity[..n], &dd, requested_window)
+}
+
+fn underwater_series_with_dd(times: &[i64], dd: &[f64]) -> Vec<Value> {
+    let n = times.len().min(dd.len());
     if n == 0 {
         return Vec::new();
     }
-    let dd = drawdown_series(&equity[..n]);
     let stride = (n / 300).max(1);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity((n / stride) + 2);
     for i in (0..n).step_by(stride) {
         out.push(json!({
             "time": times[i],
@@ -579,6 +591,52 @@ pub fn underwater_series(times: &[i64], equity: &[f64]) -> Vec<Value> {
         }));
     }
     out
+}
+
+pub fn underwater_series(times: &[i64], equity: &[f64]) -> Vec<Value> {
+    let n = times.len().min(equity.len());
+    if n == 0 {
+        return Vec::new();
+    }
+    let dd = drawdown_series(&equity[..n]);
+    underwater_series_with_dd(&times[..n], &dd)
+}
+
+/// Internal fast path for callers that already computed `metrics` (and optionally `drawdown_series`)
+/// on a strictly sorted series, avoiding redundant `performance` / `benchmark_relative` / `trade_stats` / `drawdown_series` passes.
+pub(crate) fn build_tearsheet_with_metrics(
+    times: &[i64],
+    equity: &[f64],
+    precomputed_dd: Option<&[f64]>,
+    precomputed_metrics: Value,
+) -> Value {
+    let n = times.len().min(equity.len());
+    let ts_slice = &times[..n];
+    let eq_slice = &equity[..n];
+    let owned_dd;
+    let dd_slice: &[f64] = match precomputed_dd {
+        Some(d) if d.len() >= n => &d[..n],
+        _ => {
+            owned_dd = drawdown_series(eq_slice);
+            &owned_dd
+        }
+    };
+    let mut root = Map::new();
+    root.insert("metrics".to_string(), precomputed_metrics);
+    root.insert("monthly_returns".to_string(), monthly_returns(ts_slice, eq_slice));
+    root.insert(
+        "top_drawdowns".to_string(),
+        Value::Array(top_drawdowns(ts_slice, eq_slice, 5)),
+    );
+    root.insert(
+        "rolling".to_string(),
+        rolling_stats_with_dd(ts_slice, eq_slice, dd_slice, None),
+    );
+    root.insert(
+        "underwater".to_string(),
+        Value::Array(underwater_series_with_dd(ts_slice, dd_slice)),
+    );
+    Value::Object(root)
 }
 
 pub fn build_tearsheet(
@@ -639,19 +697,7 @@ pub fn build_tearsheet(
             }
         }
     }
-    let mut root = Map::new();
-    root.insert("metrics".to_string(), m);
-    root.insert("monthly_returns".to_string(), monthly_returns(ts_slice, eq_slice));
-    root.insert(
-        "top_drawdowns".to_string(),
-        Value::Array(top_drawdowns(ts_slice, eq_slice, 5)),
-    );
-    root.insert("rolling".to_string(), rolling_stats(ts_slice, eq_slice, None));
-    root.insert(
-        "underwater".to_string(),
-        Value::Array(underwater_series(ts_slice, eq_slice)),
-    );
-    Value::Object(root)
+    build_tearsheet_with_metrics(ts_slice, eq_slice, None, m)
 }
 
 pub fn trade_stats(trades: &[Value]) -> Value {

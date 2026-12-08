@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::market::models::Candle;
-use crate::quant::metrics::{benchmark_relative, build_tearsheet, drawdown_series, performance, trade_stats};
+use crate::quant::metrics::{
+    benchmark_relative, build_tearsheet_with_metrics, drawdown_series, performance, trade_stats,
+};
 use crate::quant::strategies::Strategy;
 
 #[derive(Debug, Clone)]
@@ -313,7 +315,14 @@ pub fn buy_and_hold(
     (start..end).map(|j| cash + qty * bars.close[j]).collect()
 }
 
-pub fn run_backtest(
+struct SimCore {
+    equity: Vec<f64>,
+    trades_pub: Vec<Value>,
+    warnings: Vec<String>,
+    in_market: usize,
+}
+
+fn simulate_core(
     bars: &Bars,
     strategy: &mut dyn Strategy,
     capital: f64,
@@ -323,7 +332,7 @@ pub fn run_backtest(
     risk: RiskRules,
     regimes: Option<&[String]>,
     market_timing_mode: &str,
-) -> Result<Value, String> {
+) -> Result<SimCore, String> {
     if bars.len() < 2 || start_index >= bars.len() - 1 {
         return Err("not enough bars for the backtest period".to_string());
     }
@@ -627,14 +636,24 @@ pub fn run_backtest(
         }
     }
 
-    let times = &bars.time[start_index..];
-    let bench = buy_and_hold(bars, start_index, bars.len(), capital, costs, whole_shares);
-    let dd = drawdown_series(&equity);
     let trades_pub: Vec<Value> = trades.iter().map(|t| t.public()).collect();
+    Ok(SimCore {
+        equity,
+        trades_pub,
+        warnings,
+        in_market,
+    })
+}
 
-    let mut metrics = performance(times, &equity);
-    let rel = benchmark_relative(times, &equity, &bench);
-    let tstats = trade_stats(&trades_pub);
+fn merge_strategy_metrics(
+    times: &[i64],
+    equity: &[f64],
+    bench: &[f64],
+    trades_pub: &[Value],
+) -> Value {
+    let mut metrics = performance(times, equity);
+    let rel = benchmark_relative(times, equity, bench);
+    let tstats = trade_stats(trades_pub);
     if let Some(m) = metrics.as_object_mut() {
         if let Some(rm) = rel.as_object() {
             for (k, v) in rm {
@@ -646,12 +665,46 @@ pub fn run_backtest(
                 m.insert(k.clone(), v.clone());
             }
         }
+    }
+    metrics
+}
+
+pub fn run_backtest(
+    bars: &Bars,
+    strategy: &mut dyn Strategy,
+    capital: f64,
+    costs: Costs,
+    start_index: usize,
+    whole_shares: bool,
+    risk: RiskRules,
+    regimes: Option<&[String]>,
+    market_timing_mode: &str,
+) -> Result<Value, String> {
+    let core = simulate_core(
+        bars,
+        strategy,
+        capital,
+        costs,
+        start_index,
+        whole_shares,
+        risk,
+        regimes,
+        market_timing_mode,
+    )?;
+
+    let times = &bars.time[start_index..];
+    let bench = buy_and_hold(bars, start_index, bars.len(), capital, costs, whole_shares);
+    let dd = drawdown_series(&core.equity);
+
+    let mut metrics = merge_strategy_metrics(times, &core.equity, &bench, &core.trades_pub);
+    let tearsheet_metrics = metrics.clone();
+    if let Some(m) = metrics.as_object_mut() {
         m.insert(
             "exposure_pct".to_string(),
-            json!(in_market as f64 / equity.len() as f64 * 100.0),
+            json!(core.in_market as f64 / core.equity.len() as f64 * 100.0),
         );
     }
-    let tearsheet = build_tearsheet(times, &equity, Some(&bench), Some(&trades_pub));
+    let tearsheet = build_tearsheet_with_metrics(times, &core.equity, Some(&dd), tearsheet_metrics);
     let r4 = |x: f64| (x * 10000.0).round() / 10000.0;
     let eq_pts: Vec<Value> = times
         .iter()
@@ -659,7 +712,7 @@ pub fn run_backtest(
         .map(|(i, &t)| {
             json!({
                 "time": t,
-                "equity": r4(equity[i]),
+                "equity": r4(core.equity[i]),
                 "benchmark": r4(bench[i]),
                 "drawdown": r4(dd[i] * 100.0),
             })
@@ -670,8 +723,66 @@ pub fn run_backtest(
         "equity": eq_pts,
         "metrics": metrics,
         "benchmark": performance(times, &bench),
-        "trades": trades_pub,
-        "warnings": warnings,
+        "trades": core.trades_pub,
+        "warnings": core.warnings,
         "tearsheet": tearsheet,
     }))
+}
+
+pub(crate) struct ArenaBacktestOutput {
+    pub metrics: Value,
+    pub benchmark: Value,
+    pub trades: Vec<Value>,
+    pub equity: Vec<f64>,
+}
+
+/// Lean backtest execution path for Strategy Arena: skips unused QuantStats tear-sheet construction
+/// and full JSON equity point allocation, and reuses precomputed buy-and-hold benchmarks when possible.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_backtest_for_arena(
+    bars: &Bars,
+    strategy: &mut dyn Strategy,
+    capital: f64,
+    costs: Costs,
+    start_index: usize,
+    whole_shares: bool,
+    risk: RiskRules,
+    regimes: Option<&[String]>,
+    market_timing_mode: &str,
+    precomputed_bench: Option<(&[f64], &Value)>,
+) -> Result<ArenaBacktestOutput, String> {
+    let core = simulate_core(
+        bars,
+        strategy,
+        capital,
+        costs,
+        start_index,
+        whole_shares,
+        risk,
+        regimes,
+        market_timing_mode,
+    )?;
+    let times = &bars.time[start_index..];
+    let owned_bench;
+    let (bench_slice, bench_metrics) = match precomputed_bench {
+        Some((b_vec, b_val)) if b_vec.len() == times.len() => (b_vec, b_val.clone()),
+        _ => {
+            owned_bench = buy_and_hold(bars, start_index, bars.len(), capital, costs, whole_shares);
+            let bm = performance(times, &owned_bench);
+            (owned_bench.as_slice(), bm)
+        }
+    };
+    let mut metrics = merge_strategy_metrics(times, &core.equity, bench_slice, &core.trades_pub);
+    if let Some(m) = metrics.as_object_mut() {
+        m.insert(
+            "exposure_pct".to_string(),
+            json!(core.in_market as f64 / core.equity.len() as f64 * 100.0),
+        );
+    }
+    Ok(ArenaBacktestOutput {
+        metrics,
+        benchmark: bench_metrics,
+        trades: core.trades_pub,
+        equity: core.equity,
+    })
 }
