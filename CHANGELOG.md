@@ -2,6 +2,31 @@
 
 이 프로젝트의 주요 변경 사항은 [Semantic Versioning](https://semver.org/lang/ko/) 규칙에 따라 기록됩니다.
 
+## [0.7.0] - 2026-12-08
+
+### Added — 개인 AI 퀀트 데스크 5대 핵심 업그레이드 (`MT-35` ~ `MT-39`)
+- **전문가급 성과 티어시트(Tear-Sheet) 리포트 고도화 (`MT-35`, QuantStats 벤치마킹)**:
+  - `metrics.rs`에 VaR(95%), CVaR(기대손실), Tail Ratio, Ulcer Index(고통지수), 켈리 기준 비중, 벤치마크 대비 Alpha·Beta·상승/하락장 포착률, 월별·연도별 수익률 히트맵, 최악 5대 낙폭 구간(Top-5 Drawdowns), 롤링 샤프·변동성 계산 추가.
+  - 퀀트 랩(백테스트·포트폴리오) 및 자동매매 개별 봇 상세에 통합 티어시트 패널(`TearSheetPanel.tsx`), 수중 낙폭(Underwater) 차트, 원클릭 HTML 저장 및 인쇄/PDF 출력 지원.
+- **전 전략 일괄 비교 토너먼트 — Strategy Arena (`MT-36`, vectorbt 벤치마킹)**:
+  - `POST /api/quant/arena`에서 선택한 종목·기간에 대해 내장 18종 전략 전체를 `rayon` 병렬 백테스트해 6-Gate 리스크 등급(`KEEP / 주의 / KILL`)·수익률·샤프·MDD 통합 순위표 및 수익곡선 겹쳐보기(`ArenaView.tsx`) 제공.
+  - 순위표에서 1클릭으로 상세 백테스트 이동 또는 모의 자동매매 봇 생성 연결.
+- **로컬 SQLite 영구 시계열 캐시 & 기업 이벤트·거시·뉴스 리서치 허브 (`MT-37`, DuckDB·yfinance·OpenBB 벤치마킹)**:
+  - SQLite WAL 기반 영구 `ohlcv_cache` 테이블과 마지막 날짜 이후 증분 업데이트 로더(`ohlcv_cache.rs`)를 도입해 스크리너·백테스트·토너먼트·추출기 속도 향상 및 API `429` 부담 대폭 절감.
+  - 거시지표(VIX·원/달러 환율·미 10년물 국채금리), 종목별 실적 발표일(Earnings Calendar)·재무·뉴스 헤드라인 리서치 허브(`research.rs`, `SidePanel.tsx`) 및 자동매매 봇 **"실적 발표일 전후 N일 신규 진입 회피"** 안전 필터 추가.
+- **실전 봇 운영 고도화: 텔레그램 양방향 원격 제어 · 시간별 목표 익절 곡선(ROI) · 다층 보호막 (`MT-38`, Freqtrade 벤치마킹)**:
+  - 텔레그램 양방향 명령 수신(`telegram.rs`, 등록된 `chat_id` 화이트리스트 인증)으로 `/status`, `/profit`, `/pause`, `/stop_all`(비상 중지), `/approve <OTP>`(반자동 주문 승인) 원격 실행 지원.
+  - 진입 후 경과 시간에 따라 목표 익절률을 단계적으로 낮추는 **시간별 목표 익절 곡선(`Minimal ROI`)**과 단기 시간창 내 연속 손절·저수익 구간 자동 쿨다운/잠금 **다층 보호막(`protections.rs`)** 및 프리셋 UI(`BotForm.tsx`) 추가.
+- **MightyTrade MCP 서버 구축 — Claude·ChatGPT·Gemini 연동 AI 퀀트 데스크 (`MT-39`, OpenBB·LangGraph 벤치마킹)**:
+  - `/api/mcp` JSON-RPC 2.0 MCP 서버(`mcp/mod.rs`)와 권한 스코프 분리 토큰 발급/폐기 UI(`mcp/tokens.rs`, `McpDeskPanel.tsx`), AI 클라이언트별 연결 가이드 제공.
+  - 시세/차트 진단·스크리너·백테스트·전 전략 비교·포트폴리오·6-Gate 검열·계좌/봇 조회·모의 봇 생성·반자동 주문 제안까지 지원하며, 무인 실거래 직접 주문은 엄격히 차단.
+
+### Security, Correctness, Performance & UX Hardening
+- **보안 강화 (`018de39`)**: 비상 중지(`halted`) 상태에서 텔레그램·MCP 승인/제안 차단, 정지 계정 차단, OTP 에코 방지, 심볼/프롬프트 인젝션 및 리서치 뉴스 URL/XSS/CSP·티어시트 입력 크기 제한 가드 적용.
+- **정합성 보강 (`80ce31e`)**: 다층 보호막 잠금 해제 데드락 방지(긴 잠금 유지·재활성화 시 초기화), 최대 기간 OHLCV 캐시 절단 방지 및 손상 캔들 차단, 비정렬/중복 타임스탬프 티어시트 정규화.
+- **성능 최적화 (`50e0b00`)**: Arena 경량 실행 경로·티어시트 사전 계산 중복 제거, 비동기 리서치/MCP 병렬 조회, 리서치 캐시 상한 관리, MCP 토큰 `last_used` 쓰기 스로틀링.
+- **UX 마감 (`32f1727`)**: 티어시트 인쇄/PDF 출력 개선, 보호막 프리셋 및 주의 안내, 클립보드 복사 폴백, 리서치 재시도 버튼 추가.
+
 ## [0.6.6] - 2026-12-08
 
 ### Added & Improved
