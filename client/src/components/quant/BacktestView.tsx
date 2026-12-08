@@ -11,6 +11,7 @@ import { investingUrl } from '../../lib/externalLinks'
 import EquityChart from './EquityChart'
 import MetricsTable from './MetricsTable'
 import RiskAuditCard from './RiskAuditCard'
+import TearSheetPanel from './TearSheetPanel'
 import TradesTable from './TradesTable'
 
 export const day = (t: number | null) => (t ? new Date(t * 1000).toISOString().slice(0, 10) : '-')
@@ -74,6 +75,11 @@ export default function BacktestView({ result, title }: { result: BacktestResult
         <EquityChart points={result.equity} market={result.market} />
       </div>
       <RiskAuditCard audit={result.risk_audit} />
+      <TearSheetPanel
+        tearsheet={result.tearsheet}
+        title={title}
+        subtitle={`${day(result.period.start)} ~ ${day(result.period.end)} · 초기 자본 ${money(result.capital)} ${result.currency}`}
+      />
       <ChartDiagnosis
         candles={result.candles}
         market={result.market}

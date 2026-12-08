@@ -15,7 +15,7 @@ use crate::market::{self, models::{Candle, Interval, Market}};
 use crate::quant::data::cost_defaults;
 use crate::quant::engine::{buy_and_hold, run_backtest, Bars, Costs, RiskRules};
 use crate::quant::market_timing;
-use crate::quant::metrics::performance;
+use crate::quant::metrics::{build_tearsheet, performance};
 use crate::quant::montecarlo;
 use crate::quant::optimize::{self, Axis, ComboItem};
 use crate::quant::portfolio;
@@ -37,6 +37,7 @@ pub fn router() -> Router<AppState> {
         .route("/strategies", get(strategies))
         .route("/defaults", get(defaults))
         .route("/backtest", post(backtest))
+        .route("/tearsheet", post(tearsheet_route))
         .route("/optimize", post(optimize_route))
         .route("/walkforward", post(walkforward_route))
         .route("/montecarlo", post(montecarlo_route))
@@ -958,4 +959,66 @@ async fn screener_rotation_backtest(
     )
     .await?;
     Ok(Json(res))
+}
+
+fn parse_point_time(v: &Value) -> Option<i64> {
+    if let Some(t) = v.get("time").and_then(|x| x.as_i64()) {
+        return Some(t);
+    }
+    if let Some(d) = v.get("date").and_then(|x| x.as_str()) {
+        if let Ok(nd) = chrono::NaiveDate::parse_from_str(d.get(..10).unwrap_or(d), "%Y-%m-%d") {
+            return nd.and_hms_opt(0, 0, 0).map(|dt| dt.and_utc().timestamp());
+        }
+    }
+    None
+}
+
+async fn tearsheet_route(
+    AuthUser(_): AuthUser,
+    body: Option<Json<Value>>,
+) -> ApiResult<Json<Value>> {
+    let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let pts = body
+        .get("equity")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| ApiError::bad_request("invalid_equity", "equity 배열이 필요합니다"))?;
+    let mut times = Vec::with_capacity(pts.len());
+    let mut eq = Vec::with_capacity(pts.len());
+    let mut bench_inline = Vec::with_capacity(pts.len());
+    let mut all_have_bench = !pts.is_empty();
+    for p in pts {
+        let Some(t) = parse_point_time(p) else { continue };
+        let Some(e) = p
+            .get("equity")
+            .or_else(|| p.get("value"))
+            .and_then(|v| v.as_f64())
+            .filter(|x| x.is_finite())
+        else {
+            continue;
+        };
+        times.push(t);
+        eq.push(e);
+        if let Some(b) = p.get("benchmark").and_then(|v| v.as_f64()).filter(|x| x.is_finite()) {
+            bench_inline.push(b);
+        } else {
+            all_have_bench = false;
+        }
+    }
+    if times.len() < 2 {
+        return Err(ApiError::bad_request(
+            "not_enough_data",
+            "티어시트 계산을 위해 최소 2개 이상의 자산 시계열이 필요합니다",
+        ));
+    }
+    let bench_opt: Option<Vec<f64>> = if let Some(arr) = body.get("benchmark").and_then(|v| v.as_array()) {
+        let vals: Vec<f64> = arr.iter().filter_map(|v| v.as_f64()).collect();
+        if vals.len() == eq.len() { Some(vals) } else { None }
+    } else if all_have_bench && bench_inline.len() == eq.len() {
+        Some(bench_inline)
+    } else {
+        None
+    };
+    let trades_opt = body.get("trades").and_then(|v| v.as_array()).map(|a| a.as_slice());
+    let ts = build_tearsheet(&times, &eq, bench_opt.as_deref(), trades_opt);
+    Ok(Json(ts))
 }

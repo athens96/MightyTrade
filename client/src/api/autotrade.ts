@@ -1,5 +1,5 @@
 import { api } from './client'
-import type { MarketTimingRules, PortfolioAsset, RebalanceMode, RiskRules, ScreenerUniverseMeta } from './quant'
+import type { MarketTimingRules, PortfolioAsset, RebalanceMode, RiskRules, ScreenerUniverseMeta, TearSheet } from './quant'
 import type { Interval, Market } from './types'
 
 export type BotKind = 'single' | 'multi_daytrade' | 'rebalance' | 'rotation' | 'dca' | 'webhook' | 'scalp'
@@ -499,6 +499,10 @@ export const autotradeApi = {
   resume: (otp_code: string) => api<{ halted: boolean }>('/autotrade/resume', { method: 'POST', json: { otp_code } }),
   bots: () => api<{ items: Bot[] }>('/autotrade/bots'),
   bot: (id: string) => api<{ bot: Bot; events: BotEvent[] }>(`/autotrade/bots/${id}`),
+  tearsheet: (id: string, funding: 'real' | 'virtual' | 'active' = 'active') =>
+    api<{ bot_id: string; funding: 'real' | 'virtual'; points: number; tearsheet: TearSheet }>(
+      `/autotrade/bots/${id}/tearsheet?funding=${funding}`,
+    ),
   create: (b: BotInput) => api<{ bot: Bot }>('/autotrade/bots', { method: 'POST', json: b }),
   update: (id: string, b: Partial<BotInput>) => api<{ bot: Bot }>(`/autotrade/bots/${id}`, { method: 'PUT', json: b }),
   remove: (id: string) => api<{ ok: true }>(`/autotrade/bots/${id}`, { method: 'DELETE' }),

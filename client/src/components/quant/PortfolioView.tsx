@@ -7,6 +7,7 @@ import { day } from './BacktestView'
 import EquityChart from './EquityChart'
 import MetricsTable from './MetricsTable'
 import RiskAuditCard from './RiskAuditCard'
+import TearSheetPanel from './TearSheetPanel'
 
 const REBAL_LABEL: Record<string, string> = {
   monthly: '매월 초',
@@ -68,6 +69,11 @@ export default function PortfolioView({ result, model }: { result: PortfolioBack
         <EquityChart points={result.equity} market={result.market} />
       </div>
       <RiskAuditCard audit={result.risk_audit} />
+      <TearSheetPanel
+        tearsheet={result.tearsheet}
+        title={`${model?.name ?? result.model} · 포트폴리오 백테스트`}
+        subtitle={`${day(result.period.start)} ~ ${day(result.period.end)} · 초기 자본 ${money(result.capital)} ${result.currency}`}
+      />
 
       <div className="panel">
         <h4>최신 목표 비중 (자산별)</h4>

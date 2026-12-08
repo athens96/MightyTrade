@@ -65,6 +65,73 @@ export interface Metrics {
   profit_factor?: N
   avg_bars?: N
   exposure_pct?: N
+  var_95_pct?: N
+  cvar_95_pct?: N
+  tail_ratio?: N
+  ulcer_index?: N
+  kelly_pct?: N
+  omega?: N
+  skew?: N
+  kurtosis?: N
+  alpha_pct?: N
+  beta?: N
+  up_capture_pct?: N
+  down_capture_pct?: N
+  correlation?: N
+  info_ratio?: N
+}
+
+export interface MonthlyYearRow {
+  year: number
+  months: (number | null)[]
+  ytd_pct: number | null
+}
+
+export interface MonthlyReturnsTable {
+  years: MonthlyYearRow[]
+  best_month: { ym: string; pct: number } | null
+  worst_month: { ym: string; pct: number } | null
+  positive_months: number
+  total_months: number
+}
+
+export interface DrawdownEpisode {
+  rank: number
+  start_time: number
+  start_date: string
+  valley_time: number
+  valley_date: string
+  recovery_time: number | null
+  recovery_date: string | null
+  recovered: boolean
+  depth_pct: number
+  days_to_valley: number
+  days_total: number
+}
+
+export interface RollingStatPoint {
+  time: number
+  date: string
+  sharpe: number | null
+  volatility_pct: number | null
+  drawdown_pct: number
+}
+
+export interface UnderwaterPoint {
+  time: number
+  date: string
+  drawdown_pct: number
+}
+
+export interface TearSheet {
+  metrics: Metrics
+  monthly_returns: MonthlyReturnsTable
+  top_drawdowns: DrawdownEpisode[]
+  rolling: {
+    window: number
+    series: RollingStatPoint[]
+  }
+  underwater: UnderwaterPoint[]
 }
 
 export interface BacktestTrade {
@@ -157,6 +224,7 @@ export interface BacktestResult {
   metrics: Metrics
   benchmark: Metrics
   trades: BacktestTrade[]
+  tearsheet?: TearSheet
 }
 
 export interface AxisRange {
@@ -344,6 +412,7 @@ export interface PortfolioBacktestResult {
   benchmark: Metrics
   rebalances: PortfolioRebalanceEntry[]
   current_weights: Record<string, number>
+  tearsheet?: TearSheet
 }
 
 export interface ScreenerPresetMeta {
@@ -458,6 +527,7 @@ export interface RotationBacktestResult {
   benchmark: Metrics
   rebalances: PortfolioRebalanceEntry[]
   current_weights: Record<string, number>
+  tearsheet?: TearSheet
 }
 
 export const quantApi = {
@@ -467,6 +537,8 @@ export const quantApi = {
   montecarlo: (req: MonteCarloRequest) => api<MonteCarloResult>('/quant/montecarlo', { method: 'POST', json: req }),
   defaults: (market: Market) => api<CostDefaults>(`/quant/defaults?market=${market}`),
   backtest: (req: BacktestRequest) => api<BacktestResult>('/quant/backtest', { method: 'POST', json: req }),
+  tearsheet: (req: { equity: { time?: number; date?: string; equity?: number; value?: number; benchmark?: number }[]; benchmark?: number[] }) =>
+    api<TearSheet>('/quant/tearsheet', { method: 'POST', json: req }),
   portfolioModels: () => api<{ items: PortfolioModelMeta[]; rebalance_modes: Record<RebalanceMode, string> }>('/quant/portfolio/models'),
   portfolioBacktest: (req: PortfolioBacktestRequest) => api<PortfolioBacktestResult>('/quant/portfolio/backtest', { method: 'POST', json: req }),
   screenerPresets: () => api<ScreenerPresetsResponse>('/quant/screener/presets'),

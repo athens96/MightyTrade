@@ -29,6 +29,7 @@ pub fn router() -> Router<AppState> {
         .route("/extractors/preview", post(preview_extractor))
         .route("/bots", get(list_bots).post(create_bot))
         .route("/bots/{bot_id}", get(get_bot).put(update_bot).delete(delete_bot))
+        .route("/bots/{bot_id}/tearsheet", get(get_bot_tearsheet))
         .route("/bots/{bot_id}/enable", post(enable_bot))
         .route("/bots/{bot_id}/disable", post(disable_bot))
         .route("/bots/{bot_id}/mode", post(set_mode))
@@ -229,6 +230,83 @@ async fn get_bot(
     let bot = bots::get(&state, uid, &bot_id)?;
     let evs = bots::events(&state, &bot, q.limit.unwrap_or(100));
     Ok(Json(json!({ "bot": bots::public(&bot), "events": evs })))
+}
+
+#[derive(Deserialize)]
+struct TearsheetQuery {
+    funding: Option<String>,
+}
+
+async fn get_bot_tearsheet(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(bot_id): Path<String>,
+    Query(q): Query<TearsheetQuery>,
+) -> ApiResult<Json<Value>> {
+    let uid = user["id"].as_str().unwrap_or("");
+    let bot = bots::get(&state, uid, &bot_id)?;
+    let bot_mode = bot["mode"].as_str().unwrap_or("paper");
+    let ledger_key = match q.funding.as_deref().unwrap_or("active") {
+        "real" | "live" => "live",
+        "virtual" | "paper" => "paper",
+        _ => if bot_mode == "paper" { "paper" } else { "live" },
+    };
+    let st = &bot["state"][ledger_key];
+    let mut times = Vec::new();
+    let mut eq = Vec::new();
+    if let Some(arr) = st.get("equity").and_then(|v| v.as_array()) {
+        for p in arr {
+            let t = p.get("time").and_then(|v| v.as_i64()).or_else(|| {
+                p.get("date")
+                    .and_then(|v| v.as_str())
+                    .and_then(|d| chrono::NaiveDate::parse_from_str(d.get(..10).unwrap_or(d), "%Y-%m-%d").ok())
+                    .and_then(|nd| nd.and_hms_opt(0, 0, 0))
+                    .map(|dt| dt.and_utc().timestamp())
+            });
+            let val = p
+                .get("equity")
+                .or_else(|| p.get("value"))
+                .and_then(|v| v.as_f64())
+                .filter(|x| x.is_finite());
+            if let (Some(ts), Some(ev)) = (t, val) {
+                times.push(ts);
+                eq.push(ev);
+            }
+        }
+    }
+    let trades_norm: Vec<Value> = st
+        .get("trades")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|t| {
+                    let mut obj = t.as_object().cloned().unwrap_or_default();
+                    if !obj.contains_key("open") {
+                        let is_open = obj.get("exit_date").is_none_or(|v| v.is_null());
+                        obj.insert("open".to_string(), json!(is_open));
+                    }
+                    Value::Object(obj)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let ts = if times.len() >= 2 {
+        crate::quant::metrics::build_tearsheet(&times, &eq, None, Some(&trades_norm))
+    } else {
+        json!({
+            "metrics": {},
+            "monthly_returns": { "years": [], "best_month": null, "worst_month": null, "positive_months": 0, "total_months": 0 },
+            "top_drawdowns": [],
+            "rolling": { "window": 0, "series": [] },
+            "underwater": [],
+        })
+    };
+    Ok(Json(json!({
+        "bot_id": bot_id,
+        "funding": if ledger_key == "live" { "real" } else { "virtual" },
+        "points": times.len(),
+        "tearsheet": ts,
+    })))
 }
 
 async fn update_bot(

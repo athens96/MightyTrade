@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::market::models::Candle;
-use crate::quant::metrics::{drawdown_series, performance, trade_stats};
+use crate::quant::metrics::{benchmark_relative, build_tearsheet, drawdown_series, performance, trade_stats};
 use crate::quant::strategies::Strategy;
 
 #[derive(Debug, Clone)]
@@ -541,16 +541,25 @@ pub fn run_backtest(
     let trades_pub: Vec<Value> = trades.iter().map(|t| t.public()).collect();
 
     let mut metrics = performance(times, &equity);
+    let rel = benchmark_relative(times, &equity, &bench);
     let tstats = trade_stats(&trades_pub);
-    if let (Some(m), Some(ts)) = (metrics.as_object_mut(), tstats.as_object()) {
-        for (k, v) in ts {
-            m.insert(k.clone(), v.clone());
+    if let Some(m) = metrics.as_object_mut() {
+        if let Some(rm) = rel.as_object() {
+            for (k, v) in rm {
+                m.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(ts) = tstats.as_object() {
+            for (k, v) in ts {
+                m.insert(k.clone(), v.clone());
+            }
         }
         m.insert(
             "exposure_pct".to_string(),
             json!(in_market as f64 / equity.len() as f64 * 100.0),
         );
     }
+    let tearsheet = build_tearsheet(times, &equity, Some(&bench), Some(&trades_pub));
     let r4 = |x: f64| (x * 10000.0).round() / 10000.0;
     let eq_pts: Vec<Value> = times
         .iter()
@@ -571,5 +580,6 @@ pub fn run_backtest(
         "benchmark": performance(times, &bench),
         "trades": trades_pub,
         "warnings": warnings,
+        "tearsheet": tearsheet,
     }))
 }

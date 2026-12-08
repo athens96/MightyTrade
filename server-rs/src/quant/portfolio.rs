@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::errors::{ApiError, ApiResult};
 use crate::market::models::Market;
 use crate::quant::engine::{Bars, Costs};
-use crate::quant::metrics::{drawdown_series, performance};
+use crate::quant::metrics::{benchmark_relative, build_tearsheet, drawdown_series, performance};
 use crate::quant::strategies::{
     params_to_json, quant151::solve_linear, resolve_params, Param, ResolvedParams,
 };
@@ -1740,10 +1740,17 @@ pub fn run_portfolio_backtest(
     }
 
     let mut metrics = performance(seg_times, &equity);
+    let rel = benchmark_relative(seg_times, &equity, &bench);
     if let Some(m) = metrics.as_object_mut() {
+        if let Some(rm) = rel.as_object() {
+            for (k, v) in rm {
+                m.insert(k.clone(), v.clone());
+            }
+        }
         m.insert("rebalances".to_string(), json!(rebalances.len()));
         m.insert("trades".to_string(), json!(total_trades));
     }
+    let tearsheet = build_tearsheet(seg_times, &equity, Some(&bench), None);
     let dd = drawdown_series(&equity);
     let r4 = |x: f64| (x * 10000.0).round() / 10000.0;
     let eq_pts: Vec<Value> = seg_times
@@ -1773,6 +1780,7 @@ pub fn run_portfolio_backtest(
         "current_weights": Value::Object(cur_w_json),
         "period": { "start": seg_times[0], "end": seg_times[seg_times.len() - 1] },
         "warnings": warnings,
+        "tearsheet": tearsheet,
     }))
 }
 

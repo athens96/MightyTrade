@@ -3,11 +3,12 @@ import { Link } from 'react-router-dom'
 import { autotradeApi, PREFILL_KEY, type AutotradeOverview, type Bot, type BotCategory, type BotEvent, type BotFunding, type BotInput, type BotLedgerSnapshot, type BotMode, type Evaluation, type ExtractMode, type ExtractorMeta } from '../api/autotrade'
 import { ApiError } from '../api/client'
 import { marketApi, type MarketRegime } from '../api/market'
-import { quantApi, type PortfolioModelMeta, type StrategyMeta } from '../api/quant'
+import { quantApi, type PortfolioModelMeta, type StrategyMeta, type TearSheet } from '../api/quant'
 import { priceFormatter } from '../components/chart/format'
 import BotForm from '../components/autotrade/BotForm'
 import OverviewPanel from '../components/autotrade/OverviewPanel'
 import { FeatureGuideBox, StrategyGuideBox } from '../components/GuideBox'
+import TearSheetPanel from '../components/quant/TearSheetPanel'
 import UnlockBar from '../components/trading/UnlockBar'
 import { investingUrl } from '../lib/externalLinks'
 import { FEATURE_GUIDES } from '../lib/featureGuides'
@@ -235,6 +236,7 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
   const [error, setError] = useState('')
   const [ledgerTab, setLedgerTab] = useState<'real' | 'virtual' | 'split'>(() => (isRealMode(bot.mode) ? 'real' : 'virtual'))
   const [logFilter, setLogFilter] = useState<FundingFilter>('all')
+  const [botTearsheet, setBotTearsheet] = useState<{ funding: 'real' | 'virtual'; points: number; tearsheet: TearSheet } | null>(null)
   const isRebal = bot.kind === 'rebalance' || bot.kind === 'rotation'
   const isRot = bot.kind === 'rotation'
   const isScalp = bot.kind === 'scalp'
@@ -258,6 +260,22 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
     setLogFilter('all')
     loadEvents()
   }, [bot.id, bot.mode, loadEvents])
+
+  useEffect(() => {
+    const f: 'real' | 'virtual' = ledgerTab === 'split' ? (isRealMode(bot.mode) ? 'real' : 'virtual') : ledgerTab
+    let alive = true
+    autotradeApi
+      .tearsheet(bot.id, f)
+      .then((res) => {
+        if (alive) setBotTearsheet({ funding: res.funding, points: res.points, tearsheet: res.tearsheet })
+      })
+      .catch(() => {
+        if (alive) setBotTearsheet(null)
+      })
+    return () => {
+      alive = false
+    }
+  }, [bot.id, bot.mode, bot.updated_at, ledgerTab])
 
   const act = async (label: string, fn: () => Promise<{ bot?: Bot } | void>) => {
     setBusy(label)
@@ -821,6 +839,15 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
         const showRefreshBtn = bot.extractor !== 'custom_list' && (effExtMode === 'once' || effExtMode === 'daily')
         return (
           <>
+            {botTearsheet && botTearsheet.points >= 2 && (
+              <TearSheetPanel
+                tearsheet={botTearsheet.tearsheet}
+                title={`${bot.name} (${botTearsheet.funding === 'real' ? '실제 투자' : '가상 모의'})`}
+                subtitle={`${bot.market} · 기록 ${botTearsheet.points}일`}
+                compact
+              />
+            )}
+
             <div className="account-head" style={{ marginTop: 4 }}>
               <h4 style={{ margin: 0 }}>
                 {isVolBreakout
@@ -1244,6 +1271,15 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
                 <Sparkline points={virtualLedger.equity} bot={bot} funding="virtual" />
                 <LedgerRecordsSheet bot={bot} ledger={virtualLedger} funding="virtual" isRebal={isRebal} />
               </>
+            )}
+
+            {botTearsheet && botTearsheet.points >= 2 && (
+              <TearSheetPanel
+                tearsheet={botTearsheet.tearsheet}
+                title={`${bot.name} (${botTearsheet.funding === 'real' ? '실제 투자' : '가상 모의'})`}
+                subtitle={`${bot.market} · 기록 ${botTearsheet.points}일`}
+                compact
+              />
             )}
 
             <div className="account-head" style={{ marginTop: 4 }}>
