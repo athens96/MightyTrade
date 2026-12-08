@@ -201,7 +201,7 @@ pub fn run_arena(
                 costs,
                 start,
                 true,
-                risk,
+                risk.clone(),
                 reg,
                 mt,
             ) {

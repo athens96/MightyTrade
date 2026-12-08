@@ -157,16 +157,41 @@ impl Default for Costs {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RoiStep {
+    pub minutes: u64,
+    pub target_pct: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RiskRules {
     pub stop_loss_pct: f64,
     pub take_profit_pct: f64,
     pub trailing_stop_pct: f64,
+    #[serde(default)]
+    pub roi_table: Vec<RoiStep>,
 }
 
 impl RiskRules {
     pub fn enabled(&self) -> bool {
-        self.stop_loss_pct > 0.0 || self.take_profit_pct > 0.0 || self.trailing_stop_pct > 0.0
+        self.stop_loss_pct > 0.0
+            || self.take_profit_pct > 0.0
+            || self.trailing_stop_pct > 0.0
+            || !self.roi_table.is_empty()
+    }
+
+    /// Freqtrade-style Minimal ROI: given elapsed minutes since entry, returns the active target profit %
+    /// from the step with the largest `minutes <= elapsed_minutes`.
+    pub fn roi_target_pct(&self, elapsed_minutes: u64) -> Option<f64> {
+        let mut active: Option<f64> = None;
+        for step in &self.roi_table {
+            if step.minutes <= elapsed_minutes {
+                active = Some(step.target_pct);
+            } else {
+                break;
+            }
+        }
+        active
     }
 
     pub fn from_value(raw: Option<&Value>) -> Result<Self, String> {
@@ -187,10 +212,42 @@ impl RiskRules {
             }
             Ok((v * 10000.0).round() / 10000.0)
         };
+        let mut roi_table = Vec::new();
+        if let Some(arr) = obj.get("roi_table").and_then(|v| v.as_array()) {
+            if arr.len() > 10 {
+                return Err("roi_table supports at most 10 steps".to_string());
+            }
+            for item in arr {
+                let Some(so) = item.as_object() else {
+                    return Err("each roi_table item must be an object".to_string());
+                };
+                let mins = so
+                    .get("minutes")
+                    .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|x| x.max(0.0) as u64)))
+                    .ok_or_else(|| "roi_table.minutes must be a non-negative integer".to_string())?;
+                if mins > 432_000 {
+                    return Err("roi_table.minutes must be <= 432000".to_string());
+                }
+                let pct = so
+                    .get("target_pct")
+                    .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .ok_or_else(|| "roi_table.target_pct must be a number".to_string())?;
+                if !pct.is_finite() || !(-50.0..=200.0).contains(&pct) {
+                    return Err("roi_table.target_pct must be between -50 and 200".to_string());
+                }
+                roi_table.push(RoiStep {
+                    minutes: mins,
+                    target_pct: (pct * 10000.0).round() / 10000.0,
+                });
+            }
+            roi_table.sort_by_key(|s| s.minutes);
+            roi_table.dedup_by(|a, b| a.minutes == b.minutes);
+        }
         Ok(Self {
             stop_loss_pct: parse_k("stop_loss_pct")?,
             take_profit_pct: parse_k("take_profit_pct")?,
             trailing_stop_pct: parse_k("trailing_stop_pct")?,
+            roi_table,
         })
     }
 
@@ -199,6 +256,7 @@ impl RiskRules {
             "stop_loss_pct": self.stop_loss_pct,
             "take_profit_pct": self.take_profit_pct,
             "trailing_stop_pct": self.trailing_stop_pct,
+            "roi_table": self.roi_table,
         })
     }
 }
@@ -412,6 +470,40 @@ pub fn run_backtest(
                         pos = Position::flat();
                         peak_price = 0.0;
                         exited_by_risk = true;
+                    }
+                }
+            }
+            if !exited_by_risk && !risk.roi_table.is_empty() {
+                let entry_ts = trades.last().map(|t| t.entry_time).unwrap_or(bars.time[j]);
+                let elapsed_mins = ((bars.time[j] - entry_ts).max(0) / 60) as u64;
+                if let Some(roi_pct) = risk.roi_target_pct(elapsed_mins) {
+                    let roi_level = entry * (1.0 + roi_pct / 100.0);
+                    if bars.high[j] >= roi_level {
+                        let o = Order::limit(
+                            "sell",
+                            roi_level,
+                            None,
+                            format!("시간별 목표 익절 (ROI {elapsed_mins}분 · {roi_pct:+.1}%)"),
+                        );
+                        if let Some(px) = fill_price(&o, j) {
+                            let val = pos.qty * px;
+                            let fee = val * comm;
+                            let tax = val * tax_rate;
+                            cash += val - fee - tax;
+                            if let Some(t) = trades.last_mut() {
+                                t.exit_time = Some(bars.time[j]);
+                                t.exit_price = Some(px);
+                                t.exit_reason = o.reason;
+                                t.open = false;
+                                let pnl = val - fee - tax - t.cost_basis;
+                                t.pnl = Some(pnl);
+                                t.return_pct = Some(pnl / t.cost_basis * 100.0);
+                                t.bars = j - t.entry_index;
+                            }
+                            pos = Position::flat();
+                            peak_price = 0.0;
+                            exited_by_risk = true;
+                        }
                     }
                 }
             }

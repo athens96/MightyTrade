@@ -389,7 +389,7 @@ async fn backtest(
         s.costs,
         start,
         true,
-        s.risk,
+        s.risk.clone(),
         regimes.as_deref(),
         mt_mode,
     )
@@ -1224,13 +1224,14 @@ async fn arena_route(
 
     let sort_c = sort_by.clone();
     let mt_c = mt_mode.clone();
+    let risk_c = risk.clone();
     let res = tokio::task::spawn_blocking(move || {
         arena::run_arena(
             &tf_data,
             &specs,
             capital,
             costs,
-            risk,
+            risk_c,
             daily_regimes.as_deref(),
             &mt_c,
             &sort_c,

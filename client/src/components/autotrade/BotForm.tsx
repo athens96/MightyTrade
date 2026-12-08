@@ -13,9 +13,10 @@ import {
 } from '../../api/autotrade'
 import { brokerApi, type KiwoomConditionItem } from '../../api/broker'
 import { marketApi } from '../../api/market'
-import { quantApi, type MarketTimingMode, type PortfolioAsset, type PortfolioModelMeta, type PortfolioRole, type RebalanceMode, type ScreenerPresetMeta, type ScreenerUniverseMeta, type StrategyMeta } from '../../api/quant'
+import { quantApi, type MarketTimingMode, type PortfolioAsset, type PortfolioModelMeta, type PortfolioRole, type RebalanceMode, type RoiStep, type ScreenerPresetMeta, type ScreenerUniverseMeta, type StrategyMeta } from '../../api/quant'
 import type { Market, WatchItem } from '../../api/types'
 import { priceFormatter } from '../chart/format'
+import { formatMinutesKorean, normalizeRoiSteps, ROI_PRESETS } from '../../lib/botProtections'
 import { getParamHint } from '../../lib/paramHints'
 import { StrategyGuideBox } from '../GuideBox'
 
@@ -87,11 +88,19 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
   const [stopLossPct, setStopLossPct] = useState(initial?.risk?.stop_loss_pct ?? bot?.risk?.stop_loss_pct ?? 0)
   const [takeProfitPct, setTakeProfitPct] = useState(initial?.risk?.take_profit_pct ?? bot?.risk?.take_profit_pct ?? 0)
   const [trailingStopPct, setTrailingStopPct] = useState(initial?.risk?.trailing_stop_pct ?? bot?.risk?.trailing_stop_pct ?? 0)
+  const [roiTable, setRoiTable] = useState<RoiStep[]>(initial?.risk?.roi_table ?? bot?.risk?.roi_table ?? [])
   const [maxDdPct, setMaxDdPct] = useState(initial?.guard?.max_drawdown_pct ?? bot?.guard?.max_drawdown_pct ?? 0)
   const [maxLossStreak, setMaxLossStreak] = useState(initial?.guard?.max_consecutive_losses ?? bot?.guard?.max_consecutive_losses ?? 0)
   const [cooldownDays, setCooldownDays] = useState(initial?.guard?.cooldown_days ?? bot?.guard?.cooldown_days ?? 0)
   const [dailyLossPct, setDailyLossPct] = useState(initial?.guard?.daily_loss_limit_pct ?? bot?.guard?.daily_loss_limit_pct ?? 0)
   const [avoidEarningsDays, setAvoidEarningsDays] = useState(initial?.guard?.avoid_earnings_days ?? bot?.guard?.avoid_earnings_days ?? 0)
+  const [slWindowHours, setSlWindowHours] = useState(initial?.guard?.stoploss_window_hours ?? bot?.guard?.stoploss_window_hours ?? 0)
+  const [slLimitCount, setSlLimitCount] = useState(initial?.guard?.stoploss_limit_count ?? bot?.guard?.stoploss_limit_count ?? 0)
+  const [slLockHours, setSlLockHours] = useState(initial?.guard?.stoploss_lock_hours ?? bot?.guard?.stoploss_lock_hours ?? 0)
+  const [symCooldownHours, setSymCooldownHours] = useState(initial?.guard?.symbol_cooldown_hours ?? bot?.guard?.symbol_cooldown_hours ?? 0)
+  const [lpMinTrades, setLpMinTrades] = useState(initial?.guard?.low_profit_min_trades ?? bot?.guard?.low_profit_min_trades ?? 0)
+  const [lpMinPct, setLpMinPct] = useState(initial?.guard?.low_profit_min_pct ?? bot?.guard?.low_profit_min_pct ?? 0)
+  const [lpLockHours, setLpLockHours] = useState(initial?.guard?.low_profit_lock_hours ?? bot?.guard?.low_profit_lock_hours ?? 0)
   const [mtMode, setMtMode] = useState<MarketTimingMode>(initial?.market_timing?.mode ?? bot?.market_timing?.mode ?? 'off')
   const [mtBench, setMtBench] = useState(initial?.market_timing?.benchmark ?? bot?.market_timing?.benchmark ?? '')
   const [rotPresets, setRotPresets] = useState<ScreenerPresetMeta[]>([])
@@ -303,7 +312,15 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
       cooldown_days: cooldownDays || 0,
       daily_loss_limit_pct: dailyLossPct || 0,
       avoid_earnings_days: avoidEarningsDays || 0,
+      stoploss_window_hours: slWindowHours || 0,
+      stoploss_limit_count: slLimitCount || 0,
+      stoploss_lock_hours: slLockHours || 0,
+      symbol_cooldown_hours: symCooldownHours || 0,
+      low_profit_min_trades: lpMinTrades || 0,
+      low_profit_min_pct: lpMinPct || 0,
+      low_profit_lock_hours: lpLockHours || 0,
     }
+    const cleanRoi = normalizeRoiSteps(roiTable)
     try {
       if (isScalp) {
         await onSubmit({
@@ -378,6 +395,7 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
             stop_loss_pct: stopLossPct || 0,
             take_profit_pct: takeProfitPct || 0,
             trailing_stop_pct: trailingStopPct || 0,
+            roi_table: cleanRoi,
           },
           guard,
           market_timing: {
@@ -418,6 +436,7 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
             stop_loss_pct: stopLossPct || 0,
             take_profit_pct: takeProfitPct || 0,
             trailing_stop_pct: trailingStopPct || 0,
+            roi_table: cleanRoi,
           },
           guard,
           capital,
@@ -473,6 +492,7 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
             stop_loss_pct: stopLossPct || 0,
             take_profit_pct: takeProfitPct || 0,
             trailing_stop_pct: trailingStopPct || 0,
+            roi_table: cleanRoi,
           },
           guard,
           market_timing: {
@@ -1426,6 +1446,77 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
                        onChange={(e) => setTrailingStopPct(Math.max(0, Number(e.target.value)))} />
               </label>
             </div>
+            <div style={{ marginTop: 10 }}>
+              <div className="account-head" style={{ gap: 6, flexWrap: 'wrap', marginBottom: 4 }}>
+                <span className="small" title="진입 후 시간이 지날수록 목표 익절률을 단계적으로 낮춰 자금 회전율을 높이는 Freqtrade 방식 익절 곡선입니다">
+                  <b>⏱️ 시간별 목표 익절 곡선 (Minimal ROI)</b>
+                </span>
+                <div className="tabs">
+                  {ROI_PRESETS.map((pr) => (
+                    <button
+                      key={pr.id}
+                      type="button"
+                      className="small"
+                      title={pr.description}
+                      onClick={() => setRoiTable(pr.steps.map((s) => ({ ...s })))}
+                    >
+                      {pr.label}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="small"
+                    disabled={roiTable.length >= 10}
+                    onClick={() => {
+                      const nextMin = roiTable.length ? roiTable[roiTable.length - 1].minutes + 60 : 0
+                      setRoiTable([...roiTable, { minutes: nextMin, target_pct: 1.0 }])
+                    }}
+                  >
+                    + 단계 추가
+                  </button>
+                </div>
+              </div>
+              {roiTable.length > 0 && (
+                <div className="asset-editor">
+                  {roiTable.map((st, idx) => (
+                    <div key={idx} className="asset-row">
+                      <span className="muted small" style={{ minWidth: 72 }}>{formatMinutesKorean(st.minutes)}</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={432000}
+                        step={30}
+                        value={st.minutes}
+                        title="매수 진입 후 경과 시간(분 단위, 예: 120 = 2시간, 1440 = 1일)"
+                        onChange={(e) =>
+                          setRoiTable(roiTable.map((x, i) => (i === idx ? { ...x, minutes: Math.max(0, Math.floor(Number(e.target.value))) } : x)))
+                        }
+                      />
+                      <span className="small muted">분 →</span>
+                      <input
+                        type="number"
+                        min={-50}
+                        max={200}
+                        step={0.1}
+                        value={st.target_pct}
+                        title="해당 경과 시간 이후 도달하면 즉시 익절할 목표 수익률(%)"
+                        onChange={(e) =>
+                          setRoiTable(roiTable.map((x, i) => (i === idx ? { ...x, target_pct: Number(e.target.value) } : x)))
+                        }
+                      />
+                      <span className="small muted">%</span>
+                      <button
+                        type="button"
+                        className="link danger-link"
+                        onClick={() => setRoiTable(roiTable.filter((_, i) => i !== idx))}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </fieldset>
         )}
 
@@ -1496,6 +1587,48 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
               <input type="number" min={0} max={14} step={1} value={avoidEarningsDays}
                      title="실적발표일 전후 이 일수(예: 2~3일) 동안은 신규 매수를 자동으로 피합니다 (0이면 사용 안 함)"
                      onChange={(e) => setAvoidEarningsDays(Math.max(0, Math.min(14, Math.floor(Number(e.target.value)))))} />
+            </label>
+            <label title="단기 시간창(예: 24시간) 내 일정 횟수 이상 손실이 몰리면 봇 전체를 임시 휴식시킵니다 (0이면 끔)">
+              <span>단기 손절 감시창 (시간)</span>
+              <input type="number" min={0} max={168} step={1} value={slWindowHours}
+                     title="최근 몇 시간 동안의 손실 횟수를 감시할지 정합니다 (예: 24)"
+                     onChange={(e) => setSlWindowHours(Math.max(0, Math.min(168, Math.floor(Number(e.target.value)))))} />
+            </label>
+            <label title="위 단기 감시창 안에 이 횟수 이상 손실이 나면 봇을 잠시 쉬게 합니다">
+              <span>단기 손절 한도 (회)</span>
+              <input type="number" min={0} max={20} step={1} value={slLimitCount}
+                     title="감시창 내 허용 손실 횟수 (예: 3)"
+                     onChange={(e) => setSlLimitCount(Math.max(0, Math.min(20, Math.floor(Number(e.target.value)))))} />
+            </label>
+            <label title="단기 손절 한도에 걸렸을 때 몇 시간 동안 신규 매수를 쉴지 정합니다">
+              <span>단기 휴식 시간 (시간)</span>
+              <input type="number" min={0} max={168} step={1} value={slLockHours}
+                     title="단기 손절 보호 발동 시 휴식 시간 (예: 12)"
+                     onChange={(e) => setSlLockHours(Math.max(0, Math.min(168, Math.floor(Number(e.target.value)))))} />
+            </label>
+            <label title="특정 종목에서 손절이 나면 그 종목만 일정 시간 동안 재매수하지 않습니다 (멀티봇의 다른 종목은 계속 매매)">
+              <span>종목별 손절 쿨다운 (시간)</span>
+              <input type="number" min={0} max={168} step={1} value={symCooldownHours}
+                     title="손절한 바로 그 종목에 몇 시간 동안 재진입을 막을지 정합니다 (예: 6)"
+                     onChange={(e) => setSymCooldownHours(Math.max(0, Math.min(168, Math.floor(Number(e.target.value)))))} />
+            </label>
+            <label title="최근 N회 청산 매매의 평균 수익률이 기준(%) 미만이면 장세가 맞지 않는다고 판단해 자동 휴식합니다 (0이면 끔)">
+              <span>저수익 감시 매매수 (회)</span>
+              <input type="number" min={0} max={50} step={1} value={lpMinTrades}
+                     title="저수익 여부를 판단할 최소 최근 매매 횟수 (예: 4)"
+                     onChange={(e) => setLpMinTrades(Math.max(0, Math.min(50, Math.floor(Number(e.target.value)))))} />
+            </label>
+            <label title="최근 매매 평균 수익률이 이 값(%)보다 낮으면 저수익 휴식 보호막이 발동합니다">
+              <span>저수익 기준 수익률 (%)</span>
+              <input type="number" min={-50} max={50} step={0.5} value={lpMinPct}
+                     title="예: -1.5 입력 시 최근 평균 수익률이 -1.5% 미만이면 휴식"
+                     onChange={(e) => setLpMinPct(Number(e.target.value))} />
+            </label>
+            <label title="저수익 보호막이 발동했을 때 몇 시간 동안 신규 진입을 쉴지 정합니다">
+              <span>저수익 휴식 시간 (시간)</span>
+              <input type="number" min={0} max={168} step={1} value={lpLockHours}
+                     title="저수익 보호 발동 시 휴식 시간 (예: 24)"
+                     onChange={(e) => setLpLockHours(Math.max(0, Math.min(168, Math.floor(Number(e.target.value)))))} />
             </label>
           </div>
         </fieldset>

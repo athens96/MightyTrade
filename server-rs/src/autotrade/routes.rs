@@ -11,7 +11,8 @@ use serde_json::{json, Value};
 use crate::auth::extractors::AuthUser;
 use crate::auth::otp;
 use crate::autotrade::{
-    analytics, bots, executor, extractors, multi_daytrade, protections, scalp, scheduler, semi, webhook,
+    analytics, bots, executor, extractors, multi_daytrade, protections, scalp, scheduler, semi,
+    telegram, webhook,
 };
 use crate::errors::{ApiError, ApiResult};
 use crate::market::models::Market;
@@ -41,6 +42,7 @@ pub fn router() -> Router<AppState> {
         .route("/bots/{bot_id}/webhook-secret", post(manage_webhook_secret))
         .route("/bots/{bot_id}/reset", post(reset_bot))
         .route("/webhook/{bot_id}", post(inbound_webhook))
+        .route("/telegram/webhook/{user_id}", post(inbound_telegram_webhook))
 }
 
 fn fresh_user(state: &AppState, fallback: &Value) -> Value {
@@ -652,4 +654,18 @@ async fn reset_bot(
     bots::log(&state, &bot, "config", "모의 기록 초기화", "info", None).await;
     let saved = bots::save(&state, &mut bot);
     Ok(Json(json!({ "bot": bots::public(&saved) })))
+}
+
+async fn inbound_telegram_webhook(
+    State(state): State<AppState>,
+    Path(user_id): Path<String>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> ApiResult<Json<Value>> {
+    let secret = headers
+        .get("x-telegram-bot-api-secret-token")
+        .and_then(|v| v.to_str().ok());
+    let payload = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let res = telegram::handle_webhook(&state, &user_id, secret, &payload).await?;
+    Ok(Json(res))
 }

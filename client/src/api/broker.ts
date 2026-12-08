@@ -64,6 +64,9 @@ export interface NotificationSettingsView {
   telegram_configured: boolean
   telegram_bot_token_masked: string | null
   telegram_chat_id: string
+  telegram_remote_enabled?: boolean
+  telegram_webhook_secret?: string | null
+  telegram_webhook_path?: string | null
   discord_configured: boolean
   discord_webhook_masked: string | null
   slack_configured: boolean
@@ -77,6 +80,8 @@ export interface NotificationSaveInput {
   paper_notify: boolean
   telegram_bot_token?: string
   telegram_chat_id?: string
+  telegram_remote_enabled?: boolean
+  rotate_telegram_secret?: boolean
   discord_webhook_url?: string
   slack_webhook_url?: string
   events: NotificationEvents

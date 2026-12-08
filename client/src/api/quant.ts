@@ -157,10 +157,16 @@ export interface EquityPoint {
 
 export type Period = '1y' | '3y' | '5y' | '10y' | 'max'
 
+export interface RoiStep {
+  minutes: number
+  target_pct: number
+}
+
 export interface RiskRules {
   stop_loss_pct?: number
   take_profit_pct?: number
   trailing_stop_pct?: number
+  roi_table?: RoiStep[]
 }
 
 export type MarketTimingMode = 'off' | 'block_buy' | 'half_size' | 'exit_all'

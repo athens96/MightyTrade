@@ -13,6 +13,7 @@ import { FeatureGuideBox } from '../components/GuideBox'
 import KiwoomGuideModal from '../components/settings/KiwoomGuideModal'
 import NotificationGuideModal from '../components/settings/NotificationGuideModal'
 import TossGuideModal from '../components/settings/TossGuideModal'
+import { TELEGRAM_REMOTE_COMMANDS } from '../lib/botProtections'
 import { FEATURE_GUIDES } from '../lib/featureGuides'
 import {
   KIWOOM_QUICK_CARDS,
@@ -67,6 +68,8 @@ export default function SettingsPage() {
   const [nPaper, setNPaper] = useState(false)
   const [tgToken, setTgToken] = useState('')
   const [tgChatId, setTgChatId] = useState('')
+  const [tgRemoteEnabled, setTgRemoteEnabled] = useState(false)
+  const [tgCopied, setTgCopied] = useState('')
   const [discordUrl, setDiscordUrl] = useState('')
   const [slackUrl, setSlackUrl] = useState('')
   const [events, setEvents] = useState<NotificationEvents>(DEFAULT_EVENTS)
@@ -190,6 +193,7 @@ export default function SettingsPage() {
     setNEnabled(v.enabled)
     setNPaper(v.paper_notify)
     setTgChatId(v.telegram_chat_id)
+    setTgRemoteEnabled(Boolean(v.telegram_remote_enabled))
     setEvents(v.events)
     setTgToken('')
     setDiscordUrl('')
@@ -888,6 +892,7 @@ export default function SettingsPage() {
                 paper_notify: nPaper,
                 telegram_bot_token: tgToken.trim() ? tgToken.trim() : '__KEEP__',
                 telegram_chat_id: tgChatId.trim(),
+                telegram_remote_enabled: tgRemoteEnabled,
                 discord_webhook_url: discordUrl.trim() ? discordUrl.trim() : '__KEEP__',
                 slack_webhook_url: slackUrl.trim() ? slackUrl.trim() : '__KEEP__',
                 events,
@@ -961,6 +966,53 @@ export default function SettingsPage() {
               title="알림을 받을 내 텔레그램 Chat ID를 입력하세요"
               spellCheck={false}
             />
+          </div>
+
+          <div className="panel" style={{ margin: '10px 0', background: 'rgba(13,17,23,.55)' }}>
+            <label className="check" title="켜면 위에서 등록한 본인 Chat ID에서만 /status, /profit, /pause, /stop_all, /approve <OTP> 원격 명령을 실행할 수 있습니다">
+              <input
+                type="checkbox"
+                checked={tgRemoteEnabled}
+                onChange={(e) => setTgRemoteEnabled(e.target.checked)}
+              />
+              <span><b>🤖 텔레그램 양방향 원격 제어 사용</b> (등록된 본인 Chat ID 전용 · 승인 시 OTP 필수)</span>
+            </label>
+            {tgRemoteEnabled && notify?.telegram_webhook_path && notify.telegram_webhook_secret && (
+              <div style={{ marginTop: 8 }}>
+                <p className="small muted" style={{ margin: '0 0 6px', wordBreak: 'break-all' }}>
+                  <b>웹훅 수신 URL:</b> <code>{`${window.location.origin}${notify.telegram_webhook_path}`}</code>{' '}
+                  <button
+                    type="button"
+                    className="small"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(`${window.location.origin}${notify.telegram_webhook_path}`)
+                      setTgCopied('url')
+                    }}
+                  >
+                    {tgCopied === 'url' ? '복사됨 ✓' : 'URL 복사'}
+                  </button>
+                </p>
+                <p className="small muted" style={{ margin: '0 0 8px', wordBreak: 'break-all' }}>
+                  <b>Secret Token 헤더 (<code>X-Telegram-Bot-Api-Secret-Token</code>):</b>{' '}
+                  <code>{notify.telegram_webhook_secret}</code>{' '}
+                  <button
+                    type="button"
+                    className="small"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(notify.telegram_webhook_secret ?? '')
+                      setTgCopied('sec')
+                    }}
+                  >
+                    {tgCopied === 'sec' ? '복사됨 ✓' : '토큰 복사'}
+                  </button>
+                </p>
+                <ul className="small muted" style={{ margin: 0, paddingLeft: 18 }}>
+                  {TELEGRAM_REMOTE_COMMANDS.map((c) => (
+                    <li key={c.cmd}><code>{c.cmd}</code> — {c.desc}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </div>
 
           <div className="ng-field">

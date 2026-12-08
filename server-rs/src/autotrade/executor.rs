@@ -426,7 +426,7 @@ fn bot_risk(bot: &Value) -> RiskRules {
     RiskRules::from_value(bot.get("risk")).unwrap_or_default()
 }
 
-fn risk_levels(risk: RiskRules, entry_price: f64, peak_price: f64) -> (Option<f64>, String, Option<f64>) {
+fn risk_levels(risk: &RiskRules, entry_price: f64, peak_price: f64) -> (Option<f64>, String, Option<f64>) {
     let mut eff_stop: Option<f64> = None;
     let mut stop_reason = String::new();
     if risk.stop_loss_pct > 0.0 {
@@ -551,7 +551,7 @@ async fn settle_paper_risk_on_bar(
         .get("peak_price")
         .and_then(|v| v.as_f64())
         .unwrap_or(ep);
-    let (eff_stop, stop_reason, tp_level) = risk_levels(risk, ep, peak);
+    let (eff_stop, stop_reason, tp_level) = risk_levels(&risk, ep, peak);
     if let Some(es) = eff_stop {
         if bar.low <= es {
             let fill = bar.open.min(es);
@@ -690,7 +690,12 @@ pub async fn run_paper(state: &AppState, bot: &mut Value, today: &str) -> ApiRes
             .get("peak_price")
             .and_then(|v| v.as_f64())
             .unwrap_or(ep);
-        let (eff_stop, stop_reason, tp_level) = risk_levels(risk, ep, peak);
+        let (eff_stop, stop_reason, tp_level) = risk_levels(&risk, ep, peak);
+        let entry_date = bot["state"]["paper"]["position"]
+            .get("entry_date")
+            .and_then(|v| v.as_str());
+        let elapsed_min = protections::elapsed_minutes_since(entry_date, Utc::now());
+        let roi_reason = protections::check_minimal_roi(&risk, ep, today_bar.open, elapsed_min);
         if eff_stop.is_some_and(|es| today_bar.open <= es) {
             paper_sell(&mut bot["state"]["paper"], today_bar.open, c, today, &stop_reason);
             bots::log(state, bot, "fill", &format!("[모의/보호막] {stop_reason} 시가 매도 @ {:.2}", today_bar.open), "info", None).await;
@@ -698,6 +703,9 @@ pub async fn run_paper(state: &AppState, bot: &mut Value, today: &str) -> ApiRes
             let reason = format!("공통 익절 (+{}%)", protections::fmt_g(risk.take_profit_pct));
             paper_sell(&mut bot["state"]["paper"], today_bar.open, c, today, &reason);
             bots::log(state, bot, "fill", &format!("[모의/보호막] {reason} 시가 매도 @ {:.2}", today_bar.open), "info", None).await;
+        } else if let Some(reason) = roi_reason {
+            paper_sell(&mut bot["state"]["paper"], today_bar.open, c, today, &reason);
+            bots::log(state, bot, "fill", &format!("[모의/ROI] {reason} 시가 매도 @ {:.2}", today_bar.open), "info", None).await;
         }
     }
 
@@ -1308,7 +1316,7 @@ pub async fn sync_live_protection(
         .max(current);
     bot["state"]["live"]["peak_price"] = json!(peak);
 
-    let (eff_stop, stop_reason, tp_level) = risk_levels(risk, ep, peak);
+    let (eff_stop, stop_reason, tp_level) = risk_levels(&risk, ep, peak);
     let fetch_sellable = || async {
         let mut sq = HashMap::new();
         sq.insert("symbol".to_string(), sym.clone());

@@ -12,6 +12,7 @@ pub mod routes;
 pub mod scalp;
 pub mod scheduler;
 pub mod semi;
+pub mod telegram;
 pub mod webhook;
 
 use sha2::{Digest, Sha256};

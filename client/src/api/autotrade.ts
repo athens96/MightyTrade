@@ -151,6 +151,13 @@ export interface GuardRules {
   cooldown_days?: number
   daily_loss_limit_pct?: number
   avoid_earnings_days?: number
+  stoploss_window_hours?: number
+  stoploss_limit_count?: number
+  stoploss_lock_hours?: number
+  symbol_cooldown_hours?: number
+  low_profit_min_trades?: number
+  low_profit_min_pct?: number
+  low_profit_lock_hours?: number
 }
 
 export interface BotLedgerSnapshot {

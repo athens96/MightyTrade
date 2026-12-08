@@ -65,6 +65,8 @@ pub struct NotificationConfig {
     pub paper_notify: bool,
     pub telegram_bot_token: Option<String>,
     pub telegram_chat_id: String,
+    pub telegram_remote_enabled: bool,
+    pub telegram_webhook_secret: Option<String>,
     pub discord_webhook_url: Option<String>,
     pub slack_webhook_url: Option<String>,
     pub events: HashMap<String, bool>,
@@ -509,6 +511,29 @@ pub fn save_notifications(state: &AppState, user_id: &str, body: &Value) -> ApiR
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
         });
+    let telegram_remote_enabled = body_obj
+        .and_then(|o| o.get("telegram_remote_enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| {
+            prev.get("telegram_remote_enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        });
+    let rotate_tg_secret = body_obj
+        .and_then(|o| o.get("rotate_telegram_secret"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let existing_tg_secret = prev
+        .get("telegram_webhook_secret_enc")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let tg_secret_enc = if rotate_tg_secret || (telegram_remote_enabled && existing_tg_secret.is_none()) {
+        let raw_sec = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        Some(state.crypto.encrypt(&raw_sec[..32]))
+    } else {
+        existing_tg_secret
+    };
 
     let notif = json!({
         "enabled": enabled,
@@ -516,6 +541,8 @@ pub fn save_notifications(state: &AppState, user_id: &str, body: &Value) -> ApiR
         "telegram_bot_token_enc": tg_enc,
         "telegram_bot_token_masked": tg_masked,
         "telegram_chat_id": chat_id,
+        "telegram_remote_enabled": telegram_remote_enabled,
+        "telegram_webhook_secret_enc": tg_secret_enc,
         "discord_webhook_enc": dc_enc,
         "discord_webhook_url_masked": dc_masked,
         "slack_webhook_enc": sl_enc,
@@ -565,6 +592,11 @@ pub fn get_notifications(state: &AppState, user_id: &str) -> Option<Notification
         events.insert(k.to_string(), v);
     }
 
+    let tg_webhook_secret = n
+        .get("telegram_webhook_secret_enc")
+        .and_then(|v| v.as_str())
+        .and_then(|s| state.crypto.decrypt(s).ok());
+
     Some(NotificationConfig {
         enabled: n.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
         paper_notify: n
@@ -573,6 +605,11 @@ pub fn get_notifications(state: &AppState, user_id: &str) -> Option<Notification
             .unwrap_or(false),
         telegram_bot_token: tg,
         telegram_chat_id: chat_id,
+        telegram_remote_enabled: n
+            .get("telegram_remote_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        telegram_webhook_secret: tg_webhook_secret,
         discord_webhook_url: dc,
         slack_webhook_url: sl,
         events,
@@ -628,6 +665,11 @@ pub fn public_notifications_view(state: &AppState, user_id: &str) -> Value {
         }
     }
 
+    let tg_remote_secret = n
+        .get("telegram_webhook_secret_enc")
+        .and_then(|v| v.as_str())
+        .and_then(|s| state.crypto.decrypt(s).ok());
+
     json!({
         "configured": tg_ok || dc_ok || sl_ok,
         "enabled": n.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
@@ -635,6 +677,9 @@ pub fn public_notifications_view(state: &AppState, user_id: &str) -> Value {
         "telegram_configured": tg_ok,
         "telegram_bot_token_masked": n.get("telegram_bot_token_masked").cloned().unwrap_or(Value::Null),
         "telegram_chat_id": n.get("telegram_chat_id").and_then(|v| v.as_str()).unwrap_or(""),
+        "telegram_remote_enabled": n.get("telegram_remote_enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+        "telegram_webhook_secret": tg_remote_secret,
+        "telegram_webhook_path": format!("/api/autotrade/telegram/webhook/{user_id}"),
         "discord_configured": dc_ok,
         "discord_webhook_masked": n.get("discord_webhook_url_masked").cloned().unwrap_or(Value::Null),
         "slack_configured": sl_ok,
@@ -652,6 +697,9 @@ fn empty_notifications_view() -> Value {
         "telegram_configured": false,
         "telegram_bot_token_masked": Value::Null,
         "telegram_chat_id": "",
+        "telegram_remote_enabled": false,
+        "telegram_webhook_secret": Value::Null,
+        "telegram_webhook_path": Value::Null,
         "discord_configured": false,
         "discord_webhook_masked": Value::Null,
         "slack_configured": false,

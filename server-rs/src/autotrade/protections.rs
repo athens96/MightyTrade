@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use crate::autotrade::{bots, executor};
 use crate::errors::{ApiError, ApiResult};
 use crate::market::models::{Candle, Interval, Market};
+use crate::quant::engine::RiskRules;
 use crate::state::AppState;
 use crate::users::repository::now_iso;
 
@@ -16,6 +17,13 @@ pub fn default_guard() -> Value {
         "cooldown_days": 0,
         "daily_loss_limit_pct": 0.0,
         "avoid_earnings_days": 0,
+        "stoploss_window_hours": 0,
+        "stoploss_limit_count": 0,
+        "stoploss_lock_hours": 0,
+        "symbol_cooldown_hours": 0,
+        "low_profit_min_trades": 0,
+        "low_profit_min_pct": 0.0,
+        "low_profit_lock_hours": 0,
     })
 }
 
@@ -38,6 +46,13 @@ pub fn validate_guard(raw: Option<&Value>) -> ApiResult<Value> {
     let cooldown = parse_num_or_zero(obj.get("cooldown_days"))? as i64;
     let daily = parse_num_or_zero(obj.get("daily_loss_limit_pct"))?;
     let avoid_earnings = parse_num_or_zero(obj.get("avoid_earnings_days"))? as i64;
+    let sl_win_h = parse_num_or_zero(obj.get("stoploss_window_hours"))? as i64;
+    let sl_lim_cnt = parse_num_or_zero(obj.get("stoploss_limit_count"))? as i64;
+    let sl_lock_h = parse_num_or_zero(obj.get("stoploss_lock_hours"))? as i64;
+    let sym_cd_h = parse_num_or_zero(obj.get("symbol_cooldown_hours"))? as i64;
+    let lp_min_tr = parse_num_or_zero(obj.get("low_profit_min_trades"))? as i64;
+    let lp_min_pct = parse_num_or_zero(obj.get("low_profit_min_pct"))?;
+    let lp_lock_h = parse_num_or_zero(obj.get("low_profit_lock_hours"))? as i64;
 
     if !(0.0..=80.0).contains(&mdd) {
         return Err(ApiError::bad_request(
@@ -69,12 +84,32 @@ pub fn validate_guard(raw: Option<&Value>) -> ApiResult<Value> {
             "실적발표일 전후 회피 일수는 0 ~ 14일 범위여야 합니다",
         ));
     }
+    if !(0..=168).contains(&sl_win_h)
+        || !(0..=20).contains(&sl_lim_cnt)
+        || !(0..=168).contains(&sl_lock_h)
+        || !(0..=168).contains(&sym_cd_h)
+        || !(0..=50).contains(&lp_min_tr)
+        || !(-50.0..=50.0).contains(&lp_min_pct)
+        || !(0..=168).contains(&lp_lock_h)
+    {
+        return Err(ApiError::bad_request(
+            "invalid_guard",
+            "다층 보호막(시간창·쿨다운·저수익) 설정값이 허용 범위를 벗어났습니다",
+        ));
+    }
     Ok(json!({
         "max_drawdown_pct": (mdd * 10000.0).round() / 10000.0,
         "max_consecutive_losses": streak,
         "cooldown_days": cooldown,
         "daily_loss_limit_pct": (daily * 10000.0).round() / 10000.0,
         "avoid_earnings_days": avoid_earnings,
+        "stoploss_window_hours": sl_win_h,
+        "stoploss_limit_count": sl_lim_cnt,
+        "stoploss_lock_hours": sl_lock_h,
+        "symbol_cooldown_hours": sym_cd_h,
+        "low_profit_min_trades": lp_min_tr,
+        "low_profit_min_pct": (lp_min_pct * 10000.0).round() / 10000.0,
+        "low_profit_lock_hours": lp_lock_h,
     }))
 }
 
@@ -84,6 +119,13 @@ pub struct GuardCfg {
     pub cooldown_days: i64,
     pub daily_loss_limit_pct: f64,
     pub avoid_earnings_days: i64,
+    pub stoploss_window_hours: i64,
+    pub stoploss_limit_count: usize,
+    pub stoploss_lock_hours: i64,
+    pub symbol_cooldown_hours: i64,
+    pub low_profit_min_trades: usize,
+    pub low_profit_min_pct: f64,
+    pub low_profit_lock_hours: i64,
 }
 
 pub fn guard_of(bot: &Value) -> GuardCfg {
@@ -109,7 +151,199 @@ pub fn guard_of(bot: &Value) -> GuardCfg {
             .and_then(|m| m.get("avoid_earnings_days"))
             .and_then(|v| v.as_i64())
             .unwrap_or(0),
+        stoploss_window_hours: g
+            .and_then(|m| m.get("stoploss_window_hours"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+        stoploss_limit_count: g
+            .and_then(|m| m.get("stoploss_limit_count"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
+        stoploss_lock_hours: g
+            .and_then(|m| m.get("stoploss_lock_hours"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+        symbol_cooldown_hours: g
+            .and_then(|m| m.get("symbol_cooldown_hours"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+        low_profit_min_trades: g
+            .and_then(|m| m.get("low_profit_min_trades"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
+        low_profit_min_pct: g
+            .and_then(|m| m.get("low_profit_min_pct"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0),
+        low_profit_lock_hours: g
+            .and_then(|m| m.get("low_profit_lock_hours"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
     }
+}
+
+/// Checks Freqtrade-style Minimal ROI exit against elapsed minutes since entry.
+pub fn check_minimal_roi(
+    risk: &RiskRules,
+    entry_price: f64,
+    current_price: f64,
+    elapsed_minutes: u64,
+) -> Option<String> {
+    if risk.roi_table.is_empty() || entry_price <= 0.0 || current_price <= 0.0 {
+        return None;
+    }
+    let target_pct = risk.roi_target_pct(elapsed_minutes)?;
+    let cur_pct = (current_price / entry_price - 1.0) * 100.0;
+    if cur_pct >= target_pct {
+        Some(format!(
+            "시간별 목표 익절 도달 (ROI {elapsed_minutes}분 · 현재 {cur_pct:+.2}% ≥ 목표 {target_pct:+.1}%)"
+        ))
+    } else {
+        None
+    }
+}
+
+pub fn elapsed_minutes_since(entry_date_or_iso: Option<&str>, now: DateTime<Utc>) -> u64 {
+    let Some(raw) = entry_date_or_iso else { return 0 };
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+        return (now - dt.with_timezone(&Utc)).num_minutes().max(0) as u64;
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(raw.get(..10).unwrap_or(raw), "%Y-%m-%d") {
+        if let Some(dt) = d.and_hms_opt(0, 0, 0).map(|ndt| ndt.and_utc()) {
+            return (now - dt).num_minutes().max(0) as u64;
+        }
+    }
+    0
+}
+
+fn parse_trade_time(t: &Value) -> Option<DateTime<Utc>> {
+    let raw = t
+        .get("exit_at")
+        .and_then(|v| v.as_str())
+        .or_else(|| t.get("exit_date").and_then(|v| v.as_str()))?;
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    NaiveDate::parse_from_str(raw.get(..10).unwrap_or(raw), "%Y-%m-%d")
+        .ok()
+        .and_then(|d| d.and_hms_opt(23, 59, 59))
+        .map(|ndt| ndt.and_utc())
+}
+
+/// Evaluates Freqtrade-style multi-layer protections (StoplossGuard window, SymbolCooldown, LowProfitGuard)
+/// against recent closed trades and returns an active lock reason if blocked at `now`.
+pub fn check_multilayer_locks(
+    bot: &Value,
+    st: &Value,
+    symbol: Option<&str>,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    // 1. Persisted bot-level temporary lock (from StoplossGuard / LowProfitGuard)
+    if let Some(lock_until) = st.get("lock_until").and_then(|v| v.as_str()) {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(lock_until) {
+            if now < dt.with_timezone(&Utc) {
+                let reason = st
+                    .get("lock_reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("다층 보호막 임시 잠금");
+                return Some(format!(
+                    "{reason} (~{})",
+                    dt.with_timezone(&Utc).format("%m-%d %H:%M UTC")
+                ));
+            }
+        }
+    }
+
+    // 2. Per-symbol cooldown lock
+    if let Some(sym) = symbol.filter(|s| !s.is_empty()) {
+        if let Some(until) = st
+            .get("symbol_locks")
+            .and_then(|m| m.get(sym))
+            .and_then(|v| v.as_str())
+        {
+            if let Ok(dt) = DateTime::parse_from_rfc3339(until) {
+                if now < dt.with_timezone(&Utc) {
+                    return Some(format!(
+                        "{sym} 종목 단기 손절 쿨다운 보호 중 (~{})",
+                        dt.with_timezone(&Utc).format("%m-%d %H:%M UTC")
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. Real-time check on recent trades if guard configured (works even before evaluate_after_step persists lock)
+    let g = guard_of(bot);
+    let trades = st
+        .get("trades")
+        .and_then(|v| v.as_array())
+        .map(|a| a.as_slice())
+        .unwrap_or(&[]);
+    let closed: Vec<&Value> = trades
+        .iter()
+        .filter(|t| {
+            t.get("exit_date").is_some_and(|v| !v.is_null())
+                && t.get("pnl").is_some_and(|v| !v.is_null())
+        })
+        .collect();
+
+    if g.stoploss_window_hours > 0 && g.stoploss_limit_count > 0 {
+        let cutoff = now - Duration::hours(g.stoploss_window_hours);
+        let loss_cnt = closed
+            .iter()
+            .filter(|t| {
+                t.get("pnl").and_then(|v| v.as_f64()).unwrap_or(0.0) < 0.0
+                    && parse_trade_time(t).is_some_and(|dt| dt >= cutoff)
+            })
+            .count();
+        if loss_cnt >= g.stoploss_limit_count {
+            return Some(format!(
+                "단기 손절 보호막 작동 (최근 {}시간 내 {}회 손실 ≥ 한도 {}회)",
+                g.stoploss_window_hours, loss_cnt, g.stoploss_limit_count
+            ));
+        }
+    }
+
+    if g.symbol_cooldown_hours > 0 {
+        if let Some(sym) = symbol.filter(|s| !s.is_empty()) {
+            let cutoff = now - Duration::hours(g.symbol_cooldown_hours);
+            let recent_sym_loss = closed.iter().rev().any(|t| {
+                let ts = t
+                    .get("symbol")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| bot.get("symbol").and_then(|v| v.as_str()))
+                    .unwrap_or("");
+                ts.eq_ignore_ascii_case(sym)
+                    && t.get("pnl").and_then(|v| v.as_f64()).unwrap_or(0.0) < 0.0
+                    && parse_trade_time(t).is_some_and(|dt| dt >= cutoff)
+            });
+            if recent_sym_loss {
+                return Some(format!(
+                    "{sym} 종목 단기 쿨다운 보호 ({}시간 내 손절 이력)",
+                    g.symbol_cooldown_hours
+                ));
+            }
+        }
+    }
+
+    if g.low_profit_min_trades > 0 && closed.len() >= g.low_profit_min_trades {
+        let slice = &closed[closed.len() - g.low_profit_min_trades..];
+        let rets: Vec<f64> = slice
+            .iter()
+            .filter_map(|t| t.get("return_pct").and_then(|v| v.as_f64()))
+            .collect();
+        if rets.len() == g.low_profit_min_trades {
+            let avg = rets.iter().sum::<f64>() / rets.len() as f64;
+            if avg < g.low_profit_min_pct {
+                return Some(format!(
+                    "저수익 구간 자동 보호 작동 (최근 {}회 평균 {avg:+.2}% < 기준 {:+.1}%)",
+                    g.low_profit_min_trades, g.low_profit_min_pct
+                ));
+            }
+        }
+    }
+
+    None
 }
 
 /// Pure check: returns a Korean block reason if `today` falls within `[-avoid_days, +avoid_days]`
@@ -151,6 +385,9 @@ pub async fn check_symbol_buy_allowed(
     symbol: &str,
 ) -> Option<String> {
     if let Some(blk) = check_buy_allowed(bot, st, today, current_equity) {
+        return Some(blk);
+    }
+    if let Some(blk) = check_multilayer_locks(bot, st, Some(symbol), Utc::now()) {
         return Some(blk);
     }
     let g = guard_of(bot);
@@ -403,6 +640,68 @@ pub async fn evaluate_after_step(
             );
             trip_bot(state, bot, today, &reason).await;
             return Some(reason);
+        }
+    }
+
+    // 4. Freqtrade-style multi-layer temporary locks (StoplossGuard window, SymbolCooldown, LowProfitGuard)
+    let now = Utc::now();
+    if g.symbol_cooldown_hours > 0 {
+        if let Some(last_t) = closed.last() {
+            if last_t.get("pnl").and_then(|v| v.as_f64()).unwrap_or(0.0) < 0.0 {
+                let sym = last_t
+                    .get("symbol")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| bot.get("symbol").and_then(|v| v.as_str()))
+                    .unwrap_or("")
+                    .to_uppercase();
+                if !sym.is_empty() {
+                    let until = (now + Duration::hours(g.symbol_cooldown_hours)).to_rfc3339();
+                    if !bot["state"][&sk]["symbol_locks"].is_object() {
+                        bot["state"][&sk]["symbol_locks"] = json!({});
+                    }
+                    bot["state"][&sk]["symbol_locks"][&sym] = json!(until);
+                }
+            }
+        }
+    }
+    if g.stoploss_window_hours > 0 && g.stoploss_limit_count > 0 && g.stoploss_lock_hours > 0 {
+        let cutoff = now - Duration::hours(g.stoploss_window_hours);
+        let loss_cnt = closed
+            .iter()
+            .filter(|t| {
+                t.get("pnl").and_then(|v| v.as_f64()).unwrap_or(0.0) < 0.0
+                    && parse_trade_time(t).is_some_and(|dt| dt >= cutoff)
+            })
+            .count();
+        if loss_cnt >= g.stoploss_limit_count {
+            let reason = format!(
+                "단기 손절 보호막 ({}시간 내 {}회 손실 → {}시간 휴식)",
+                g.stoploss_window_hours, loss_cnt, g.stoploss_lock_hours
+            );
+            bot["state"][&sk]["lock_until"] =
+                json!((now + Duration::hours(g.stoploss_lock_hours)).to_rfc3339());
+            bot["state"][&sk]["lock_reason"] = json!(reason);
+            bots::log(state, bot, "protection", &format!("🛡️ {reason}"), "warn", None).await;
+        }
+    }
+    if g.low_profit_min_trades > 0 && g.low_profit_lock_hours > 0 && closed.len() >= g.low_profit_min_trades {
+        let slice = &closed[closed.len() - g.low_profit_min_trades..];
+        let rets: Vec<f64> = slice
+            .iter()
+            .filter_map(|t| t.get("return_pct").and_then(|v| v.as_f64()))
+            .collect();
+        if rets.len() == g.low_profit_min_trades {
+            let avg = rets.iter().sum::<f64>() / rets.len() as f64;
+            if avg < g.low_profit_min_pct {
+                let reason = format!(
+                    "저수익 구간 보호막 (최근 {}회 평균 {avg:+.2}% < {:+.1}% → {}시간 휴식)",
+                    g.low_profit_min_trades, g.low_profit_min_pct, g.low_profit_lock_hours
+                );
+                bot["state"][&sk]["lock_until"] =
+                    json!((now + Duration::hours(g.low_profit_lock_hours)).to_rfc3339());
+                bot["state"][&sk]["lock_reason"] = json!(reason);
+                bots::log(state, bot, "protection", &format!("🛡️ {reason}"), "warn", None).await;
+            }
         }
     }
 
