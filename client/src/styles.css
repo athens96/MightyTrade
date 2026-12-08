@@ -414,8 +414,14 @@ button.danger:not(:disabled) { background: #3a1517; }
 .dash-bot-group-head.virtual { background: rgba(56, 139, 253, 0.11); color: #79c0ff; }
 .dash-bot-group-head a { text-decoration: none; font-weight: 500; }
 .dash-bot-list { margin: 2px 0; }
-.dash-bot-list li { padding: 6px 8px; border-radius: 0; }
-.bot-wl-meta { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.dash-bot-list li { padding: 7px 8px; border-radius: 0; align-items: center; }
+.bot-wl-body { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; }
+.bot-wl-top { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; min-width: 0; }
+.bot-wl-name { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; color: #e6edf3; line-height: 1.25; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; word-break: keep-all; }
+.bot-wl-price { flex: none; font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.bot-wl-bottom { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+.bot-wl-chg { flex: none; font-variant-numeric: tabular-nums; white-space: nowrap; font-size: 11px; }
+.bot-wl-meta { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; min-width: 0; }
 .bot-wl-pill { display: inline-flex; align-items: center; padding: 0 5px; border-radius: 999px; font-size: 10px; font-weight: 600; white-space: nowrap; }
 .bot-wl-pill.real { background: rgba(240, 136, 62, 0.2); color: #ffb74d; border: 1px solid rgba(240, 136, 62, 0.45); }
 .bot-wl-pill.virtual { background: rgba(56, 139, 253, 0.18); color: #79c0ff; border: 1px solid rgba(79, 195, 247, 0.42); }
@@ -817,7 +823,7 @@ main { min-width: 0; }
   .watchlist { display: flex; gap: 8px; overflow-x: auto; margin: 8px 0 0; padding-bottom: 2px; scrollbar-width: none; }
   .watchlist li { flex: 0 0 auto; min-width: 186px; border: 1px solid #21262d; }
   .dash-bot-list { margin: 0; padding: 6px; }
-  .dash-bot-list li { border-radius: 6px; }
+  .dash-bot-list li { border-radius: 6px; min-width: 224px; max-width: 256px; }
   .watchlist li.active .remove { visibility: visible; }
   .search-results { max-height: 50vh; }
   .chart-panel { padding: 10px 8px; }

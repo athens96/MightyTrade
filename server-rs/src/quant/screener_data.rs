@@ -90,6 +90,87 @@ fn is_ordinary_kr_stock(item: &Value) -> bool {
     true
 }
 
+pub fn cached_kr_name(symbol: &str) -> Option<String> {
+    let target = symbol.trim().to_uppercase();
+    if target.is_empty() {
+        return None;
+    }
+    for entry in LIST_CACHE.iter() {
+        for (code, name) in &entry.value().1 {
+            if code.eq_ignore_ascii_case(&target) && !name.is_empty() && !name.eq_ignore_ascii_case(&target) {
+                return Some(name.clone());
+            }
+        }
+    }
+    None
+}
+
+async fn fetch_public_kr_name(symbol: &str) -> Option<String> {
+    let url = format!("https://m.stock.naver.com/api/stock/{symbol}/basic");
+    let resp = PUBLIC_HTTP
+        .get(&url)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    val.get("stockName")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(symbol))
+        .map(|s| s.to_string())
+}
+
+async fn fetch_public_us_name(symbol: &str) -> Option<String> {
+    let ysym = symbol.replace('.', "-");
+    let url = format!("https://query1.finance.yahoo.com/v8/finance/chart/{ysym}");
+    let resp = PUBLIC_HTTP
+        .get(&url)
+        .query(&[("range", "1d"), ("interval", "1d")])
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    let meta = val.get("chart")?.get("result")?.as_array()?.first()?.get("meta")?;
+    meta.get("shortName")
+        .or_else(|| meta.get("longName"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(symbol))
+        .map(|s| s.to_string())
+}
+
+pub async fn fetch_public_stock_names(market: &str, symbols: &[String]) -> HashMap<String, String> {
+    let is_kr = market.eq_ignore_ascii_case("KR");
+    let list: Vec<String> = symbols.iter().take(20).cloned().collect();
+    let pairs: Vec<(String, Option<String>)> = stream::iter(list)
+        .map(|sym| async move {
+            let nm = if is_kr {
+                fetch_public_kr_name(&sym).await
+            } else {
+                fetch_public_us_name(&sym).await
+            };
+            (sym, nm)
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await;
+    let mut out = HashMap::new();
+    for (sym, nm) in pairs {
+        if let Some(name) = nm {
+            out.insert(sym, name);
+        }
+    }
+    out
+}
+
 pub async fn fetch_kr_market_leaders(board: &str, limit: usize) -> Vec<(String, String)> {
     let key = format!("{board}:{limit}");
     let now = now_secs();

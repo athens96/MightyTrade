@@ -235,4 +235,28 @@ describe('botFunding helpers (MT-28 / MT-44)', () => {
     expect(realOnly.priceLines).toHaveLength(1)
     expect(realOnly.markers.every((m) => m.text?.startsWith('💰'))).toBe(true)
   })
+
+  it('resolves missing bot stock names from watchlist and live quote extraNames dictionary', () => {
+    const legacyBot = makeBot({
+      id: 'legacy-1',
+      name: '레거시 단타봇',
+      market: 'KR',
+      symbol: '042700',
+      mode: 'live',
+      enabled: true,
+      state: {
+        position: { qty: 3, entry_price: 90_000, entry_date: '2026-12-08' },
+        pending: [],
+        last_run_date: '2026-12-08',
+        last_price: 92_000,
+        trades: [],
+        equity: [],
+      },
+    })
+    const withoutExtra = collectMarketBotSymbols([legacyBot], 'KR')
+    expect(withoutExtra.real[0].name).toBe('042700')
+
+    const withExtra = collectMarketBotSymbols([legacyBot], 'KR', { '042700': '한미반도체' })
+    expect(withExtra.real[0].name).toBe('한미반도체')
+  })
 })

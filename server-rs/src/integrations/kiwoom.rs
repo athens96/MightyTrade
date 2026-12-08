@@ -974,8 +974,12 @@ impl KiwoomClient {
                 .or_else(|| parse_kiwoom_abs(v.get("low_prc")))
                 .or_else(|| parse_kiwoom_abs(v.get("stck_lwpr")))
                 .filter(|x| *x > 0.0);
+            let name = first_str(&v, &["stk_nm", "hts_kor_isnm", "kor_nm", "name"])
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(sym));
             Ok(json!({
                 "symbol": sym,
+                "name": name,
                 "lastPrice": px,
                 "prevClose": prev,
                 "openPrice": open,
@@ -1037,9 +1041,16 @@ impl KiwoomClient {
                                 .or_else(|| parse_kiwoom_abs(v.get("lprc")))
                                 .or_else(|| parse_kiwoom_abs(v.get("pre_low_pric")))
                                 .filter(|x| *x > 0.0);
+                            let name = first_str(
+                                &v,
+                                &["kor_nm", "frgn_stk_nm", "stk_nm", "stk_enm", "eng_nm", "name"],
+                            )
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(sym));
                             self.us_exch_cache.insert(sym.to_uppercase(), exch);
                             return Ok(json!({
                                 "symbol": sym,
+                                "name": name,
                                 "lastPrice": p,
                                 "prevClose": prev,
                                 "openPrice": open,

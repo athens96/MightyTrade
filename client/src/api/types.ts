@@ -23,6 +23,7 @@ export interface Candle {
 export interface Quote {
   market: Market
   symbol: string
+  name?: string
   price: number
   change: number
   change_pct: number

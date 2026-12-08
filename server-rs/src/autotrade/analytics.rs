@@ -361,16 +361,25 @@ fn bot_has_ledger_activity(bot: &Value, ledger: &str) -> bool {
                 > 1e-6)
 }
 
-fn symbol_display_name(bot: &Value, symbol: &str, pos_name: Option<&str>) -> String {
-    if let Some(n) = pos_name.map(str::trim).filter(|s| !s.is_empty()) {
+fn symbol_display_name(
+    bot: &Value,
+    symbol: &str,
+    pos_name: Option<&str>,
+    extra_names: Option<&HashMap<(String, String), String>>,
+) -> String {
+    let up = symbol.trim().to_uppercase();
+    if let Some(n) = pos_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&up))
+    {
         return n.to_string();
     }
     if let Some(n) = bot
         .get("symbol_names")
-        .and_then(|v| v.get(symbol))
+        .and_then(|v| v.get(&up).or_else(|| v.get(symbol)))
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&up))
     {
         return n.to_string();
     }
@@ -378,17 +387,28 @@ fn symbol_display_name(bot: &Value, symbol: &str, pos_name: Option<&str>) -> Str
         for a in assets {
             if a.get("symbol")
                 .and_then(|v| v.as_str())
-                .is_some_and(|s| s.eq_ignore_ascii_case(symbol))
+                .is_some_and(|s| s.eq_ignore_ascii_case(&up))
             {
                 if let Some(n) = a
                     .get("name")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&up))
                 {
                     return n.to_string();
                 }
             }
+        }
+    }
+    let mkt_str = bot["market"].as_str().unwrap_or("KR").to_uppercase();
+    if let Some(nm) = extra_names.and_then(|mp| mp.get(&(mkt_str.clone(), up.clone()))) {
+        if !nm.trim().is_empty() && !nm.eq_ignore_ascii_case(&up) {
+            return nm.clone();
+        }
+    }
+    if let Ok(mkt) = crate::market::models::Market::parse(&mkt_str) {
+        if let Some(nm) = crate::quant::screener::lookup_known_name(mkt, &up) {
+            return nm;
         }
     }
     symbol.to_string()
@@ -402,7 +422,11 @@ fn format_qty_compact(qty: f64) -> String {
     }
 }
 
-fn bot_holdings(bot: &Value, ledger: &str) -> Vec<Value> {
+fn bot_holdings(
+    bot: &Value,
+    ledger: &str,
+    extra_names: Option<&HashMap<(String, String), String>>,
+) -> Vec<Value> {
     let st = &bot["state"][ledger];
     let kind = bots::bot_kind(bot);
     let mut rows: Vec<(f64, Value)> = Vec::new();
@@ -426,7 +450,12 @@ fn bot_holdings(bot: &Value, ledger: &str) -> Vec<Value> {
                 } else {
                     None
                 };
-                let name = symbol_display_name(bot, sym, p.get("name").and_then(|v| v.as_str()));
+                let name = symbol_display_name(
+                    bot,
+                    sym,
+                    p.get("name").and_then(|v| v.as_str()),
+                    extra_names,
+                );
                 rows.push((
                     market_value,
                     json!({
@@ -466,7 +495,7 @@ fn bot_holdings(bot: &Value, ledger: &str) -> Vec<Value> {
             } else {
                 None
             };
-            let name = symbol_display_name(bot, &sym, None);
+            let name = symbol_display_name(bot, &sym, None, extra_names);
             rows.push((
                 market_value,
                 json!({
@@ -577,7 +606,11 @@ fn group_equity_series(group: &[&Value], ledger: &str) -> Vec<Value> {
     out
 }
 
-fn build_sheet_rows(group: &[&Value], ledger: &str) -> Vec<Value> {
+fn build_sheet_rows(
+    group: &[&Value],
+    ledger: &str,
+    extra_names: Option<&HashMap<(String, String), String>>,
+) -> Vec<Value> {
     let funding = if ledger == "paper" { "virtual" } else { "real" };
     let mut rows = Vec::with_capacity(group.len());
     for b in group {
@@ -596,7 +629,7 @@ fn build_sheet_rows(group: &[&Value], ledger: &str) -> Vec<Value> {
         };
         let stats = ledger_trade_stats(b, ledger);
         let has_run = bot_has_ledger_activity(b, ledger);
-        let holdings = bot_holdings(b, ledger);
+        let holdings = bot_holdings(b, ledger, extra_names);
         let held_qty: f64 = holdings
             .iter()
             .filter_map(|h| h.get("qty").and_then(|v| v.as_f64()))
@@ -773,8 +806,156 @@ fn combined_return_series(user_bots: &[Value]) -> Vec<Value> {
     out
 }
 
+fn all_referenced_symbols(bot: &Value) -> Vec<String> {
+    let mut out = bot_symbols(bot);
+    let mut push = |raw: &str| {
+        let up = raw.trim().to_uppercase();
+        if !up.is_empty() && !up.contains(':') && !up.contains(',') && !out.contains(&up) {
+            out.push(up);
+        }
+    };
+    for field in ["locked_symbols", "daily_locked_symbols", "custom_symbols"] {
+        if let Some(arr) = bot.get(field).and_then(|v| v.as_array()) {
+            for x in arr {
+                if let Some(s) = x.as_str() {
+                    push(s);
+                }
+            }
+        }
+    }
+    for ledger in ["live", "paper"] {
+        let st = &bot["state"][ledger];
+        if let Some(pos) = st.get("positions").and_then(|v| v.as_object()) {
+            for (s, _) in pos {
+                push(s);
+            }
+        }
+        if let Some(cands) = st.get("last_candidates").and_then(|v| v.as_array()) {
+            for c in cands {
+                if let Some(s) = c.get("symbol").and_then(|v| v.as_str()) {
+                    push(s);
+                }
+            }
+        }
+        if let Some(picks) = st.get("selected_picks").and_then(|v| v.as_array()) {
+            for p in picks {
+                if let Some(s) = p.get("symbol").and_then(|v| v.as_str()) {
+                    push(s);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub async fn resolve_names_for_bots(
+    state: &AppState,
+    uid: &str,
+    user_bots: &[Value],
+) -> HashMap<(String, String), String> {
+    let mut kr_syms = Vec::new();
+    let mut us_syms = Vec::new();
+    for b in user_bots {
+        let mkt = b["market"].as_str().unwrap_or("KR").to_uppercase();
+        let existing_names = b.get("symbol_names").and_then(|v| v.as_object());
+        for sym in all_referenced_symbols(b) {
+            let has_name = existing_names
+                .and_then(|m| m.get(&sym))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&sym));
+            if has_name {
+                continue;
+            }
+            if mkt == "US" {
+                if !us_syms.contains(&sym) {
+                    us_syms.push(sym);
+                }
+            } else if !kr_syms.contains(&sym) {
+                kr_syms.push(sym);
+            }
+        }
+    }
+
+    let (kr_map, us_map) = tokio::join!(
+        async {
+            if kr_syms.is_empty() {
+                HashMap::new()
+            } else {
+                crate::market::resolve_symbol_names(state, uid, crate::market::models::Market::KR, &kr_syms).await
+            }
+        },
+        async {
+            if us_syms.is_empty() {
+                HashMap::new()
+            } else {
+                crate::market::resolve_symbol_names(state, uid, crate::market::models::Market::US, &us_syms).await
+            }
+        }
+    );
+
+    let mut combined = HashMap::new();
+    for (s, n) in kr_map {
+        combined.insert(("KR".to_string(), s), n);
+    }
+    for (s, n) in us_map {
+        combined.insert(("US".to_string(), s), n);
+    }
+    combined
+}
+
+pub fn enrich_public_bot_names(
+    pub_bot: &mut Value,
+    raw_bot: &Value,
+    resolved: &HashMap<(String, String), String>,
+) {
+    let mkt = raw_bot["market"].as_str().unwrap_or("KR").to_uppercase();
+    let syms = all_referenced_symbols(raw_bot);
+    if syms.is_empty() {
+        return;
+    }
+    let Some(obj) = pub_bot.as_object_mut() else {
+        return;
+    };
+    let names_val = obj
+        .entry("symbol_names".to_string())
+        .or_insert_with(|| json!({}));
+    if !names_val.is_object() {
+        *names_val = json!({});
+    }
+    let Some(map) = names_val.as_object_mut() else {
+        return;
+    };
+    for sym in syms {
+        let already = map
+            .get(&sym)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&sym));
+        if already {
+            continue;
+        }
+        if let Some(nm) = resolved.get(&(mkt.clone(), sym.clone())) {
+            map.insert(sym, json!(nm));
+        }
+    }
+}
+
+pub async fn build_overview_async(state: &AppState, uid: &str) -> Value {
+    let user_bots = bots::list_for(state, uid);
+    let resolved = resolve_names_for_bots(state, uid, &user_bots).await;
+    build_overview_inner(&user_bots, Some(&resolved))
+}
+
 pub fn build_overview(state: &AppState, uid: &str) -> Value {
     let user_bots = bots::list_for(state, uid);
+    build_overview_inner(&user_bots, None)
+}
+
+fn build_overview_inner(
+    user_bots: &[Value],
+    extra_names: Option<&HashMap<(String, String), String>>,
+) -> Value {
     let paper_group: Vec<&Value> = user_bots
         .iter()
         .filter(|b| b["mode"].as_str() == Some("paper"))
@@ -785,7 +966,7 @@ pub fn build_overview(state: &AppState, uid: &str) -> Value {
         .collect();
 
     let mut sym_buckets: BTreeMap<(String, String), Vec<&Value>> = BTreeMap::new();
-    for b in &user_bots {
+    for b in user_bots {
         let mkt = b["market"].as_str().unwrap_or("").to_string();
         for sym in bot_symbols(b) {
             sym_buckets.entry((mkt.clone(), sym)).or_default().push(b);
@@ -942,10 +1123,10 @@ pub fn build_overview(state: &AppState, uid: &str) -> Value {
         "live_series": group_equity_series(&live_group, "live"),
         "paper_series": group_equity_series(&paper_group, "paper"),
         "sheets": {
-            "real": build_sheet_rows(&real_sorted, "live"),
-            "virtual": build_sheet_rows(&virtual_sorted, "paper"),
+            "real": build_sheet_rows(&real_sorted, "live", extra_names),
+            "virtual": build_sheet_rows(&virtual_sorted, "paper", extra_names),
         },
-        "combined_equity": combined_return_series(&user_bots),
+        "combined_equity": combined_return_series(user_bots),
         "duplicate_symbols": duplicate_symbols,
         "upcoming": upcoming,
         "execution": {
@@ -1093,8 +1274,8 @@ mod tests {
         assert_eq!(paper_series[2]["return_pct"], 15.0);
 
         // Separate investment sheets keep real and virtual rows isolated with holdings metadata
-        let real_sheet = build_sheet_rows(&[&b_live], "live");
-        let virtual_sheet = build_sheet_rows(&[&b_paper], "paper");
+        let real_sheet = build_sheet_rows(&[&b_live], "live", None);
+        let virtual_sheet = build_sheet_rows(&[&b_paper], "paper", None);
         assert_eq!(real_sheet.len(), 1);
         assert_eq!(real_sheet[0]["funding"], "real");
         assert_eq!(real_sheet[0]["equity"], 2_200_000.0);
@@ -1112,5 +1293,26 @@ mod tests {
         assert_eq!(pub_live["ledgers"]["real"]["equity_now"], 2_200_000.0);
         assert_eq!(pub_live["ledgers"]["virtual"]["has_history"], true);
         assert_eq!(pub_live["ledgers"]["virtual"]["equity_now"], 2_050_000.0);
+    }
+
+    #[test]
+    fn resolves_missing_symbol_names_via_known_dictionary_and_extra_map() {
+        // Bot created without symbol_names (e.g., single swing bot or legacy multi bot)
+        let mut b_kr = sample_bot("3", "단일 봇", "KR", "live", true, 1_000_000.0, 1_000_000.0, 1_100_000.0, 5.0, 70_000.0);
+        b_kr["symbol"] = json!("005930");
+        let sheet_kr = build_sheet_rows(&[&b_kr], "live", None);
+        assert_eq!(sheet_kr[0]["held_summary"], "삼성전자 5주");
+
+        // Mid-cap stock resolved via broker/external extra_names map
+        let mut b_mid = sample_bot("4", "중소형 봇", "KR", "live", true, 1_000_000.0, 1_000_000.0, 1_050_000.0, 3.0, 45_000.0);
+        b_mid["symbol"] = json!("042700");
+        let mut extra = HashMap::new();
+        extra.insert(("KR".to_string(), "042700".to_string()), "한미반도체".to_string());
+        let sheet_mid = build_sheet_rows(&[&b_mid], "live", Some(&extra));
+        assert_eq!(sheet_mid[0]["held_summary"], "한미반도체 3주");
+
+        let mut pb = bots::public(&b_mid);
+        enrich_public_bot_names(&mut pb, &b_mid, &extra);
+        assert_eq!(pb["symbol_names"]["042700"], "한미반도체");
     }
 }

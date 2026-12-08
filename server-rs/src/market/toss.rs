@@ -76,6 +76,7 @@ pub struct TossMarketProvider {
     candle_cache: DashMap<(String, String, String, usize), (f64, Vec<Candle>)>,
     ohlc_cache: DashMap<(String, String), (f64, Option<DailyOhlc>)>,
     quote_cache: DashMap<(String, String), (f64, Quote)>,
+    name_cache: DashMap<(Market, String), String>,
     stocks: DashMap<(String, Market), (f64, Vec<Instrument>)>,
     stock_locks: DashMap<(String, Market), Arc<AsyncMutex<()>>>,
 }
@@ -92,9 +93,168 @@ impl TossMarketProvider {
             candle_cache: DashMap::new(),
             ohlc_cache: DashMap::new(),
             quote_cache: DashMap::new(),
+            name_cache: DashMap::new(),
             stocks: DashMap::new(),
             stock_locks: DashMap::new(),
         }
+    }
+
+    pub fn cached_name(&self, market: Market, symbol: &str) -> Option<String> {
+        let up = symbol.trim().to_uppercase();
+        if up.is_empty() {
+            return None;
+        }
+        if let Some(hit) = self.name_cache.get(&(market, up.clone())) {
+            return Some(hit.value().clone());
+        }
+        crate::quant::screener::lookup_known_name(market, &up)
+    }
+
+    fn remember_name(&self, market: Market, symbol: &str, name: &str) {
+        let sym = symbol.trim().to_uppercase();
+        let nm = name.trim();
+        if !sym.is_empty() && !nm.is_empty() && !nm.eq_ignore_ascii_case(&sym) {
+            self.name_cache.insert((market, sym), nm.to_string());
+        }
+    }
+
+    fn watchlist_names(state: &AppState, user_id: &str, market: Market) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        let Some(rec) = state.store.get("watchlists", user_id) else {
+            return out;
+        };
+        let Some(items) = rec.get("items").and_then(|v| v.as_array()) else {
+            return out;
+        };
+        let m = market.as_str();
+        for it in items {
+            if it.get("market").and_then(|v| v.as_str()) != Some(m) {
+                continue;
+            }
+            let sym = it
+                .get("symbol")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_uppercase();
+            let nm = it
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if !sym.is_empty() && !nm.is_empty() && !nm.eq_ignore_ascii_case(&sym) {
+                out.insert(sym, nm.to_string());
+            }
+        }
+        out
+    }
+
+    pub async fn resolve_symbol_names(
+        &self,
+        state: &AppState,
+        user_id: &str,
+        market: Market,
+        symbols: &[String],
+    ) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        if symbols.is_empty() {
+            return out;
+        }
+        let wl = Self::watchlist_names(state, user_id, market);
+        let mut missing: Vec<String> = Vec::new();
+        for raw in symbols {
+            let sym = raw.trim().to_uppercase();
+            if sym.is_empty() || out.contains_key(&sym) {
+                continue;
+            }
+            if let Some(hit) = self.name_cache.get(&(market, sym.clone())) {
+                out.insert(sym, hit.value().clone());
+            } else if let Some(nm) = wl.get(&sym) {
+                self.remember_name(market, &sym, nm);
+                out.insert(sym, nm.clone());
+            } else if let Some(nm) = crate::quant::screener::lookup_known_name(market, &sym) {
+                out.insert(sym, nm);
+            } else if !missing.contains(&sym) {
+                missing.push(sym);
+            }
+        }
+
+        if !missing.is_empty() {
+            // Check already-loaded broker stock master lists in memory (zero network cost)
+            for entry in self.stocks.iter() {
+                if entry.key().1 != market {
+                    continue;
+                }
+                for inst in &entry.value().1 {
+                    let sym = inst.symbol.trim().to_uppercase();
+                    if missing.contains(&sym) {
+                        let nm = if !inst.name.trim().is_empty() && !inst.name.eq_ignore_ascii_case(&sym) {
+                            inst.name.trim()
+                        } else {
+                            inst.english_name.trim()
+                        };
+                        if !nm.is_empty() && !nm.eq_ignore_ascii_case(&sym) {
+                            self.remember_name(market, &sym, nm);
+                            out.insert(sym, nm.to_string());
+                        }
+                    }
+                }
+            }
+            missing.retain(|s| !out.contains_key(s));
+        }
+
+        // Batch-query Toss /api/v1/stocks?symbols=... (returns Korean names for both KR & US in 1 call)
+        if !missing.is_empty() {
+            if let Ok(client) = state.get_broker_client(user_id) {
+                if !client.is_kiwoom() {
+                    for chunk in missing.chunks(50) {
+                        let mut params = HashMap::new();
+                        params.insert("symbols".to_string(), chunk.join(","));
+                        if let Ok(Some(Value::Array(rows))) = client
+                            .request("GET", "/api/v1/stocks", Some(&params), None, None)
+                            .await
+                        {
+                            for r in rows {
+                                let sym = r
+                                    .get("symbol")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_uppercase();
+                                let nm = r
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&sym))
+                                    .or_else(|| {
+                                        r.get("englishName")
+                                            .and_then(|v| v.as_str())
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&sym))
+                                    });
+                                if let Some(name) = nm {
+                                    self.remember_name(market, &sym, name);
+                                    out.insert(sym, name.to_string());
+                                }
+                            }
+                        }
+                    }
+                    missing.retain(|s| !out.contains_key(s));
+                }
+            }
+        }
+
+        // Public fallback (Naver for KR / Yahoo for US) for live production only (skipped in mock/override tests)
+        if !missing.is_empty() && state.toss_override.is_none() && state.kiwoom_override.is_none() {
+            let pub_names =
+                crate::quant::screener_data::fetch_public_stock_names(market.as_str(), &missing)
+                    .await;
+            for (sym, nm) in pub_names {
+                self.remember_name(market, &sym, &nm);
+                out.insert(sym, nm);
+            }
+        }
+        out
     }
 
     fn check(market: Market, symbol: &str) -> ApiResult<()> {
@@ -426,9 +586,21 @@ impl TossMarketProvider {
             .unwrap_or(if market == Market::KR { "KRW" } else { "USD" })
             .to_string();
 
+        let row_name = p
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(symbol))
+            .map(|s| s.to_string());
+        if let Some(ref nm) = row_name {
+            self.remember_name(market, symbol, nm);
+        }
+        let resolved_name = row_name.or_else(|| self.cached_name(market, symbol));
+
         let quote = Quote {
             market: market.as_str().to_string(),
             symbol: symbol.to_string(),
+            name: resolved_name,
             price,
             change: (change * 10000.0).round() / 10000.0,
             change_pct: if prev != 0.0 {
@@ -468,8 +640,18 @@ impl TossMarketProvider {
         let first = rows
             .first()
             .ok_or_else(|| ApiError::not_found("stock_not_found", symbol))?;
-        self.build_quote(state, user_id, bkind, market, symbol, first)
-            .await
+        let mut q = self
+            .build_quote(state, user_id, bkind, market, symbol, first)
+            .await?;
+        if q.name.is_none() {
+            let names = self
+                .resolve_symbol_names(state, user_id, market, &[symbol.to_string()])
+                .await;
+            if let Some(nm) = names.get(&symbol.to_uppercase()) {
+                q.name = Some(nm.clone());
+            }
+        }
+        Ok(q)
     }
 
     pub async fn get_quotes(
@@ -502,33 +684,56 @@ impl TossMarketProvider {
                 }
             }
         }
-        if to_fetch.is_empty() {
-            return Ok(out);
-        }
-        let mut params = HashMap::new();
-        params.insert("symbols".to_string(), to_fetch.join(","));
-        let rows = client
-            .request("GET", "/api/v1/prices", Some(&params), None, None)
-            .await?
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default();
-        let mut by_sym: HashMap<String, Value> = HashMap::new();
-        for r in rows {
-            if let Some(s) = r.get("symbol").and_then(|v| v.as_str()) {
-                by_sym.insert(s.to_string(), r);
+        if !to_fetch.is_empty() {
+            let mut params = HashMap::new();
+            params.insert("symbols".to_string(), to_fetch.join(","));
+            let rows = client
+                .request("GET", "/api/v1/prices", Some(&params), None, None)
+                .await?
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            let mut by_sym: HashMap<String, Value> = HashMap::new();
+            for r in rows {
+                if let Some(s) = r.get("symbol").and_then(|v| v.as_str()) {
+                    by_sym.insert(s.to_string(), r);
+                }
+            }
+            for sym in to_fetch {
+                match by_sym.get(&sym) {
+                    Some(row) if !row.get("lastPrice").unwrap_or(&Value::Null).is_null() => {
+                        out.insert(
+                            sym.clone(),
+                            self.build_quote(state, user_id, bkind, market, &sym, row)
+                                .await,
+                        );
+                    }
+                    _ => {
+                        out.insert(sym.clone(), Err(ApiError::not_found("stock_not_found", &sym)));
+                    }
+                }
             }
         }
-        for sym in to_fetch {
-            match by_sym.get(&sym) {
-                Some(row) if !row.get("lastPrice").unwrap_or(&Value::Null).is_null() => {
-                    out.insert(
-                        sym.clone(),
-                        self.build_quote(state, user_id, bkind, market, &sym, row)
-                            .await,
-                    );
-                }
-                _ => {
-                    out.insert(sym.clone(), Err(ApiError::not_found("stock_not_found", &sym)));
+
+        // Batch-fill missing stock names so watchlist & bot live price rows always show readable names
+        let missing_names: Vec<String> = out
+            .iter()
+            .filter_map(|(sym, res)| match res {
+                Ok(q) if q.name.is_none() => Some(sym.clone()),
+                _ => None,
+            })
+            .collect();
+        if !missing_names.is_empty() {
+            let resolved = self
+                .resolve_symbol_names(state, user_id, market, &missing_names)
+                .await;
+            let now_after = now_secs();
+            for sym in missing_names {
+                if let Some(nm) = resolved.get(&sym.to_uppercase()) {
+                    if let Some(Ok(q)) = out.get_mut(&sym) {
+                        q.name = Some(nm.clone());
+                        self.quote_cache
+                            .insert((scoped_uid.clone(), sym.clone()), (now_after + QUOTE_CACHE_TTL, q.clone()));
+                    }
                 }
             }
         }
@@ -672,6 +877,14 @@ impl TossMarketProvider {
         }
 
         let done = now_secs();
+        for it in &items {
+            let nm = if !it.name.trim().is_empty() && !it.name.eq_ignore_ascii_case(&it.symbol) {
+                it.name.as_str()
+            } else {
+                it.english_name.as_str()
+            };
+            self.remember_name(market, &it.symbol, nm);
+        }
         self.stocks.retain(|_, v| v.0 > done);
         self.stocks.insert(key, (done + STOCK_LIST_TTL, items.clone()));
         Ok(items)

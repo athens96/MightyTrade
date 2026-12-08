@@ -108,6 +108,16 @@ pub fn get_history(market: Market, symbol: &str, interval: Interval, start_ts: i
     get_candles(market, symbol, interval, limit)
 }
 
+pub fn lookup_name(market: Market, symbol: &str) -> Option<String> {
+    let m = market.as_str();
+    let target = symbol.trim().to_uppercase();
+    sample_instruments()
+        .into_iter()
+        .find(|i| i.market == m && i.symbol.eq_ignore_ascii_case(&target))
+        .map(|i| i.name)
+        .or_else(|| crate::quant::screener::lookup_known_name(market, &target))
+}
+
 pub fn get_quote(market: Market, symbol: &str) -> Quote {
     let candles = get_candles(market, symbol, Interval::D1, 2);
     let prev = &candles[0];
@@ -121,6 +131,7 @@ pub fn get_quote(market: Market, symbol: &str) -> Quote {
     Quote {
         market: market.as_str().to_string(),
         symbol: symbol.to_string(),
+        name: lookup_name(market, symbol),
         price: last.close,
         change: (change * 100.0).round() / 100.0,
         change_pct,

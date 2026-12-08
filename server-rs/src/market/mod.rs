@@ -148,6 +148,32 @@ pub async fn get_quotes(
     }
 }
 
+pub async fn resolve_symbol_names(
+    state: &AppState,
+    user_id: &str,
+    market: Market,
+    symbols: &[String],
+) -> HashMap<String, String> {
+    if is_live_provider(&provider_name(state, market)) {
+        state
+            .market_toss
+            .resolve_symbol_names(state, user_id, market, symbols)
+            .await
+    } else {
+        let mut out = HashMap::new();
+        for raw in symbols {
+            let sym = raw.trim().to_uppercase();
+            if sym.is_empty() {
+                continue;
+            }
+            if let Some(nm) = mock::lookup_name(market, &sym) {
+                out.insert(sym, nm);
+            }
+        }
+        out
+    }
+}
+
 pub async fn search(
     state: &AppState,
     user_id: &str,

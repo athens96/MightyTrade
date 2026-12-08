@@ -104,6 +104,8 @@ pub struct Candle {
 pub struct Quote {
     pub market: String,
     pub symbol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub price: f64,
     pub change: f64,
     pub change_pct: f64,

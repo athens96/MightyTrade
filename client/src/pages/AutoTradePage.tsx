@@ -36,6 +36,11 @@ const money = (b: Bot, v: number | null | undefined) =>
   v == null ? '-' : `${priceFormatter(b.market)(v)}${b.market === 'KR' ? '원' : ' USD'}`
 const pct = (v: number | null | undefined) => (v == null ? '-' : `${v > 0 ? '+' : ''}${v.toFixed(2)}%`)
 const cls = (v: number | null | undefined) => (!v ? '' : v > 0 ? 'up' : 'down')
+const symLabel = (bot: Bot, sym: string, nameHint?: string | null) => {
+  const up = sym.trim().toUpperCase()
+  const raw = nameHint?.trim() || bot.symbol_names?.[up] || bot.symbol_names?.[sym]
+  return raw && raw.toUpperCase() !== up ? `${raw} (${sym})` : sym
+}
 
 function botHasRun(b: Bot): boolean {
   const s = b.state
@@ -194,7 +199,7 @@ function LedgerRecordsSheet({
             <tbody>
               {[...ledger.trades].reverse().map((t, i) => (
                 <tr key={i} className={real ? 'funding-row-real' : 'funding-row-virtual'}>
-                  {showSymbolCol && <td style={{ textAlign: 'left' }}><b>{t.symbol ?? '-'}</b></td>}
+                  {showSymbolCol && <td style={{ textAlign: 'left' }}><b>{t.symbol ? symLabel(bot, t.symbol) : '-'}</b></td>}
                   <td>{t.entry_date}</td>
                   <td>{money(bot, t.entry_price)}</td>
                   <td>{t.qty.toLocaleString()}</td>
@@ -428,11 +433,11 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
           </>
         ) : isWebhook ? (
           <>
-            {bot.symbol} · <b>외부 신호 웹훅 봇 (TradingView 연동)</b> · 토큰 {bot.webhook_secret_hint ?? '설정됨'} · 운용 자금 {money(bot, bot.capital)} · 외부 웹훅 신호 수신 즉시 실행
+            {symLabel(bot, bot.symbol)} · <b>외부 신호 웹훅 봇 (TradingView 연동)</b> · 토큰 {bot.webhook_secret_hint ?? '설정됨'} · 운용 자금 {money(bot, bot.capital)} · 외부 웹훅 신호 수신 즉시 실행
           </>
         ) : isDca ? (
           <>
-            {bot.symbol} · <b>스마트 적립식 모으기</b> ({REBAL_LABEL[bot.rebalance ?? 'weekly']} · 기본 {money(bot, bot.base_amount)}
+            {symLabel(bot, bot.symbol)} · <b>스마트 적립식 모으기</b> ({REBAL_LABEL[bot.rebalance ?? 'weekly']} · 기본 {money(bot, bot.base_amount)}
             {bot.smart_scale ? ` · 세일 ${bot.dip_mult}x / 과열 ${bot.peak_mult}x` : ''}) · 총 한도 {money(bot, bot.capital)}
           </>
         ) : isRebal ? (
@@ -441,7 +446,7 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
           </>
         ) : (
           <>
-            {bot.symbol} · <b>{meta?.name ?? bot.strategy}</b>{meta?.theory ? ` (${meta.theory})` : ''} ·{' '}
+            {symLabel(bot, bot.symbol)} · <b>{meta?.name ?? bot.strategy}</b>{meta?.theory ? ` (${meta.theory})` : ''} ·{' '}
             {Object.entries(bot.params).map(([k, v]) => `${k}=${v}`).join(', ')}
             {bot.risk && (bot.risk.stop_loss_pct || bot.risk.take_profit_pct || bot.risk.trailing_stop_pct) ? (
               <>
@@ -817,7 +822,7 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
                   const ret = p.entry_price > 0 ? (px / p.entry_price - 1) * 100 : 0
                   return (
                     <tr key={sym}>
-                      <td><b>{p.name && p.name !== sym ? `${p.name} (${sym})` : sym}</b></td>
+                      <td><b>{symLabel(bot, sym, p.name)}</b></td>
                       <td>{p.qty.toLocaleString()}주</td>
                       <td>{money(bot, p.entry_price)}</td>
                       <td>{money(bot, p.peak_price ?? p.entry_price)}</td>
@@ -1057,7 +1062,7 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
                       const tgtW = s.target_weights?.[sym]
                       return (
                         <tr key={sym}>
-                          <td><b>{p.name && p.name !== sym ? `${p.name} (${sym})` : sym}</b></td>
+                          <td><b>{symLabel(bot, sym, p.name)}</b></td>
                           <td>{p.qty.toLocaleString()}주</td>
                           <td>{money(bot, p.entry_price)}</td>
                           <td>{px ? money(bot, px) : '-'}</td>

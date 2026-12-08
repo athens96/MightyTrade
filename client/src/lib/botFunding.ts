@@ -162,30 +162,50 @@ export interface BotChartMarker {
   text?: string
 }
 
-function resolveSymbolName(bot: Bot, sym: string): string {
+function validStockName(name: string | null | undefined, sym: string): string | null {
+  const n = name?.trim()
+  if (!n || n.toUpperCase() === sym.toUpperCase()) return null
+  return n
+}
+
+function resolveSymbolName(
+  bot: Bot,
+  sym: string,
+  extraNames?: Readonly<Record<string, string>>,
+): string {
   const up = sym.toUpperCase()
-  const posName = bot.state.positions?.[up]?.name ?? bot.state.positions?.[sym]?.name
-  if (posName && posName.trim()) return posName.trim()
-  const mapName = bot.symbol_names?.[up] ?? bot.symbol_names?.[sym]
-  if (mapName && mapName.trim()) return mapName.trim()
-  const assetName = bot.assets?.find((a) => a.symbol.toUpperCase() === up)?.name
-  if (assetName && assetName.trim()) return assetName.trim()
-  const candName = bot.state.last_candidates?.find((c) => c.symbol.toUpperCase() === up)?.name
-  if (candName && candName.trim()) return candName.trim()
-  const pickName = bot.state.selected_picks?.find((p) => p.symbol.toUpperCase() === up)?.name
-  if (pickName && pickName.trim()) return pickName.trim()
+  const posName = validStockName(bot.state.positions?.[up]?.name ?? bot.state.positions?.[sym]?.name, up)
+  if (posName) return posName
+  const mapName = validStockName(bot.symbol_names?.[up] ?? bot.symbol_names?.[sym], up)
+  if (mapName) return mapName
+  const extra = validStockName(extraNames?.[up] ?? extraNames?.[sym], up)
+  if (extra) return extra
+  const assetName = validStockName(bot.assets?.find((a) => a.symbol.toUpperCase() === up)?.name, up)
+  if (assetName) return assetName
+  const candName = validStockName(bot.state.last_candidates?.find((c) => c.symbol.toUpperCase() === up)?.name, up)
+  if (candName) return candName
+  const pickName = validStockName(bot.state.selected_picks?.find((p) => p.symbol.toUpperCase() === up)?.name, up)
+  if (pickName) return pickName
   return up
 }
 
-function botTrackedEntries(bot: Bot): { symbol: string; name: string; qty: number; entryPrice: number; lastPrice: number | null }[] {
+function botTrackedEntries(
+  bot: Bot,
+  extraNames?: Readonly<Record<string, string>>,
+): { symbol: string; name: string; qty: number; entryPrice: number; lastPrice: number | null }[] {
   const out = new Map<string, { symbol: string; name: string; qty: number; entryPrice: number; lastPrice: number | null }>()
   const add = (rawSym: string, qty: number, entryPrice: number, lastPrice: number | null, nameHint?: string) => {
     const sym = rawSym.trim().toUpperCase()
     if (!sym || sym.includes(':') || sym.includes(',')) return
     const prev = out.get(sym)
-    const name = nameHint?.trim() || prev?.name || resolveSymbolName(bot, sym)
+    const name =
+      validStockName(nameHint, sym) ||
+      validStockName(prev?.name, sym) ||
+      resolveSymbolName(bot, sym, extraNames)
     if (!prev || qty > prev.qty) {
       out.set(sym, { symbol: sym, name, qty, entryPrice, lastPrice: lastPrice ?? prev?.lastPrice ?? null })
+    } else if (prev && !validStockName(prev.name, sym) && validStockName(name, sym)) {
+      out.set(sym, { ...prev, name })
     }
   }
 
@@ -228,6 +248,7 @@ function botTrackedEntries(bot: Bot): { symbol: string; name: string; qty: numbe
 export function collectMarketBotSymbols(
   bots: readonly Bot[],
   market: Market,
+  extraNames?: Readonly<Record<string, string>>,
 ): { real: BotMarketStock[]; virtual: BotMarketStock[] } {
   const buckets: Record<BotFunding, Map<string, {
     symbol: string
@@ -244,7 +265,7 @@ export function collectMarketBotSymbols(
   for (const bot of bots) {
     if (bot.market !== market) continue
     const funding = fundingOf(bot.mode)
-    const entries = botTrackedEntries(bot)
+    const entries = botTrackedEntries(bot, extraNames)
     const map = buckets[funding]
     for (const e of entries) {
       // Only list watching stocks if the bot is enabled or actively holding
@@ -257,7 +278,9 @@ export function collectMarketBotSymbols(
         botNames: [],
         enabledCount: 0,
       }
-      if (cur.name === cur.symbol && e.name !== e.symbol) cur.name = e.name
+      if (!validStockName(cur.name, cur.symbol) && validStockName(e.name, e.symbol)) {
+        cur.name = e.name
+      }
       if (e.qty > 0) {
         cur.totalQty += e.qty
         cur.costBasis += e.qty * e.entryPrice

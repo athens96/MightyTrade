@@ -124,6 +124,30 @@ const US_ETF_LIST: &[(&str, &str)] = &[
     ("SHY", "미국 단기국채"), ("GLD", "금"), ("DBC", "원자재"),
 ];
 
+pub fn lookup_known_name(market: Market, symbol: &str) -> Option<String> {
+    let target = symbol.trim().to_uppercase();
+    if target.is_empty() {
+        return None;
+    }
+    let lists: &[&[(&str, &str)]] = match market {
+        Market::KR => &[KR_FALLBACK_KOSPI, KR_FALLBACK_KOSDAQ, KR_ETF_LIST],
+        Market::US => &[US_SP100_LIST, US_NASDAQ50_LIST, US_DIVIDEND40_LIST, US_ETF_LIST],
+    };
+    for list in lists {
+        for &(code, name) in *list {
+            if code.eq_ignore_ascii_case(&target) && !name.is_empty() && !name.eq_ignore_ascii_case(&target) {
+                return Some(name.to_string());
+            }
+        }
+    }
+    if market == Market::KR {
+        if let Some(name) = sdata::cached_kr_name(&target) {
+            return Some(name);
+        }
+    }
+    None
+}
+
 pub struct PresetMeta {
     pub id: &'static str,
     pub name: &'static str,

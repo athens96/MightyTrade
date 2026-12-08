@@ -141,8 +141,25 @@ export default function DashboardPage() {
   }, [])
 
   const items = watchlist.filter((w) => w.market === market)
-  const botStocks = useMemo(() => collectMarketBotSymbols(bots, market), [bots, market])
   const [quotes, setQuotes] = useState<Record<string, WatchQuote>>({})
+  const extraStockNames = useMemo(() => {
+    const map: Record<string, string> = {}
+    for (const w of items) {
+      const sym = w.symbol.trim().toUpperCase()
+      const nm = w.name?.trim()
+      if (sym && nm && nm.toUpperCase() !== sym) map[sym] = nm
+    }
+    for (const [rawSym, q] of Object.entries(quotes)) {
+      const sym = rawSym.trim().toUpperCase()
+      const nm = q?.name?.trim()
+      if (sym && nm && nm.toUpperCase() !== sym && !map[sym]) map[sym] = nm
+    }
+    return map
+  }, [items, quotes])
+  const botStocks = useMemo(
+    () => collectMarketBotSymbols(bots, market, extraStockNames),
+    [bots, market, extraStockNames],
+  )
   const symbolsKey = useMemo(() => {
     const seen = new Set<string>()
     const list: string[] = []
@@ -388,39 +405,65 @@ export default function DashboardPage() {
   )
   const fmtMarketPx = useMemo(() => priceFormatter(selected?.market ?? market), [selected?.market, market])
 
+  const fmtRowPrice = useMemo(() => priceFormatter(market), [market])
+
   const renderBotStockRow = (b: BotMarketStock) => {
     const rowQuote: WatchQuote | undefined =
       selected?.market === b.market && selected?.symbol === b.symbol && shown
         ? shown
         : quotes[b.symbol]
-    const livePx = rowQuote?.price
+    const livePx = !rowQuote?.error ? rowQuote?.price : undefined
     const holdRet = b.held && b.avgEntryPrice && livePx ? (livePx / b.avgEntryPrice - 1) * 100 : null
+    const chg = rowQuote?.change ?? 0
+    const chgCls = chg > 0 ? 'up' : chg < 0 ? 'down' : 'muted'
+    const displayName =
+      b.name && b.name.toUpperCase() !== b.symbol.toUpperCase()
+        ? b.name
+        : rowQuote?.name?.trim() || extraStockNames[b.symbol.toUpperCase()] || b.symbol
     return (
       <li
         key={`${b.funding}:${b.symbol}`}
         className={`bot-wl-row ${b.funding}${selected?.symbol === b.symbol && selected?.market === b.market ? ' active' : ''}`}
-        title={`${b.funding === 'real' ? '💰 실제 투자' : '🧪 가상 투자'} 봇 (${b.botNames.join(', ')})${b.held && b.avgEntryPrice ? ` · 보유 ${b.totalQty.toLocaleString()}주 · 평단 ${priceFormatter(b.market)(b.avgEntryPrice)}` : ' · 신호 감시 중'}`}
-        onClick={() => setSelected({ market: b.market, symbol: b.symbol, name: b.name })}
+        title={`${displayName} (${b.symbol}) · ${b.funding === 'real' ? '💰 실제 투자' : '🧪 가상 투자'} 봇 (${b.botNames.join(', ')})${b.held && b.avgEntryPrice ? ` · 보유 ${b.totalQty.toLocaleString()}주 · 평단 ${priceFormatter(b.market)(b.avgEntryPrice)}` : ' · 신호 감시 중'}`}
+        onClick={() => setSelected({ market: b.market, symbol: b.symbol, name: displayName })}
       >
         <WatchCandle q={rowQuote} market={market} />
-        <div className="wl-left">
-          <span className="wl-name">{b.name}</span>
-          <span className="muted small bot-wl-meta">
-            <span>{b.symbol}</span>
-            {b.held ? (
-              <span className={`bot-wl-pill ${b.funding}`}>
-                보유 {b.totalQty.toLocaleString()}주
-                {holdRet != null && ` ${holdRet >= 0 ? '+' : ''}${holdRet.toFixed(1)}%`}
+        <div className="bot-wl-body">
+          <div className="bot-wl-top">
+            <span className="bot-wl-name">{displayName}</span>
+            <span className="bot-wl-price">
+              {livePx !== undefined ? fmtRowPrice(livePx) : rowQuote?.error ? '-' : '…'}
+            </span>
+          </div>
+          <div className="bot-wl-bottom">
+            <span className="muted small bot-wl-meta">
+              <span>{b.symbol}</span>
+              {b.held ? (
+                <span className={`bot-wl-pill ${b.funding}`}>
+                  보유 {b.totalQty.toLocaleString()}주
+                  {holdRet != null && ` ${holdRet >= 0 ? '+' : ''}${holdRet.toFixed(1)}%`}
+                </span>
+              ) : (
+                <span className="bot-wl-pill watch">감시 {b.botCount}봇</span>
+              )}
+            </span>
+            {livePx !== undefined && (
+              <span className={`small bot-wl-chg ${chgCls}`}>
+                {chg >= 0 ? '+' : ''}
+                {(rowQuote?.change_pct ?? 0).toFixed(2)}%
               </span>
-            ) : (
-              <span className="bot-wl-pill watch">감시 {b.botCount}봇</span>
             )}
-          </span>
+          </div>
         </div>
-        <WatchPrice q={rowQuote} market={market} />
       </li>
     )
   }
+
+  const selectedDisplayName = selected
+    ? selected.name && selected.name.toUpperCase() !== selected.symbol.toUpperCase()
+      ? selected.name
+      : extraStockNames[selected.symbol.toUpperCase()] ?? shown?.name ?? selected.symbol
+    : ''
 
   const refreshLabel = refreshMs > 0 ? `자동 ${refreshMs / 1000}초` : '자동 꺼짐'
 
@@ -559,7 +602,7 @@ export default function DashboardPage() {
       <section className="chart-panel">
         <MarketBar />
         <div className="chart-header">
-          <h2>{selected ? `${selected.name} (${selected.symbol})` : '종목을 선택하세요'}</h2>
+          <h2>{selected ? (selectedDisplayName !== selected.symbol ? `${selectedDisplayName} (${selected.symbol})` : selected.symbol) : '종목을 선택하세요'}</h2>
           {selected && (
             <a className="ext-link" href={investingUrl(selected.market, selected.symbol)} target="_blank" rel="noopener noreferrer" title="Investing.com에서 종목 정보 보기">
               Investing ↗
@@ -691,7 +734,7 @@ export default function DashboardPage() {
         <FeatureGuideBox guide={FEATURE_GUIDES.dashboard} />
       </section>
       {selected && (
-        <SidePanel market={selected.market} symbol={selected.symbol} name={selected.name} lastPrice={shown?.price ?? null} book={live.book} ticks={live.ticks} state={live.state} prevClose={prevClose} />
+        <SidePanel market={selected.market} symbol={selected.symbol} name={selectedDisplayName} lastPrice={shown?.price ?? null} book={live.book} ticks={live.ticks} state={live.state} prevClose={prevClose} />
       )}
     </div>
   )

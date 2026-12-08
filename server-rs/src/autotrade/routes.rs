@@ -122,7 +122,7 @@ async fn resume(
 
 async fn overview(State(state): State<AppState>, AuthUser(user): AuthUser) -> Json<Value> {
     let uid = user["id"].as_str().unwrap_or("");
-    Json(analytics::build_overview(&state, uid))
+    Json(analytics::build_overview_async(&state, uid).await)
 }
 
 async fn list_extractors(AuthUser(_user): AuthUser) -> Json<Value> {
@@ -196,9 +196,15 @@ async fn preview_extractor(
 
 async fn list_bots(State(state): State<AppState>, AuthUser(user): AuthUser) -> Json<Value> {
     let uid = user["id"].as_str().unwrap_or("");
-    let items: Vec<Value> = bots::list_for(&state, uid)
+    let raw_bots = bots::list_for(&state, uid);
+    let resolved = analytics::resolve_names_for_bots(&state, uid, &raw_bots).await;
+    let items: Vec<Value> = raw_bots
         .iter()
-        .map(bots::public)
+        .map(|b| {
+            let mut pb = bots::public(b);
+            analytics::enrich_public_bot_names(&mut pb, b, &resolved);
+            pb
+        })
         .collect();
     Json(json!({ "items": items }))
 }
@@ -214,7 +220,10 @@ async fn create_bot(
     if executor::is_multi_daytrade(&rec) {
         multi_daytrade::initialize_candidates(&state, &mut rec).await;
     }
-    Ok(Json(json!({ "bot": bots::public(&rec) })))
+    let resolved = analytics::resolve_names_for_bots(&state, uid, std::slice::from_ref(&rec)).await;
+    let mut pb = bots::public(&rec);
+    analytics::enrich_public_bot_names(&mut pb, &rec, &resolved);
+    Ok(Json(json!({ "bot": pb })))
 }
 
 #[derive(Deserialize)]
@@ -231,7 +240,10 @@ async fn get_bot(
     let uid = user["id"].as_str().unwrap_or("");
     let bot = bots::get(&state, uid, &bot_id)?;
     let evs = bots::events(&state, &bot, q.limit.unwrap_or(100));
-    Ok(Json(json!({ "bot": bots::public(&bot), "events": evs })))
+    let resolved = analytics::resolve_names_for_bots(&state, uid, std::slice::from_ref(&bot)).await;
+    let mut pb = bots::public(&bot);
+    analytics::enrich_public_bot_names(&mut pb, &bot, &resolved);
+    Ok(Json(json!({ "bot": pb, "events": evs })))
 }
 
 #[derive(Deserialize)]

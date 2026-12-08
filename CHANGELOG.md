@@ -2,6 +2,17 @@
 
 이 프로젝트의 주요 변경 사항은 [Semantic Versioning](https://semver.org/lang/ko/) 규칙에 따라 기록됩니다.
 
+## [0.7.1] - 2026-12-08
+
+### Fixed & Improved
+- **봇 실제·가상 주가 표시 영역 종목명 누락 및 잘림 수정 (`MT-45`)**:
+  - **시세·봇·관제 백엔드 종목명 자동 보강 (`kiwoom.rs`, `toss.rs`, `models.rs`, `screener.rs`, `screener_data.rs`, `analytics.rs`, `autotrade/routes.rs`)**:
+    - `Quote` 응답(`/api/market/quote`, `/api/market/quotes`)에 `name` 필드를 추가하고, 키움(`ka10001`·`usa20100` 응답의 종목명)·토스(`/api/v1/stocks` 1회 배치 조회 후 영구 캐시)·관심종목·내장 종목 사전·네이버/야후 공개 조회 폴백을 통합해 모든 국내·미국 종목명을 자동 해결.
+    - `GET /api/autotrade/bots`, `GET /api/autotrade/bots/{id}`, `GET /api/autotrade/overview`에서도 `symbol_names`가 비어 있는 단일/적립/웹훅/스캘핑/기존 봇과 통합 관제 시트의 보유 종목명을 자동으로 채워 반환.
+  - **시세/차트 봇 투자 종목 목록 레이아웃 및 이름 표시 개선 (`DashboardPage.tsx`, `botFunding.ts`, `AutoTradePage.tsx`, `styles.css`)**:
+    - 관심종목·실시간 시세의 종목명을 봇 투자 종목 목록 및 차트 헤더에 통합 반영해 종목코드만 표시되던 문제 해소.
+    - 좌측 사이드바 봇 주가 행(`.bot-wl-row`)을 2단 레이아웃(상단: 종목명 + 현재가, 하단: 코드·보유/수익률 뱃지 + 등락률)으로 개편해 긴 한글/영문 종목명도 잘리지 않고 선명하게 표시.
+
 ## [0.7.0] - 2026-12-08
 
 ### Added — 개인 AI 퀀트 데스크 5대 핵심 업그레이드 (`MT-35` ~ `MT-39`)
