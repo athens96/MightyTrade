@@ -5,6 +5,7 @@
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::errors::{ApiError, ApiResult};
@@ -176,18 +177,24 @@ pub fn authenticate_bearer(state: &AppState, bearer: Option<&str>) -> ApiResult<
             )
         })?;
     let hash = sha256_hex(raw);
+    let hash_bytes = hash.as_bytes();
 
-    let matched = state
-        .store
-        .find_all(MCP_TOKENS)
-        .into_iter()
-        .find(|r| {
-            !r.get("revoked").and_then(|v| v.as_bool()).unwrap_or(false)
-                && r.get("token_hash").and_then(|v| v.as_str()) == Some(hash.as_str())
-        })
-        .ok_or_else(|| {
-            ApiError::unauthorized("invalid_mcp_token", "유효하지 않거나 폐기된 MCP 토큰입니다")
-        })?;
+    // Constant-time hash scan across all active tokens to prevent timing side-channels
+    let mut matched: Option<Value> = None;
+    for rec in state.store.find_all(MCP_TOKENS) {
+        if rec.get("revoked").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        if let Some(stored) = rec.get("token_hash").and_then(|v| v.as_str()) {
+            let sb = stored.as_bytes();
+            if sb.len() == hash_bytes.len() && bool::from(sb.ct_eq(hash_bytes)) {
+                matched = Some(rec);
+            }
+        }
+    }
+    let matched = matched.ok_or_else(|| {
+        ApiError::unauthorized("invalid_mcp_token", "유효하지 않거나 폐기된 MCP 토큰입니다")
+    })?;
 
     let uid = matched["user_id"].as_str().unwrap_or("").to_string();
     let user = get_user(state, &uid).ok_or_else(|| {

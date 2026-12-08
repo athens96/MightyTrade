@@ -62,3 +62,19 @@ export function formatSignedPct(val: number | null | undefined): string {
   if (val === null || val === undefined || !Number.isFinite(val)) return '-'
   return `${val > 0 ? '+' : ''}${val.toFixed(1)}%`
 }
+
+/** 외부 리서치 뉴스 링크에서 javascript:/data: 등 위험 스킴을 차단하고 http(s) URL만 반환합니다. */
+export function safeHttpUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.href
+    }
+    return null
+  } catch {
+    return null
+  }
+}

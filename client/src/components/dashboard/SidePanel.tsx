@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { marketApi, type FlowRecord, type OrderBook, type StockResearch, type Tick } from '../../api/market'
 import type { Market } from '../../api/types'
 import type { StreamState } from '../../hooks/useRealtime'
-import { earningsDdayBadge, formatRatio, formatSignedPct, macroTone } from '../../lib/researchHub'
+import { earningsDdayBadge, formatRatio, formatSignedPct, macroTone, safeHttpUrl } from '../../lib/researchHub'
 import { compact, priceFormatter } from '../chart/format'
 import OrderTicket from '../trading/OrderTicket'
 
@@ -210,16 +210,19 @@ function Research({ market, symbol }: { market: Market; symbol: string }) {
           <p className="muted small" style={{ margin: '4px 0 0' }}>최근 수집된 뉴스 헤드라인이 없습니다.</p>
         ) : (
           <ul className="research-news-list">
-            {data.news.map((n, i) => (
-              <li key={i}>
-                {n.link ? (
-                  <a href={n.link} target="_blank" rel="noopener noreferrer">{n.title}</a>
-                ) : (
-                  <span>{n.title}</span>
-                )}
-                <small className="muted">{n.publisher}</small>
-              </li>
-            ))}
+            {data.news.map((n, i) => {
+              const safeHref = safeHttpUrl(n.link)
+              return (
+                <li key={i}>
+                  {safeHref ? (
+                    <a href={safeHref} target="_blank" rel="noopener noreferrer">{n.title}</a>
+                  ) : (
+                    <span>{n.title}</span>
+                  )}
+                  <small className="muted">{n.publisher}</small>
+                </li>
+              )
+            })}
           </ul>
         )}
       </div>

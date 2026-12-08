@@ -38,6 +38,27 @@ fn round2(x: f64) -> f64 {
     (x * 100.0).round() / 100.0
 }
 
+/// Only allows `http://` or `https://` URLs; rejects `javascript:`, `data:`, `vbscript:`, etc.
+pub fn sanitize_http_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match reqwest::Url::parse(trimmed) {
+        Ok(u) if matches!(u.scheme(), "https" | "http") && u.host_str().is_some() => trimmed.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn is_safe_symbol_segment(sym: &str) -> bool {
+    !sym.is_empty()
+        && sym.len() <= 24
+        && sym
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'^' | b'='))
+        && !sym.contains("..")
+}
+
 pub fn classify_macro_temperature(vix: Option<f64>) -> (&'static str, &'static str, &'static str) {
     match vix {
         Some(v) if v < 16.0 => (
@@ -228,7 +249,9 @@ async fn fetch_yahoo_news(query: &str) -> Vec<Value> {
                         .get("publisher")
                         .and_then(|v| v.as_str())
                         .unwrap_or("Yahoo Finance");
-                    let link = item.get("link").and_then(|v| v.as_str()).unwrap_or("");
+                    let link = sanitize_http_url(
+                        item.get("link").and_then(|v| v.as_str()).unwrap_or(""),
+                    );
                     let published_at = item
                         .get("providerPublishTime")
                         .and_then(|v| v.as_i64())
@@ -247,7 +270,11 @@ async fn fetch_yahoo_news(query: &str) -> Vec<Value> {
 }
 
 async fn fetch_naver_kr_news(symbol: &str) -> Vec<Value> {
-    let url = format!("https://m.stock.naver.com/api/news/stock/{symbol}");
+    if !is_safe_symbol_segment(symbol) {
+        return Vec::new();
+    }
+    let encoded_sym = urlencoding::encode(symbol);
+    let url = format!("https://m.stock.naver.com/api/news/stock/{encoded_sym}");
     let resp = HTTP
         .get(&url)
         .query(&[("pageSize", "6"), ("page", "1")])
@@ -283,7 +310,11 @@ async fn fetch_naver_kr_news(symbol: &str) -> Vec<Value> {
                         .unwrap_or("네이버 금융");
                     let office_id = it.get("officeId").and_then(|v| v.as_str()).unwrap_or("");
                     let article_id = it.get("articleId").and_then(|v| v.as_str()).unwrap_or("");
-                    let link = if !office_id.is_empty() && !article_id.is_empty() {
+                    let safe_ids = !office_id.is_empty()
+                        && !article_id.is_empty()
+                        && office_id.bytes().all(|b| b.is_ascii_digit())
+                        && article_id.bytes().all(|b| b.is_ascii_digit());
+                    let link = if safe_ids {
                         format!("https://n.news.naver.com/mnews/article/{office_id}/{article_id}")
                     } else {
                         String::new()
@@ -303,8 +334,12 @@ async fn fetch_naver_kr_news(symbol: &str) -> Vec<Value> {
 }
 
 async fn fetch_yahoo_calendar_and_growth(symbol: &str) -> (Option<String>, Option<String>, Option<f64>, Option<f64>) {
+    if !is_safe_symbol_segment(symbol) {
+        return (None, None, None, None);
+    }
     let ysym = symbol.replace('.', "-");
-    let url = format!("https://query1.finance.yahoo.com/v10/finance/quoteSummary/{ysym}");
+    let encoded = urlencoding::encode(&ysym);
+    let url = format!("https://query1.finance.yahoo.com/v10/finance/quoteSummary/{encoded}");
     let resp = HTTP
         .get(&url)
         .query(&[("modules", "calendarEvents,financialData")])

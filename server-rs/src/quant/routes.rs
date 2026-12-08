@@ -991,11 +991,18 @@ async fn tearsheet_route(
     AuthUser(_): AuthUser,
     body: Option<Json<Value>>,
 ) -> ApiResult<Json<Value>> {
+    const MAX_TEARSHEET_POINTS: usize = 20_000;
     let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
     let pts = body
         .get("equity")
         .and_then(|v| v.as_array())
         .ok_or_else(|| ApiError::bad_request("invalid_equity", "equity 배열이 필요합니다"))?;
+    if pts.len() > MAX_TEARSHEET_POINTS {
+        return Err(ApiError::bad_request(
+            "too_many_points",
+            format!("티어시트 입력 시계열은 최대 {MAX_TEARSHEET_POINTS}개까지 지원합니다"),
+        ));
+    }
     let mut times = Vec::with_capacity(pts.len());
     let mut eq = Vec::with_capacity(pts.len());
     let mut bench_inline = Vec::with_capacity(pts.len());

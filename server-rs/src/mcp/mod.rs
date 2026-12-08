@@ -17,9 +17,35 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
+use once_cell::sync::Lazy;
+use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use uuid::Uuid;
+
+static MCP_SYMBOL_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^[0-9A-Z][0-9A-Z.\-]{0,19}$").unwrap());
+
+fn parse_valid_symbol(raw: Option<&str>) -> Result<String, (i64, String, Option<Value>)> {
+    let s = raw.unwrap_or("").trim().to_uppercase();
+    if !MCP_SYMBOL_RE.is_match(&s) {
+        return Err((
+            -32602,
+            "유효하지 않은 종목 코드 형식입니다 (영문 대문자·숫자·점·하이픈 최대 20자)".to_string(),
+            Some(json!({ "error": "invalid_symbol" })),
+        ));
+    }
+    Ok(s)
+}
+
+fn sanitize_reason(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
 
 use crate::auth::extractors::AuthUser;
 use crate::autotrade::{analytics, bots, multi_daytrade};
@@ -372,10 +398,7 @@ async fn execute_tool(
             require_scope("read")?;
             let market = Market::parse(args["market"].as_str().unwrap_or(""))
                 .map_err(|e| (-32602, e.message, None))?;
-            let symbol = args["symbol"].as_str().unwrap_or("").trim().to_uppercase();
-            if symbol.is_empty() {
-                return Err((-32602, "symbol이 필요합니다".to_string(), None));
-            }
+            let symbol = parse_valid_symbol(args["symbol"].as_str())?;
             let quote = market::get_quote(state, uid, market, &symbol)
                 .await
                 .map_err(|e| (-32000, e.message, None))?;
@@ -443,7 +466,7 @@ async fn execute_tool(
             require_scope("read")?;
             let market = Market::parse(args["market"].as_str().unwrap_or(""))
                 .map_err(|e| (-32602, e.message, None))?;
-            let symbol = args["symbol"].as_str().unwrap_or("").trim().to_uppercase();
+            let symbol = parse_valid_symbol(args["symbol"].as_str())?;
             let sid = args["strategy"].as_str().unwrap_or("");
             let spec = get_spec(sid).ok_or_else(|| (-32602, format!("알 수 없는 전략: {sid}"), None))?;
             let period = args["period"].as_str().unwrap_or("3y");
@@ -495,7 +518,7 @@ async fn execute_tool(
             require_scope("read")?;
             let market = Market::parse(args["market"].as_str().unwrap_or(""))
                 .map_err(|e| (-32602, e.message, None))?;
-            let symbol = args["symbol"].as_str().unwrap_or("").trim().to_uppercase();
+            let symbol = parse_valid_symbol(args["symbol"].as_str())?;
             let period = args["period"].as_str().unwrap_or("3y");
             let category = args["category"].as_str().unwrap_or("all");
             let sort_by = args["sort_by"].as_str().unwrap_or("sharpe").to_string();
@@ -671,21 +694,39 @@ async fn execute_tool(
 
         "propose_semi_auto_order" => {
             require_scope("semi_propose")?;
+            if let Some(u) = crate::users::repository::get_user(state, uid) {
+                if u.get("autotrade_halted").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    return Err((
+                        -32003,
+                        "비상 전체 중지(글로벌 잠금) 상태에서는 반자동 주문 제안을 등록할 수 없습니다".to_string(),
+                        Some(json!({ "error": "autotrade_halted" })),
+                    ));
+                }
+            }
             let bot_id = args["bot_id"].as_str().unwrap_or("").trim();
-            let symbol = args["symbol"].as_str().unwrap_or("").trim().to_uppercase();
+            let symbol = parse_valid_symbol(args["symbol"].as_str())?;
             let side = args["side"].as_str().unwrap_or("").trim().to_uppercase();
             let qty = args["qty"].as_i64().unwrap_or(0);
             let kind = args["kind"].as_str().unwrap_or("market").to_lowercase();
             let level = args.get("level").and_then(|v| v.as_f64());
-            let reason = args
-                .get("reason")
-                .and_then(|v| v.as_str())
-                .unwrap_or("MCP AI 에이전트 반자동 주문 제안");
-            if bot_id.is_empty() || symbol.is_empty() || qty <= 0 || !matches!(side.as_str(), "BUY" | "SELL") {
-                return Err((-32602, "bot_id, symbol, side(BUY/SELL), qty(>0)가 필요합니다".to_string(), None));
+            let clean_reason = sanitize_reason(
+                args.get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("MCP AI 에이전트 반자동 주문 제안"),
+            );
+            let reason = if clean_reason.is_empty() {
+                "MCP AI 에이전트 반자동 주문 제안".to_string()
+            } else {
+                clean_reason
+            };
+            if bot_id.is_empty() || !(1..=1_000_000).contains(&qty) || !matches!(side.as_str(), "BUY" | "SELL") {
+                return Err((-32602, "bot_id, symbol, side(BUY/SELL), qty(1~1,000,000)가 필요합니다".to_string(), None));
             }
-            if kind == "limit" && level.is_none_or(|p| p <= 0.0) {
-                return Err((-32602, "지정가(limit) 제안에는 양수 level 가격이 필요합니다".to_string(), None));
+            if !matches!(kind.as_str(), "market" | "limit") {
+                return Err((-32602, "kind는 market 또는 limit만 허용됩니다".to_string(), None));
+            }
+            if kind == "limit" && level.is_none_or(|p| !p.is_finite() || p <= 0.0) {
+                return Err((-32602, "지정가(limit) 제안에는 유효한 양수 level 가격이 필요합니다".to_string(), None));
             }
             // Tenant-isolated bot lookup
             let mut bot = bots::get(state, uid, bot_id)
@@ -696,6 +737,18 @@ async fn execute_tool(
                     "반자동 주문 제안은 반자동(semi) 모드의 봇에만 등록할 수 있습니다 (실거래 무인 자동 주문 금지)".to_string(),
                     Some(json!({ "error": "semi_mode_required" })),
                 ));
+            }
+            // Prompt-injection guard: single-symbol bots must never receive proposals for an unrelated symbol
+            let bot_kind = bots::bot_kind(&bot);
+            if matches!(bot_kind, "single" | "dca" | "webhook") {
+                let bound_sym = bot["symbol"].as_str().unwrap_or("").trim().to_uppercase();
+                if !bound_sym.is_empty() && bound_sym != symbol {
+                    return Err((
+                        -32003,
+                        format!("이 봇은 {bound_sym} 전용이므로 다른 종목({symbol}) 주문을 제안할 수 없습니다"),
+                        Some(json!({ "error": "symbol_mismatch", "expected": bound_sym })),
+                    ));
+                }
             }
             let now = Utc::now();
             let today = now.date_naive().to_string();

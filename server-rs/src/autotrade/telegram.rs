@@ -194,6 +194,13 @@ async fn handle_stop_all(state: &AppState, uid: &str) -> String {
 }
 
 async fn handle_approve(state: &AppState, user: &Value, uid: &str, args: &[String]) -> String {
+    if user
+        .get("autotrade_halted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return "🛑 비상 전체 중지(글로벌 잠금) 상태에서는 주문 승인이 차단됩니다. 웹 앱에서 OTP로 비상 중지를 해제한 뒤 다시 시도해 주세요.".to_string();
+    }
     let Some(otp_code) = args.first().map(|s| s.trim()) else {
         return "사용법: /approve <OTP 6자리> [봇ID]\n보안을 위해 승인 시 반드시 6자리 OTP가 필요합니다.".to_string();
     };
@@ -237,7 +244,7 @@ async fn handle_approve(state: &AppState, user: &Value, uid: &str, args: &[Strin
             })
             .collect();
         return format!(
-            "승인 대기 봇이 {}개입니다. 봇 ID를 함께 입력해 주세요:\n{}\n예) /approve {otp_code} <봇ID>",
+            "승인 대기 봇이 {}개입니다. 봇 ID를 함께 입력해 주세요:\n{}\n예) /approve <새 OTP 6자리> <봇ID>",
             pending_bots.len(),
             names.join("\n")
         );
@@ -260,23 +267,27 @@ pub async fn handle_webhook(
     secret_header: Option<&str>,
     update: &Value,
 ) -> ApiResult<Value> {
-    let user = users::get_user(state, user_id)
-        .ok_or_else(|| ApiError::unauthorized("invalid_telegram_webhook", "유효하지 않은 웹훅입니다"))?;
-    let cfg = credentials::get_notifications(state, user_id).ok_or_else(|| {
-        ApiError::forbidden("telegram_remote_disabled", "텔레그램 원격 제어가 설정되지 않았습니다")
-    })?;
-    if !cfg.telegram_remote_enabled {
-        return Err(ApiError::forbidden(
-            "telegram_remote_disabled",
-            "텔레그램 양방향 원격 제어가 꺼져 있습니다",
-        ));
-    }
+    let invalid_secret = || {
+        ApiError::unauthorized(
+            "invalid_telegram_secret",
+            "텔레그램 웹훅 비밀 토큰이 일치하지 않거나 원격 제어가 비활성화되어 있습니다",
+        )
+    };
+    let user = users::get_user(state, user_id).ok_or_else(invalid_secret)?;
+    let cfg = credentials::get_notifications(state, user_id).ok_or_else(invalid_secret)?;
     let expected_secret = cfg.telegram_webhook_secret.as_deref().unwrap_or("");
     let provided = secret_header.unwrap_or("").trim();
-    if expected_secret.is_empty() || provided.is_empty() || !ct_eq(expected_secret, provided) {
-        return Err(ApiError::unauthorized(
-            "invalid_telegram_secret",
-            "텔레그램 웹훅 비밀 토큰이 일치하지 않습니다",
+    if !cfg.telegram_remote_enabled
+        || expected_secret.is_empty()
+        || provided.is_empty()
+        || !ct_eq(expected_secret, provided)
+    {
+        return Err(invalid_secret());
+    }
+    if users::status_of(&user) != "approved" {
+        return Err(ApiError::forbidden(
+            "user_not_approved",
+            "승인되지 않았거나 정지된 계정은 원격 제어를 사용할 수 없습니다",
         ));
     }
 

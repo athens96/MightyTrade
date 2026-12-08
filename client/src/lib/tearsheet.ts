@@ -157,6 +157,7 @@ export function buildTearsheetHtml(options: {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';" />
 <title>${escapeHtml(title)} — MightyTrade Tear-Sheet</title>
 <style>
   body{font-family:-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Malgun Gothic',sans-serif;background:#0f141a;color:#e6edf3;margin:0;padding:24px;line-height:1.5}
