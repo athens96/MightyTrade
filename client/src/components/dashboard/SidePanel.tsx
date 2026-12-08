@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { marketApi, type FlowRecord, type OrderBook, type StockResearch, type Tick } from '../../api/market'
 import type { Market } from '../../api/types'
 import type { StreamState } from '../../hooks/useRealtime'
@@ -121,27 +121,66 @@ function Flow({ symbol }: { symbol: string }) {
 function Research({ market, symbol }: { market: Market; symbol: string }) {
   const [data, setData] = useState<StockResearch | null>(null)
   const [error, setError] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [reloadKey, setReloadKey] = useState(0)
+  const prevKey = useRef(`${market}:${symbol}`)
 
   useEffect(() => {
     let alive = true
-    setData(null)
+    const curKey = `${market}:${symbol}`
+    if (prevKey.current !== curKey) {
+      prevKey.current = curKey
+      setData(null)
+    }
+    setLoading(true)
     setError('')
     marketApi
       .research(market, symbol)
-      .then((r) => alive && setData(r))
-      .catch((e) => alive && setError(e.message))
+      .then((r) => {
+        if (!alive) return
+        setData(r)
+        setLoading(false)
+      })
+      .catch((e) => {
+        if (!alive) return
+        setError((e as Error).message || '리서치 데이터를 불러오지 못했습니다.')
+        setLoading(false)
+      })
     return () => {
       alive = false
     }
-  }, [market, symbol])
+  }, [market, symbol, reloadKey])
 
-  if (error) return <p className="muted small">{error}</p>
+  if (error && !data) {
+    return (
+      <div className="research-card">
+        <p className="error small" style={{ margin: '0 0 8px' }}>{error}</p>
+        <button type="button" className="small" onClick={() => setReloadKey((k) => k + 1)}>
+          ↻ 다시 시도
+        </button>
+      </div>
+    )
+  }
   if (!data) return <p className="muted small">리서치 데이터 불러오는 중…</p>
 
   const e = data.earnings
   const edBadge = earningsDdayBadge(e.days_until_earnings, e.next_earnings_date)
   return (
     <div className="research-hub">
+      <div className="account-head" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
+        <span className="muted small">
+          {error ? `⚠️ 갱신 실패 (${error})` : loading ? '최신 데이터 갱신 중…' : '종목·거시 통합 리서치'}
+        </span>
+        <button
+          type="button"
+          className="small"
+          disabled={loading}
+          title="거시 지표, 실적 일정, 최신 뉴스를 다시 불러옵니다"
+          onClick={() => setReloadKey((k) => k + 1)}
+        >
+          {loading ? '갱신 중…' : '↻ 새로고침'}
+        </button>
+      </div>
       <div className="research-card" title={data.macro.summary}>
         <div className="research-card-head">
           <span className="small"><b>🌡️ 거시 시장 온도</b></span>

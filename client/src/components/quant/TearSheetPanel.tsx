@@ -181,19 +181,27 @@ function RollingSvg({
 
 export default function TearSheetPanel({ tearsheet, title, subtitle, compact = false }: Props) {
   const [open, setOpen] = useState(!compact)
+  const [actionFeedback, setActionFeedback] = useState<'saved' | 'printed' | null>(null)
   if (!tearsheet) return null
   const m = tearsheet.metrics ?? {}
   const mr = tearsheet.monthly_returns
   const dds = tearsheet.top_drawdowns ?? []
 
+  const flashAction = (kind: 'saved' | 'printed') => {
+    setActionFeedback(kind)
+    setTimeout(() => setActionFeedback((cur) => (cur === kind ? null : cur)), 2500)
+  }
+
   const exportHtml = () => {
     const html = buildTearsheetHtml({ title, subtitle, tearsheet })
     downloadTearsheetHtml(title, html)
+    flashAction('saved')
   }
 
   const printReport = () => {
     const html = buildTearsheetHtml({ title, subtitle, tearsheet })
     printTearsheetHtml(html)
+    flashAction('printed')
   }
 
   return (
@@ -209,15 +217,15 @@ export default function TearSheetPanel({ tearsheet, title, subtitle, compact = f
           title="현재 전략·봇의 전체 성과 지표, 월별 수익률 달력, 최악 5대 낙폭 표를 독립 HTML 파일로 내려받습니다"
           onClick={exportHtml}
         >
-          📄 HTML 리포트 저장
+          {actionFeedback === 'saved' ? '✓ HTML 저장됨' : '📄 HTML 리포트 저장'}
         </button>
         <button
           type="button"
           className="small"
-          title="인쇄 또는 PDF 저장에 최적화된 깔끔한 성과 리포트 창을 엽니다"
+          title="인쇄 또는 PDF 저장에 최적화된 깔끔한 성과 리포트 인쇄 창을 엽니다"
           onClick={printReport}
         >
-          🖨️ 인쇄 / PDF
+          {actionFeedback === 'printed' ? '✓ 인쇄 창 열림' : '🖨️ 인쇄 / PDF'}
         </button>
         {compact && (
           <button type="button" className="small" onClick={() => setOpen((v) => !v)}>

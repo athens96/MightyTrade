@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { mcpApi, type McpScope, type McpTokenItem } from '../../api/mcp'
+import { copyTextSafely } from '../../lib/clipboard'
 import {
   buildMcpClientConfig,
   MCP_CLIENT_GUIDES,
@@ -16,8 +17,20 @@ export default function McpDeskPanel() {
   const [freshToken, setFreshToken] = useState<string | null>(null)
   const [clientTab, setClientTab] = useState<McpClientKind>('claude')
   const [copied, setCopied] = useState('')
+  const [copyErr, setCopyErr] = useState('')
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
+
+  const handleCopy = async (key: string, text: string) => {
+    setCopyErr('')
+    const ok = await copyTextSafely(text)
+    if (ok) {
+      setCopied(key)
+      setTimeout(() => setCopied((cur) => (cur === key ? '' : cur)), 2200)
+    } else {
+      setCopyErr('자동 복사에 실패했습니다 — 브라우저 권한을 확인하거나 텍스트를 직접 선택해 복사해 주세요.')
+    }
+  }
 
   const load = () => {
     mcpApi
@@ -118,6 +131,7 @@ export default function McpDeskPanel() {
       </form>
 
       {msg && <p className={msg.ok ? 'ok' : 'error'} style={{ marginTop: 8 }}>{msg.text}</p>}
+      {copyErr && <p className="warn-text small" style={{ marginTop: 6 }}>⚠️ {copyErr}</p>}
 
       {freshToken && (
         <div className="panel" style={{ marginTop: 10, borderColor: '#3fb950', background: 'rgba(63,185,80,.06)' }}>
@@ -127,10 +141,7 @@ export default function McpDeskPanel() {
             <button
               type="button"
               className="small primary"
-              onClick={() => {
-                navigator.clipboard?.writeText(freshToken)
-                setCopied('tok')
-              }}
+              onClick={() => void handleCopy('tok', freshToken)}
             >
               {copied === 'tok' ? '복사됨 ✓' : '토큰 복사'}
             </button>
@@ -208,10 +219,7 @@ export default function McpDeskPanel() {
           <button
             type="button"
             className="small"
-            onClick={() => {
-              navigator.clipboard?.writeText(endpoint)
-              setCopied('url')
-            }}
+            onClick={() => void handleCopy('url', endpoint)}
           >
             {copied === 'url' ? '복사됨 ✓' : 'URL 복사'}
           </button>
@@ -226,10 +234,7 @@ export default function McpDeskPanel() {
           <button
             type="button"
             className="small"
-            onClick={() => {
-              navigator.clipboard?.writeText(configSnippet)
-              setCopied('cfg')
-            }}
+            onClick={() => void handleCopy('cfg', configSnippet)}
           >
             {copied === 'cfg' ? 'JSON 복사됨 ✓' : '설정 JSON 복사'}
           </button>

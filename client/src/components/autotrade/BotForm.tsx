@@ -16,7 +16,13 @@ import { marketApi } from '../../api/market'
 import { quantApi, type MarketTimingMode, type PortfolioAsset, type PortfolioModelMeta, type PortfolioRole, type RebalanceMode, type RoiStep, type ScreenerPresetMeta, type ScreenerUniverseMeta, type StrategyMeta } from '../../api/quant'
 import type { Market, WatchItem } from '../../api/types'
 import { priceFormatter } from '../chart/format'
-import { formatMinutesKorean, normalizeRoiSteps, ROI_PRESETS } from '../../lib/botProtections'
+import {
+  diagnoseGuardConfig,
+  formatMinutesKorean,
+  GUARD_PRESETS,
+  normalizeRoiSteps,
+  ROI_PRESETS,
+} from '../../lib/botProtections'
 import { getParamHint } from '../../lib/paramHints'
 import { StrategyGuideBox } from '../GuideBox'
 
@@ -1557,6 +1563,61 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
 
         <fieldset className="costs" style={{ marginTop: 10 }}>
           <legend>🛑 서킷브레이커 · 연패 자동 휴식 (0이면 끔)</legend>
+          <div className="account-head" style={{ flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
+            <span className="muted small">다층 보호막 빠른 적용:</span>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {GUARD_PRESETS.map((pr) => (
+                <button
+                  key={pr.id}
+                  type="button"
+                  className="small"
+                  title={pr.description}
+                  onClick={() => {
+                    setAvoidEarningsDays(pr.values.avoid_earnings_days ?? 0)
+                    setSlWindowHours(pr.values.stoploss_window_hours ?? 0)
+                    setSlLimitCount(pr.values.stoploss_limit_count ?? 0)
+                    setSlLockHours(pr.values.stoploss_lock_hours ?? 0)
+                    setSymCooldownHours(pr.values.symbol_cooldown_hours ?? 0)
+                    setLpMinTrades(pr.values.low_profit_min_trades ?? 0)
+                    setLpMinPct(pr.values.low_profit_min_pct ?? 0)
+                    setLpLockHours(pr.values.low_profit_lock_hours ?? 0)
+                  }}
+                >
+                  {pr.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          {(() => {
+            const diag = diagnoseGuardConfig({
+              max_drawdown_pct: maxDdPct,
+              max_consecutive_losses: maxLossStreak,
+              cooldown_days: cooldownDays,
+              daily_loss_limit_pct: dailyLossPct,
+              avoid_earnings_days: avoidEarningsDays,
+              stoploss_window_hours: slWindowHours,
+              stoploss_limit_count: slLimitCount,
+              stoploss_lock_hours: slLockHours,
+              symbol_cooldown_hours: symCooldownHours,
+              low_profit_min_trades: lpMinTrades,
+              low_profit_min_pct: lpMinPct,
+              low_profit_lock_hours: lpLockHours,
+            })
+            return (
+              <>
+                {diag.warnings.map((w, idx) => (
+                  <p key={idx} className="warn-text small" style={{ margin: '0 0 6px' }}>
+                    ⚠️ {w}
+                  </p>
+                ))}
+                <p className="muted small" style={{ margin: '0 0 8px' }}>
+                  {diag.active.length > 0
+                    ? `✓ 작동 중인 보호막: ${diag.active.join(' · ')}`
+                    : '현재 켜진 보호막이 없습니다. 위 프리셋을 누르거나 원하는 항목을 1 이상 입력하세요.'}
+                </p>
+              </>
+            )
+          })()}
           <div className="modal-grid">
             <label title="봇 평가자산이 원금(또는 최고점) 대비 이 비율(%) 이상 줄어들면 즉시 봇을 끄고 보호 잠금합니다">
               <span>최대 허용 낙폭 (%)</span>

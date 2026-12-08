@@ -15,6 +15,7 @@ import McpDeskPanel from '../components/settings/McpDeskPanel'
 import NotificationGuideModal from '../components/settings/NotificationGuideModal'
 import TossGuideModal from '../components/settings/TossGuideModal'
 import { TELEGRAM_REMOTE_COMMANDS } from '../lib/botProtections'
+import { copyTextSafely } from '../lib/clipboard'
 import { FEATURE_GUIDES } from '../lib/featureGuides'
 import {
   KIWOOM_QUICK_CARDS,
@@ -985,9 +986,10 @@ export default function SettingsPage() {
                   <button
                     type="button"
                     className="small"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(`${window.location.origin}${notify.telegram_webhook_path}`)
-                      setTgCopied('url')
+                    onClick={async () => {
+                      const ok = await copyTextSafely(`${window.location.origin}${notify.telegram_webhook_path}`)
+                      setTgCopied(ok ? 'url' : 'fail')
+                      setTimeout(() => setTgCopied(''), 2200)
                     }}
                   >
                     {tgCopied === 'url' ? '복사됨 ✓' : 'URL 복사'}
@@ -999,13 +1001,31 @@ export default function SettingsPage() {
                   <button
                     type="button"
                     className="small"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(notify.telegram_webhook_secret ?? '')
-                      setTgCopied('sec')
+                    onClick={async () => {
+                      const ok = await copyTextSafely(notify.telegram_webhook_secret ?? '')
+                      setTgCopied(ok ? 'sec' : 'fail')
+                      setTimeout(() => setTgCopied(''), 2200)
                     }}
                   >
                     {tgCopied === 'sec' ? '복사됨 ✓' : '토큰 복사'}
                   </button>
+                </p>
+                {tgCopied === 'fail' && (
+                  <p className="warn-text small" style={{ margin: '0 0 6px' }}>
+                    ⚠️ 자동 복사에 실패했습니다 — 위 텍스트를 직접 선택해 복사해 주세요.
+                  </p>
+                )}
+                <ul className="small muted" style={{ margin: 0, paddingLeft: 18 }}>
+                  {TELEGRAM_REMOTE_COMMANDS.map((c) => (
+                    <li key={c.cmd}><code>{c.cmd}</code> — {c.desc}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {tgRemoteEnabled && (!notify?.telegram_webhook_path || !notify?.telegram_webhook_secret) && (
+              <div style={{ marginTop: 8 }}>
+                <p className="small muted" style={{ margin: '0 0 6px' }}>
+                  💡 아래 <b>알림 설정 저장</b> 버튼을 누르면 본인 계정 전용 <b>웹훅 수신 URL</b>과 <b>Secret Token</b>이 자동으로 발급됩니다.
                 </p>
                 <ul className="small muted" style={{ margin: 0, paddingLeft: 18 }}>
                   {TELEGRAM_REMOTE_COMMANDS.map((c) => (

@@ -207,11 +207,46 @@ export function downloadTearsheetHtml(title: string, html: string): void {
 }
 
 export function printTearsheetHtml(html: string): void {
-  const w = window.open('', '_blank', 'noopener,noreferrer,width=1024,height=800')
-  if (!w) return
-  w.document.open()
-  w.document.write(html)
-  w.document.close()
-  w.focus()
-  setTimeout(() => w.print(), 250)
+  if (typeof document === 'undefined' || !document.body) return
+  // Use a hidden same-origin iframe instead of window.open(..., 'noopener') which returns null
+  // per the HTML spec and silently fails (or gets blocked by popup blockers).
+  const iframe = document.createElement('iframe')
+  iframe.setAttribute('aria-hidden', 'true')
+  iframe.style.position = 'fixed'
+  iframe.style.width = '0'
+  iframe.style.height = '0'
+  iframe.style.border = '0'
+  iframe.style.opacity = '0'
+  iframe.style.pointerEvents = 'none'
+
+  let printed = false
+  let fallbackTimer: ReturnType<typeof setTimeout> | null = null
+  const cleanup = () => {
+    if (fallbackTimer) {
+      clearTimeout(fallbackTimer)
+      fallbackTimer = null
+    }
+    if (iframe.parentNode) iframe.parentNode.removeChild(iframe)
+  }
+  const triggerPrint = () => {
+    if (printed) return
+    printed = true
+    const win = iframe.contentWindow
+    if (!win) {
+      cleanup()
+      return
+    }
+    try {
+      win.addEventListener?.('afterprint', cleanup, { once: true })
+      win.focus()
+      win.print()
+    } finally {
+      setTimeout(cleanup, 60_000)
+    }
+  }
+
+  iframe.onload = triggerPrint
+  iframe.srcdoc = html
+  document.body.appendChild(iframe)
+  fallbackTimer = setTimeout(triggerPrint, 300)
 }
