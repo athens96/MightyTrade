@@ -152,7 +152,7 @@ export const KIWOOM_SECURITY_POINTS: KiwoomSecurityPoint[] = [
   {
     icon: '🚦',
     title: '자동 유량 제어 (Rate Limiter)',
-    desc: '키움 REST API 초당 호출 제한(실전 초당 5회·모의 제한)을 넘지 않도록 Rust 서버가 자동으로 요청 간격을 조절합니다.',
+    desc: '키움 REST API 초당 호출 제한(실전 초당 3회·모의 초당 2회)을 넘지 않도록 Rust 서버가 자동으로 요청 간격과 재시도를 조절합니다.',
   },
 ]
 

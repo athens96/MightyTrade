@@ -11,8 +11,8 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex as SyncMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_tungstenite::tungstenite::Message;
@@ -29,7 +29,187 @@ pub const KIWOOM_MOCK_WS_URL: &str = "wss://mockapi.kiwoom.com:10000/api/dostk/w
 pub const KIWOOM_LIVE_US_WS_URL: &str = "wss://api.kiwoom.com:10000/api/us/websocket";
 pub const KIWOOM_MOCK_US_WS_URL: &str = "wss://mockapi.kiwoom.com:10000/api/us/websocket";
 pub const KIWOOM_TOKENS: &str = "integration_tokens";
+pub const KIWOOM_LIVE_MAX_RPS: usize = 3;
+pub const KIWOOM_MOCK_MAX_RPS: usize = 2;
+const KIWOOM_RATE_WINDOW_MS: u64 = 1100;
+const KIWOOM_MAX_ATTEMPTS: usize = 4;
+const KIWOOM_MAX_RETRY_AFTER_SECS: f64 = 5.0;
 const TOKEN_MARGIN_SECS: f64 = 300.0;
+
+fn parse_rps_env(var: &str, default: usize) -> usize {
+    std::env::var(var)
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 20))
+        .unwrap_or(default)
+}
+
+pub fn kiwoom_max_rps(is_mock: bool) -> usize {
+    if is_mock {
+        parse_rps_env("KIWOOM_MOCK_MAX_RPS", KIWOOM_MOCK_MAX_RPS)
+    } else {
+        parse_rps_env("KIWOOM_LIVE_MAX_RPS", KIWOOM_LIVE_MAX_RPS)
+    }
+}
+
+pub fn kiwoom_min_gap(max_per_window: usize, window: Duration) -> Duration {
+    let rps = max_per_window.max(1) as u64;
+    let ms = window.as_millis() as u64;
+    Duration::from_millis(ms.saturating_add(rps - 1) / rps)
+}
+
+/// Sliding-window + minimum-spacing + shared-cooldown rate limiter for Kiwoom REST API.
+///
+/// Guarantees at most `max_per_window` requests inside any rolling `window` (default:
+/// live 3 req / 1100ms with 367ms min gap; mock 2 req / 1100ms with 550ms min gap)
+/// and broadcasts 429/rate-limit cooldowns instantaneously across concurrent callers.
+#[derive(Debug)]
+pub struct KiwoomRateLimiter {
+    max_per_window: usize,
+    window: Duration,
+    min_gap: Duration,
+    recent: AsyncMutex<VecDeque<Instant>>,
+    cooldown_until: SyncMutex<Option<Instant>>,
+}
+
+impl KiwoomRateLimiter {
+    pub fn new(max_per_window: usize, window: Duration) -> Self {
+        let max_per_window = max_per_window.max(1);
+        let min_gap = kiwoom_min_gap(max_per_window, window);
+        Self {
+            max_per_window,
+            window,
+            min_gap,
+            recent: AsyncMutex::new(VecDeque::with_capacity(max_per_window + 1)),
+            cooldown_until: SyncMutex::new(None),
+        }
+    }
+
+    pub fn for_env(is_mock: bool) -> Self {
+        Self::new(
+            kiwoom_max_rps(is_mock),
+            Duration::from_millis(KIWOOM_RATE_WINDOW_MS),
+        )
+    }
+
+    pub fn max_per_window(&self) -> usize {
+        self.max_per_window
+    }
+
+    pub fn min_gap(&self) -> Duration {
+        self.min_gap
+    }
+
+    fn cooldown_remaining(&self, now: Instant) -> Duration {
+        let Ok(mut guard) = self.cooldown_until.lock() else {
+            return Duration::ZERO;
+        };
+        match *guard {
+            Some(until) if until > now => until.saturating_duration_since(now),
+            Some(_) => {
+                *guard = None;
+                Duration::ZERO
+            }
+            None => Duration::ZERO,
+        }
+    }
+
+    /// Push back all queued and upcoming callers sharing this Kiwoom key after a 429 / return_code=5.
+    pub fn penalize(&self, wait: Duration) {
+        if wait.is_zero() {
+            return;
+        }
+        let until = Instant::now() + wait;
+        if let Ok(mut guard) = self.cooldown_until.lock() {
+            *guard = Some(match *guard {
+                Some(prev) if prev > until => prev,
+                _ => until,
+            });
+        }
+    }
+
+    pub async fn acquire(&self) {
+        let mut recent = self.recent.lock().await;
+        loop {
+            let now = Instant::now();
+            while recent
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) >= self.window)
+            {
+                recent.pop_front();
+            }
+            let w_cd = self.cooldown_remaining(now);
+            let w_gap = recent
+                .back()
+                .map(|last| self.min_gap.saturating_sub(now.saturating_duration_since(*last)))
+                .unwrap_or(Duration::ZERO);
+            let w_win = if recent.len() >= self.max_per_window {
+                recent
+                    .front()
+                    .map(|oldest| {
+                        self.window
+                            .saturating_sub(now.saturating_duration_since(*oldest))
+                    })
+                    .unwrap_or(Duration::ZERO)
+            } else {
+                Duration::ZERO
+            };
+            let wait = w_cd.max(w_gap).max(w_win);
+            if wait.is_zero() {
+                recent.push_back(now);
+                return;
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
+fn shared_kiwoom_limiter(tok_id: &str, is_mock: bool) -> Arc<KiwoomRateLimiter> {
+    static LIMITERS: OnceLock<DashMap<String, Arc<KiwoomRateLimiter>>> = OnceLock::new();
+    let map = LIMITERS.get_or_init(DashMap::new);
+    map.entry(tok_id.to_string())
+        .or_insert_with(|| Arc::new(KiwoomRateLimiter::for_env(is_mock)))
+        .clone()
+}
+
+pub fn is_kiwoom_rate_limit(status: u16, ret_code: i64, msg: &str) -> bool {
+    if status == 429 || ret_code == 5 {
+        return true;
+    }
+    let lower = msg.to_lowercase();
+    msg.contains("허용된 요청")
+        || msg.contains("요청 개수")
+        || msg.contains("요청개수")
+        || msg.contains("호출 횟수")
+        || msg.contains("호출횟수")
+        || msg.contains("유량")
+        || msg.contains("초당")
+        || msg.contains("조회 제한")
+        || msg.contains("조회제한")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+}
+
+fn rate_limit_backoff(attempt: usize, retry_after_secs: Option<f64>) -> Duration {
+    let exp_ms = match attempt {
+        0 => 1_000,
+        1 => 2_000,
+        _ => 3_500,
+    };
+    let base = Duration::from_millis(exp_ms);
+    let from_hdr = retry_after_secs
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(|s| Duration::from_secs_f64(s.min(KIWOOM_MAX_RETRY_AFTER_SECS)));
+    from_hdr.map_or(base, |h| h.max(base))
+}
+
+fn is_fatal_kiwoom_err(e: &ApiError) -> bool {
+    e.status == 429
+        || e.code == "kiwoom_rate_limited"
+        || e.code == "kiwoom_unreachable"
+        || e.code == "kiwoom_retry_exhausted"
+        || e.code.starts_with("kiwoom_auth_")
+}
 
 #[async_trait]
 pub trait KiwoomHttpOverride: Send + Sync {
@@ -302,7 +482,7 @@ pub struct KiwoomClient {
     http: Client,
     tok_id: String,
     mem: AsyncMutex<(Option<String>, f64)>,
-    pace: AsyncMutex<Instant>,
+    limiter: Arc<KiwoomRateLimiter>,
     us_exch_cache: DashMap<String, String>,
     override_backend: Option<Arc<dyn KiwoomHttpOverride>>,
 }
@@ -340,6 +520,11 @@ impl KiwoomClient {
             KIWOOM_LIVE_US_WS_URL.to_string()
         };
         let tok_id = kiwoom_token_id(&appkey, is_mock);
+        let limiter = if override_backend.is_some() {
+            Arc::new(KiwoomRateLimiter::for_env(is_mock))
+        } else {
+            shared_kiwoom_limiter(&tok_id, is_mock)
+        };
         Ok(Self {
             is_mock,
             base_url,
@@ -353,10 +538,14 @@ impl KiwoomClient {
             http,
             tok_id,
             mem: AsyncMutex::new((None, 0.0)),
-            pace: AsyncMutex::new(Instant::now() - Duration::from_secs(2)),
+            limiter,
             us_exch_cache: DashMap::new(),
             override_backend,
         })
+    }
+
+    pub fn limiter(&self) -> &Arc<KiwoomRateLimiter> {
+        &self.limiter
     }
 
     pub fn ws_url(&self) -> &str {
@@ -393,17 +582,7 @@ impl KiwoomClient {
         if self.override_backend.is_some() {
             return;
         }
-        let min_gap = if self.is_mock {
-            Duration::from_millis(550)
-        } else {
-            Duration::from_millis(210)
-        };
-        let mut last = self.pace.lock().await;
-        let elapsed = last.elapsed();
-        if elapsed < min_gap {
-            tokio::time::sleep(min_gap - elapsed).await;
-        }
-        *last = Instant::now();
+        self.limiter.acquire().await;
     }
 
     async fn issue_token(&self) -> ApiResult<(String, f64)> {
@@ -411,6 +590,7 @@ impl KiwoomClient {
             ov.verify(self.is_mock, &self.appkey, &self.secretkey).await?;
             return Ok(("fake-kiwoom-token".to_string(), now_secs() + 3600.0));
         }
+        self.pace_request().await;
         let body = json!({
             "grant_type": "client_credentials",
             "appkey": self.appkey,
@@ -426,6 +606,11 @@ impl KiwoomClient {
             .await
             .map_err(|e| ApiError::bad_gateway("kiwoom_unreachable", e.to_string()))?;
         let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<f64>().ok());
         let parsed: Value = resp.json().await.unwrap_or_else(|_| json!({}));
         let ret_code = parsed
             .get("return_code")
@@ -437,6 +622,13 @@ impl KiwoomClient {
                 .or_else(|| parsed.get("error_description"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("키움 인증 토큰 발급에 실패했습니다");
+            if is_kiwoom_rate_limit(status, ret_code, msg) {
+                self.limiter.penalize(rate_limit_backoff(0, retry_after));
+                return Err(ApiError::too_many_requests(
+                    "kiwoom_rate_limited",
+                    format!("[키움 au10001] {msg}"),
+                ));
+            }
             return Err(ApiError::bad_gateway(
                 format!("kiwoom_auth_{ret_code}"),
                 msg.to_string(),
@@ -540,7 +732,7 @@ impl KiwoomClient {
         }
 
         let mut token = self.get_token(false, None).await?;
-        for attempt in 0..3 {
+        for attempt in 0..KIWOOM_MAX_ATTEMPTS {
             self.pace_request().await;
             let resp = self
                 .http
@@ -555,6 +747,11 @@ impl KiwoomClient {
                 .await
                 .map_err(|e| ApiError::bad_gateway("kiwoom_unreachable", e.to_string()))?;
             let status = resp.status().as_u16();
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<f64>().ok());
             let resp_cont = resp
                 .headers()
                 .get("cont-yn")
@@ -577,28 +774,36 @@ impl KiwoomClient {
                 token = self.get_token(true, Some(&token)).await?;
                 continue;
             }
-            if status == 429 && attempt < 2 {
-                tokio::time::sleep(Duration::from_millis(800)).await;
-                continue;
-            }
-            if status >= 400 {
-                let msg = parsed
-                    .get("return_msg")
-                    .or_else(|| parsed.get("msg1"))
-                    .or_else(|| parsed.get("message"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("키움 API 요청 실패");
-                return Err(map_kiwoom_error(status, api_id, msg));
-            }
             let ret_code = parsed
                 .get("return_code")
                 .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
                 .unwrap_or(0);
+            let msg = parsed
+                .get("return_msg")
+                .or_else(|| parsed.get("msg1"))
+                .or_else(|| parsed.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(if status >= 400 {
+                    "키움 API 요청 실패"
+                } else {
+                    "키움 API 오류"
+                });
+
+            if (status >= 400 || ret_code != 0) && is_kiwoom_rate_limit(status, ret_code, msg) {
+                let backoff = rate_limit_backoff(attempt, retry_after);
+                self.limiter.penalize(backoff);
+                if attempt + 1 < KIWOOM_MAX_ATTEMPTS {
+                    continue;
+                }
+                return Err(ApiError::too_many_requests(
+                    "kiwoom_rate_limited",
+                    format!("[키움 {api_id}] {msg}"),
+                ));
+            }
+            if status >= 400 {
+                return Err(map_kiwoom_error(status, api_id, msg));
+            }
             if ret_code != 0 {
-                let msg = parsed
-                    .get("return_msg")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("키움 API 오류");
                 if (ret_code == 8005 || msg.contains("토큰") || msg.to_lowercase().contains("token"))
                     && attempt == 0
                 {
@@ -783,10 +988,11 @@ impl KiwoomClient {
         let p = |k: &str| params.and_then(|m| m.get(k)).map(|s| s.as_str()).unwrap_or("");
 
         if method == "GET" && path == "/api/v1/prices" {
+            let mut seen = HashSet::new();
             let syms: Vec<&str> = p("symbols")
                 .split(',')
                 .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && seen.insert(*s))
                 .collect();
             if syms.len() == 1 {
                 let row = self.fetch_price(syms[0]).await?;
@@ -798,11 +1004,7 @@ impl KiwoomClient {
                 match self.fetch_price(sym).await {
                     Ok(row) => rows.push(row),
                     Err(e) => {
-                        let stop = e.status == 429
-                            || e.code == "kiwoom_unreachable"
-                            || e.code == "kiwoom_retry_exhausted"
-                            || e.code.starts_with("kiwoom_auth_");
-                        if stop {
+                        if is_fatal_kiwoom_err(&e) {
                             fatal_err = Some(e);
                             break;
                         }
@@ -1061,7 +1263,13 @@ impl KiwoomClient {
                             }));
                         }
                     }
-                    Err(e) => last_err = Some(e),
+                    Err(e) => {
+                        let fatal = is_fatal_kiwoom_err(&e);
+                        last_err = Some(e);
+                        if fatal {
+                            break;
+                        }
+                    }
                 }
             }
             Err(last_err.unwrap_or_else(|| ApiError::not_found("stock_not_found", sym)))
@@ -1180,7 +1388,13 @@ impl KiwoomClient {
                         }
                         last_ok = Some(triple);
                     }
-                    Err(e) => last_err = Some(e),
+                    Err(e) => {
+                        let fatal = is_fatal_kiwoom_err(&e);
+                        last_err = Some(e);
+                        if fatal {
+                            break;
+                        }
+                    }
                 }
             }
             if let Some(triple) = resolved.or(last_ok) {
@@ -1831,7 +2045,7 @@ impl KiwoomClient {
 
     async fn fetch_sellable_quantity(&self, sym: &str) -> ApiResult<Value> {
         if !is_kr_symbol(sym) {
-            if let Ok((usv, _, _)) = self
+            match self
                 .tr_post(
                     "/api/us/acnt",
                     "ust21070",
@@ -1841,18 +2055,26 @@ impl KiwoomClient {
                 )
                 .await
             {
-                let rows = first_arr(&usv, &["result_list", "result_lsit", "output"]);
-                if let Some(r) = rows.iter().find(|r| {
-                    first_str(r, &["stk_cd", "symb"]).is_some_and(|s| s.eq_ignore_ascii_case(sym))
-                }) {
-                    let q = parse_kiwoom_abs(
-                        r.get("sell_alowq")
-                            .or_else(|| r.get("poss_qty"))
-                            .or_else(|| r.get("qty")),
-                    )
-                    .unwrap_or(0.0);
+                Ok((usv, _, _)) => {
+                    let rows = first_arr(&usv, &["result_list", "result_lsit", "output"]);
+                    let q = rows
+                        .iter()
+                        .find(|r| {
+                            first_str(r, &["stk_cd", "symb"])
+                                .is_some_and(|s| s.eq_ignore_ascii_case(sym))
+                        })
+                        .and_then(|r| {
+                            parse_kiwoom_abs(
+                                r.get("sell_alowq")
+                                    .or_else(|| r.get("poss_qty"))
+                                    .or_else(|| r.get("qty")),
+                            )
+                        })
+                        .unwrap_or(0.0);
                     return Ok(json!({ "sellableQuantity": q }));
                 }
+                Err(e) if is_fatal_kiwoom_err(&e) => return Err(e),
+                Err(_) => {}
             }
         }
         let holdings = self.fetch_holdings().await?;
@@ -2344,6 +2566,45 @@ fn default_us_seed(market_code: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+    use crate::storage::sqlite_store::SqliteStore;
+    use axum::{routing::post, Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    fn test_store_and_crypto() -> (TempDir, Arc<dyn Store>, Arc<Crypto>) {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config::test_default(dir.path().to_path_buf());
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::new(dir.path(), "test.db").unwrap());
+        let crypto = Arc::new(Crypto::from_config(&cfg).unwrap());
+        (dir, store, crypto)
+    }
+
+    fn test_client_with_base(
+        base_url: String,
+        is_mock: bool,
+        limiter: Arc<KiwoomRateLimiter>,
+    ) -> (TempDir, KiwoomClient) {
+        let (dir, store, crypto) = test_store_and_crypto();
+        let http = Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let mut client = KiwoomClient::new(
+            "test_app_key".to_string(),
+            "test_secret_key".to_string(),
+            "5012345610".to_string(),
+            is_mock,
+            store,
+            crypto,
+            http,
+            None,
+        )
+        .unwrap();
+        client.base_url = base_url;
+        client.limiter = limiter;
+        (dir, client)
+    }
 
     #[test]
     fn parses_signed_kiwoom_numbers_and_strips_kr_prefix() {
@@ -2363,5 +2624,270 @@ mod tests {
         assert!(cal_kr.get("today").is_some());
         let cal_us = synthesize_market_calendar("US");
         assert!(cal_us.get("today").is_some());
+    }
+
+    #[test]
+    fn live_and_mock_rate_limiter_defaults_enforce_3_and_2_rps() {
+        let live = KiwoomRateLimiter::new(KIWOOM_LIVE_MAX_RPS, Duration::from_millis(KIWOOM_RATE_WINDOW_MS));
+        assert_eq!(live.max_per_window(), 3);
+        assert_eq!(live.min_gap(), Duration::from_millis(367));
+        // 3 consecutive gaps strictly exceed 1000ms to prevent 4 calls in any 1s server window
+        assert!(live.min_gap().as_millis() * 3 > 1000);
+
+        let mock = KiwoomRateLimiter::new(KIWOOM_MOCK_MAX_RPS, Duration::from_millis(KIWOOM_RATE_WINDOW_MS));
+        assert_eq!(mock.max_per_window(), 2);
+        assert_eq!(mock.min_gap(), Duration::from_millis(550));
+    }
+
+    #[test]
+    fn detects_kiwoom_rate_limit_signals_and_computes_backoff() {
+        assert!(is_kiwoom_rate_limit(429, 0, ""));
+        assert!(is_kiwoom_rate_limit(200, 5, "허용된 요청 개수를 초과하였습니다."));
+        assert!(is_kiwoom_rate_limit(200, 99, "초당 호출 횟수를 초과했습니다"));
+        assert!(is_kiwoom_rate_limit(400, 0, "Too Many Requests"));
+        assert!(!is_kiwoom_rate_limit(200, 8005, "유효하지 않은 토큰입니다"));
+        assert!(!is_kiwoom_rate_limit(200, 2, "종목코드 오류"));
+
+        assert_eq!(rate_limit_backoff(0, None), Duration::from_millis(1_000));
+        assert_eq!(rate_limit_backoff(1, None), Duration::from_millis(2_000));
+        assert_eq!(rate_limit_backoff(2, None), Duration::from_millis(3_500));
+        assert_eq!(rate_limit_backoff(0, Some(2.5)), Duration::from_millis(2_500));
+        assert_eq!(rate_limit_backoff(0, Some(30.0)), Duration::from_millis(5_000));
+    }
+
+    #[test]
+    fn shared_limiter_is_reused_per_appkey_and_isolated_by_env() {
+        let (_dir, store, crypto) = test_store_and_crypto();
+        let http = Client::new();
+
+        let c1 = KiwoomClient::new(
+            "shared_appkey_alpha".into(),
+            "sec".into(),
+            "1111".into(),
+            false,
+            store.clone(),
+            crypto.clone(),
+            http.clone(),
+            None,
+        )
+        .unwrap();
+        let c2 = KiwoomClient::new(
+            "shared_appkey_alpha".into(),
+            "sec".into(),
+            "2222".into(),
+            false,
+            store.clone(),
+            crypto.clone(),
+            http.clone(),
+            None,
+        )
+        .unwrap();
+        let c_mock = KiwoomClient::new(
+            "shared_appkey_alpha".into(),
+            "sec".into(),
+            "1111".into(),
+            true,
+            store.clone(),
+            crypto.clone(),
+            http.clone(),
+            None,
+        )
+        .unwrap();
+        let c_other = KiwoomClient::new(
+            "shared_appkey_beta".into(),
+            "sec".into(),
+            "1111".into(),
+            false,
+            store,
+            crypto,
+            http,
+            None,
+        )
+        .unwrap();
+
+        assert!(Arc::ptr_eq(c1.limiter(), c2.limiter()));
+        assert!(!Arc::ptr_eq(c1.limiter(), c_mock.limiter()));
+        assert!(!Arc::ptr_eq(c1.limiter(), c_other.limiter()));
+    }
+
+    #[tokio::test]
+    async fn sliding_window_limiter_enforces_3_per_window_and_shared_penalize() {
+        let window = Duration::from_millis(120);
+        let limiter = Arc::new(KiwoomRateLimiter::new(3, window));
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let l = limiter.clone();
+            handles.push(tokio::spawn(async move {
+                l.acquire().await;
+                Instant::now()
+            }));
+        }
+        let mut times = Vec::new();
+        for h in handles {
+            times.push(h.await.unwrap());
+        }
+        times.sort();
+
+        // Consecutive slots must respect min_gap (40ms, small OS timer tolerance)
+        for pair in times.windows(2) {
+            let gap = pair[1].saturating_duration_since(pair[0]);
+            assert!(
+                gap >= Duration::from_millis(32),
+                "expected consecutive gap >= 32ms, got {gap:?}"
+            );
+        }
+        // 4th request must fall outside the 120ms rolling window of the 1st request
+        assert!(
+            times[3].saturating_duration_since(times[0]) >= Duration::from_millis(110),
+            "4th request entered 3-req rolling window: {:?}",
+            times[3].saturating_duration_since(times[0])
+        );
+        assert!(
+            times[4].saturating_duration_since(times[1]) >= Duration::from_millis(110),
+            "5th request entered 3-req rolling window: {:?}",
+            times[4].saturating_duration_since(times[1])
+        );
+
+        // Shared 429 cooldown pushes back the next acquire immediately
+        limiter.penalize(Duration::from_millis(90));
+        let t0 = Instant::now();
+        limiter.acquire().await;
+        let waited = t0.elapsed();
+        assert!(
+            waited >= Duration::from_millis(75),
+            "expected penalize wait >= 75ms, got {waited:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tr_post_retries_kiwoom_return_code_5_and_succeeds() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let app = Router::new()
+            .route(
+                "/oauth2/token",
+                post(|| async {
+                    Json(json!({
+                        "return_code": 0,
+                        "token": "tok_live_test",
+                        "expires_dt": "20991231235959",
+                    }))
+                }),
+            )
+            .route(
+                "/api/dostk/stkinfo",
+                post(move || {
+                    let hits = hits_clone.clone();
+                    async move {
+                        let n = hits.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            Json(json!({
+                                "return_code": 5,
+                                "return_msg": "허용된 요청 개수를 초과하였습니다."
+                            }))
+                        } else {
+                            Json(json!({
+                                "return_code": 0,
+                                "cur_prc": "+72000",
+                                "stk_nm": "삼성전자",
+                            }))
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let limiter = Arc::new(KiwoomRateLimiter::new(3, Duration::from_millis(30)));
+        let (_dir, client) = test_client_with_base(format!("http://{addr}"), false, limiter);
+        let (val, _, _) = client
+            .tr_post("/api/dostk/stkinfo", "ka10001", &json!({ "stk_cd": "005930" }), "N", "")
+            .await
+            .expect("should succeed after return_code=5 retry");
+        assert_eq!(val["cur_prc"], json!("+72000"));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    struct RateLimitedOverride {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl KiwoomHttpOverride for RateLimitedOverride {
+        async fn tr_post(
+            &self,
+            _is_mock: bool,
+            _path: &str,
+            api_id: &str,
+            _body: &Value,
+            _cont_yn: &str,
+            _next_key: &str,
+        ) -> ApiResult<Value> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if api_id == "usa10098" {
+                return Ok(json!({ "list": [{ "stex_tp": "ND" }] }));
+            }
+            if api_id == "ust21070" {
+                return Ok(json!({ "result_list": [] }));
+            }
+            Err(ApiError::too_many_requests(
+                "kiwoom_rate_limited",
+                "허용된 요청 개수를 초과하였습니다.",
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn us_fallback_and_sellable_qty_do_not_waste_extra_calls_on_rate_limit() {
+        let (_dir, store, crypto) = test_store_and_crypto();
+        let ov = Arc::new(RateLimitedOverride {
+            calls: AtomicUsize::new(0),
+        });
+        let client = KiwoomClient::new(
+            "ov_app".into(),
+            "ov_sec".into(),
+            "1234".into(),
+            false,
+            store,
+            crypto,
+            Client::new(),
+            Some(ov.clone()),
+        )
+        .unwrap();
+
+        // 1) US sellable quantity with empty ust21070 result returns 0 in a single call (no fallback to fetch_holdings)
+        let sq = client
+            .canonical_request(
+                "GET",
+                "/api/v1/sellable-quantity",
+                Some(&HashMap::from([("symbol".into(), "AAPL".into())])),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sq["sellableQuantity"], json!(0.0));
+        assert_eq!(ov.calls.load(Ordering::SeqCst), 1);
+
+        // 2) US price 429 aborts exchange fallback & multi-symbol loop immediately
+        ov.calls.store(0, Ordering::SeqCst);
+        let err = client
+            .canonical_request(
+                "GET",
+                "/api/v1/prices",
+                Some(&HashMap::from([("symbols".into(), "AAPL,NVDA,AAPL".into())])),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 429);
+        assert_eq!(err.code, "kiwoom_rate_limited");
+        // 1 call for usa10098 (exch lookup) + 1 call for usa20100 (429 -> immediately aborts without NY/NA or NVDA!)
+        assert_eq!(ov.calls.load(Ordering::SeqCst), 2);
     }
 }
