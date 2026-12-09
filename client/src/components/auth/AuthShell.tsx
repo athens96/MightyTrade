@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { getUsMarketHoursKst } from '../../lib/usMarketHours'
 
 /**
  * Backdrop for the signed-out screens (login, OTP): a slowly scrolling candlestick chart and a
@@ -48,19 +49,16 @@ function useNow(everyMs: number) {
 }
 
 const hm = (d: Date, timeZone: string) =>
-  d.toLocaleTimeString('ko-KR', { timeZone, hour: '2-digit', minute: '2-digit', hour12: false })
+  d.toLocaleTimeString('ko-KR', { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
 
 function tapeItems(now: Date) {
-  // US regular session 09:30–16:00 New York time, shown in KST (13h ahead in summer, 14h in winter)
-  const hour = (tz: string) => Number(now.toLocaleString('en-US', { timeZone: tz, hour: 'numeric', hour12: false })) % 24
-  const offset = (hour('Asia/Seoul') - hour('America/New_York') + 24) % 24
-  const usOpen = `${String((9 + offset) % 24).padStart(2, '0')}:30`
-  const usClose = `${String((16 + offset) % 24).padStart(2, '0')}:00`
+  const us = getUsMarketHoursKst(now)
   return [
     { label: '서울', value: hm(now, 'Asia/Seoul') },
     { label: '뉴욕', value: hm(now, 'America/New_York') },
     { label: '국내 정규장', value: '09:00–15:30' },
-    { label: '미국 정규장', value: `${usOpen}–${usClose} (KST)` },
+    { label: '미국 정규장', value: `${us.regularMarket} (KST)` },
+    { label: '미국 데이·프리', value: `${us.dayMarket} · ${us.preMarket}` },
     { label: '', value: '실시간 시세·호가' },
     { label: '', value: '퀀트 랩 백테스트' },
     { label: '', value: '자동매매 봇' },

@@ -5,7 +5,10 @@
 //! unified canonical broker request translation (KR + US stocks), and WebSocket condition search.
 
 use async_trait::async_trait;
-use chrono::{Datelike, Duration as ChronoDuration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc, Weekday};
+use chrono::{
+    DateTime, Datelike, Duration as ChronoDuration, FixedOffset, NaiveDate, NaiveDateTime,
+    TimeZone, Utc, Weekday,
+};
 use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
@@ -375,45 +378,166 @@ fn parse_us_et_minute_rfc3339(raw: &str) -> Option<String> {
         format!("{}00", &d[..12])
     };
     let ndt = NaiveDateTime::parse_from_str(&padded, "%Y%m%d%H%M%S").ok()?;
-    let off_hrs = if is_us_dst(ndt.date()) { -4 } else { -5 };
-    let et = FixedOffset::east_opt(off_hrs * 3600)?;
+    let et = us_eastern_offset_local(ndt);
     let aware = et.from_local_datetime(&ndt).single()?;
     Some(aware.with_timezone(&Utc).to_rfc3339())
 }
 
-fn is_us_dst(date: NaiveDate) -> bool {
-    let year = date.year();
-    // 2nd Sunday of March
-    let mar1 = NaiveDate::from_ymd_opt(year, 3, 1).unwrap();
-    let mar_sun_offset = (7 - mar1.weekday().num_days_from_sunday()) % 7;
-    let dst_start = mar1 + ChronoDuration::days((mar_sun_offset + 7) as i64);
-    // 1st Sunday of November
-    let nov1 = NaiveDate::from_ymd_opt(year, 11, 1).unwrap();
-    let nov_sun_offset = (7 - nov1.weekday().num_days_from_sunday()) % 7;
-    let dst_end = nov1 + ChronoDuration::days(nov_sun_offset as i64);
-    date >= dst_start && date < dst_end
+fn nth_weekday_of_month(year: i32, month: u32, wd: Weekday, n: u32) -> NaiveDate {
+    let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
+    let diff = (wd.num_days_from_monday() + 7 - first.weekday().num_days_from_monday()) % 7;
+    first + ChronoDuration::days((diff + 7 * (n - 1)) as i64)
 }
 
-fn prev_weekday(mut d: NaiveDate) -> NaiveDate {
+fn last_weekday_of_month(year: i32, month: u32, wd: Weekday) -> NaiveDate {
+    let (ny, nm) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let last = NaiveDate::from_ymd_opt(ny, nm, 1).unwrap() - ChronoDuration::days(1);
+    let diff = (last.weekday().num_days_from_monday() + 7 - wd.num_days_from_monday()) % 7;
+    last - ChronoDuration::days(diff as i64)
+}
+
+fn easter_sunday(year: i32) -> NaiveDate {
+    let a = year % 19;
+    let b = year / 100;
+    let c = year % 100;
+    let d = b / 4;
+    let e = b % 4;
+    let f = (b + 8) / 25;
+    let g = (b - f + 1) / 3;
+    let h = (19 * a + b - d - g + 15) % 30;
+    let i = c / 4;
+    let k = c % 4;
+    let l = (32 + 2 * e + 2 * i - h - k) % 7;
+    let m = (a + 11 * h + 22 * l) / 451;
+    let month = ((h + l - 7 * m + 114) / 31) as u32;
+    let day = (((h + l - 7 * m + 114) % 31) + 1) as u32;
+    NaiveDate::from_ymd_opt(year, month, day).unwrap()
+}
+
+fn observed_us_fixed(year: i32, month: u32, day: u32) -> NaiveDate {
+    let d = NaiveDate::from_ymd_opt(year, month, day).unwrap();
+    match d.weekday() {
+        Weekday::Sat => d - ChronoDuration::days(1),
+        Weekday::Sun => d + ChronoDuration::days(1),
+        _ => d,
+    }
+}
+
+fn us_dst_dates(year: i32) -> (NaiveDate, NaiveDate) {
+    // Energy Policy Act rules: 2nd Sunday of March to 1st Sunday of November
+    let start = nth_weekday_of_month(year, 3, Weekday::Sun, 2);
+    let end = nth_weekday_of_month(year, 11, Weekday::Sun, 1);
+    (start, end)
+}
+
+/// Exact UTC-aware US Eastern offset (`EDT -04:00` vs `EST -05:00`).
+/// DST transitions occur at 02:00 EST (07:00 UTC) and 02:00 EDT (06:00 UTC).
+pub fn us_eastern_offset_utc(utc: DateTime<Utc>) -> FixedOffset {
+    let (start_d, end_d) = us_dst_dates(utc.year());
+    let start_utc = Utc.from_utc_datetime(&start_d.and_hms_opt(7, 0, 0).unwrap());
+    let end_utc = Utc.from_utc_datetime(&end_d.and_hms_opt(6, 0, 0).unwrap());
+    let hrs = if utc >= start_utc && utc < end_utc { -4 } else { -5 };
+    FixedOffset::east_opt(hrs * 3600).unwrap()
+}
+
+fn us_eastern_offset_local(ndt: NaiveDateTime) -> FixedOffset {
+    let (start_d, end_d) = us_dst_dates(ndt.year());
+    let start_local = start_d.and_hms_opt(2, 0, 0).unwrap();
+    let end_local = end_d.and_hms_opt(2, 0, 0).unwrap();
+    let hrs = if ndt >= start_local && ndt < end_local { -4 } else { -5 };
+    FixedOffset::east_opt(hrs * 3600).unwrap()
+}
+
+/// Official NYSE / NASDAQ full-day market holidays.
+pub fn is_us_market_holiday(d: NaiveDate) -> bool {
+    let y = d.year();
+    // New Year's Day (NYSE Rule 7.2: if Jan 1 is Saturday, Fri Dec 31 is NOT closed)
+    let jan1 = NaiveDate::from_ymd_opt(y, 1, 1).unwrap();
+    let new_years = match jan1.weekday() {
+        Weekday::Sat => None,
+        Weekday::Sun => Some(NaiveDate::from_ymd_opt(y, 1, 2).unwrap()),
+        _ => Some(jan1),
+    };
+    if new_years == Some(d) {
+        return true;
+    }
+    let mlk = nth_weekday_of_month(y, 1, Weekday::Mon, 3);
+    let presidents = nth_weekday_of_month(y, 2, Weekday::Mon, 3);
+    let good_friday = easter_sunday(y) - ChronoDuration::days(2);
+    let memorial = last_weekday_of_month(y, 5, Weekday::Mon);
+    let juneteenth = observed_us_fixed(y, 6, 19);
+    let independence = observed_us_fixed(y, 7, 4);
+    let labor = nth_weekday_of_month(y, 9, Weekday::Mon, 1);
+    let thanksgiving = nth_weekday_of_month(y, 11, Weekday::Thu, 4);
+    let christmas = observed_us_fixed(y, 12, 25);
+
+    [
+        mlk,
+        presidents,
+        good_friday,
+        memorial,
+        juneteenth,
+        independence,
+        labor,
+        thanksgiving,
+        christmas,
+    ]
+    .contains(&d)
+}
+
+/// Official NYSE / NASDAQ 13:00 ET early-close trading days.
+pub fn is_us_early_close(d: NaiveDate) -> bool {
+    if matches!(d.weekday(), Weekday::Sat | Weekday::Sun) || is_us_market_holiday(d) {
+        return false;
+    }
+    let y = d.year();
+    // Day before Independence Day (July 3 if Mon-Thu; if Jul 4 is Sat, Jul 3 is already full holiday)
+    if d.month() == 7 && d.day() == 3 && !matches!(d.weekday(), Weekday::Fri) {
+        return true;
+    }
+    // Day after Thanksgiving (Black Friday: Friday after 4th Thursday of November)
+    let black_friday = nth_weekday_of_month(y, 11, Weekday::Thu, 4) + ChronoDuration::days(1);
+    if d == black_friday {
+        return true;
+    }
+    // Christmas Eve (Dec 24 if Mon-Thu; if Dec 25 is Sat, Dec 24 is already full holiday)
+    if d.month() == 12 && d.day() == 24 && !matches!(d.weekday(), Weekday::Fri) {
+        return true;
+    }
+    false
+}
+
+fn is_market_closed_day(market: &str, d: NaiveDate) -> bool {
+    if matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
+        return true;
+    }
+    market != "KR" && is_us_market_holiday(d)
+}
+
+fn prev_business_day(market: &str, mut d: NaiveDate) -> NaiveDate {
     loop {
         d -= ChronoDuration::days(1);
-        if !matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
+        if !is_market_closed_day(market, d) {
             return d;
         }
     }
 }
 
-fn next_weekday(mut d: NaiveDate) -> NaiveDate {
+fn next_business_day(market: &str, mut d: NaiveDate) -> NaiveDate {
     loop {
         d += ChronoDuration::days(1);
-        if !matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
+        if !is_market_closed_day(market, d) {
             return d;
         }
     }
 }
 
 fn build_day_sessions(market: &str, d: NaiveDate) -> Value {
-    if matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
+    if is_market_closed_day(market, d) {
         return json!({ "date": d.to_string() });
     }
     if market == "KR" {
@@ -434,39 +558,55 @@ fn build_day_sessions(market: &str, d: NaiveDate) -> Value {
             }
         })
     } else {
-        let off_hrs = if is_us_dst(d) { -4 } else { -5 };
-        let et = FixedOffset::east_opt(off_hrs * 3600).unwrap();
-        let mk = |h: u32, m: u32| {
-            et.from_local_datetime(&d.and_hms_opt(h, m, 0).unwrap())
+        // US 23/5 exchange schedule (Nasdaq / NYSE Arca effective Dec 6-7, 2026):
+        // - Overnight / dayMarket: previous calendar day 21:00 ET -> trade date 04:00 ET
+        //   (EST winter: 11:00-18:00 KST, EDT summer: 10:00-17:00 KST)
+        // - preMarket: 04:00-09:30 ET (EST: 18:00-23:30 KST, EDT: 17:00-22:30 KST)
+        // - regularMarket: 09:30-16:00 ET (13:00 ET on early-close days)
+        //   (EST: 23:30-06:00 KST, EDT: 22:30-05:00 KST)
+        // - afterMarket: 16:00-20:00 ET (13:00-17:00 ET on early-close days)
+        //   (EST: 06:00-10:00 KST, EDT: 05:00-09:00 KST)
+        // - Daily clearing pause: 20:00-21:00 ET (EST: 10:00-11:00 KST, EDT: 09:00-10:00 KST)
+        let mk = |date: NaiveDate, h: u32, m: u32| {
+            let ndt = date.and_hms_opt(h, m, 0).unwrap();
+            let et = us_eastern_offset_local(ndt);
+            et.from_local_datetime(&ndt)
                 .single()
                 .unwrap()
                 .with_timezone(&Utc)
                 .to_rfc3339()
         };
+        let prev_cal_day = d - ChronoDuration::days(1);
+        let early = is_us_early_close(d);
+        let reg_end_h = if early { 13 } else { 16 };
+        let after_end_h = if early { 17 } else { 20 };
         json!({
             "date": d.to_string(),
-            "preMarket": { "startTime": mk(4, 0), "endTime": mk(9, 30) },
-            "regularMarket": { "startTime": mk(9, 30), "endTime": mk(16, 0) },
-            "afterMarket": { "startTime": mk(16, 0), "endTime": mk(20, 0) },
+            "dayMarket": { "startTime": mk(prev_cal_day, 21, 0), "endTime": mk(d, 4, 0) },
+            "preMarket": { "startTime": mk(d, 4, 0), "endTime": mk(d, 9, 30) },
+            "regularMarket": { "startTime": mk(d, 9, 30), "endTime": mk(d, reg_end_h, 0) },
+            "afterMarket": { "startTime": mk(d, reg_end_h, 0), "endTime": mk(d, after_end_h, 0) },
         })
     }
 }
 
-pub fn synthesize_market_calendar(market: &str) -> Value {
-    let now = Utc::now();
+pub fn synthesize_market_calendar_at(market: &str, now: DateTime<Utc>) -> Value {
     let today = if market == "KR" {
         let kst = FixedOffset::east_opt(9 * 3600).unwrap();
         now.with_timezone(&kst).date_naive()
     } else {
-        let off = if is_us_dst(now.date_naive()) { -4 } else { -5 };
-        let et = FixedOffset::east_opt(off * 3600).unwrap();
+        let et = us_eastern_offset_utc(now);
         now.with_timezone(&et).date_naive()
     };
     json!({
-        "previousBusinessDay": build_day_sessions(market, prev_weekday(today)),
+        "previousBusinessDay": build_day_sessions(market, prev_business_day(market, today)),
         "today": build_day_sessions(market, today),
-        "nextBusinessDay": build_day_sessions(market, next_weekday(today)),
+        "nextBusinessDay": build_day_sessions(market, next_business_day(market, today)),
     })
+}
+
+pub fn synthesize_market_calendar(market: &str) -> Value {
+    synthesize_market_calendar_at(market, Utc::now())
 }
 
 pub struct KiwoomClient {
@@ -2624,6 +2764,131 @@ mod tests {
         assert!(cal_kr.get("today").is_some());
         let cal_us = synthesize_market_calendar("US");
         assert!(cal_us.get("today").is_some());
+    }
+
+    #[test]
+    fn us_calendar_matches_23_5_schedule_winter_summer_dst_holidays_and_early_close() {
+        use crate::market::extras::session_status;
+        let kst = FixedOffset::east_opt(9 * 3600).unwrap();
+        let at_kst = |y: i32, m: u32, d: u32, h: u32, min: u32| -> DateTime<Utc> {
+            kst.with_ymd_and_hms(y, m, d, h, min, 0)
+                .single()
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+
+        // 1) Winter EST (2026-12-09 Wed KST):
+        //    - 10:30 KST = daily clearing break (10:00-11:00 KST) -> closed, next dayMarket 11:00 KST
+        let t_break = at_kst(2026, 12, 9, 10, 30);
+        let st_break = session_status("US", &synthesize_market_calendar_at("US", t_break), t_break);
+        assert_eq!(st_break["open"], json!(false));
+        assert_eq!(st_break["next"]["session"], json!("dayMarket"));
+        assert_eq!(
+            DateTime::parse_from_rfc3339(st_break["next"]["at"].as_str().unwrap())
+                .unwrap()
+                .with_timezone(&kst)
+                .format("%Y-%m-%d %H:%M")
+                .to_string(),
+            "2026-12-09 11:00"
+        );
+
+        //    - 11:30 KST = 23/5 Overnight / dayMarket (11:00-18:00 KST)
+        let t_day = at_kst(2026, 12, 9, 11, 30);
+        let st_day = session_status("US", &synthesize_market_calendar_at("US", t_day), t_day);
+        assert_eq!(st_day["open"], json!(true));
+        assert_eq!(st_day["session"], json!("dayMarket"));
+        assert_eq!(st_day["label"], json!("데이마켓"));
+
+        //    - 18:30 KST = Pre-Market (18:00-23:30 KST)
+        let t_pre = at_kst(2026, 12, 9, 18, 30);
+        let st_pre = session_status("US", &synthesize_market_calendar_at("US", t_pre), t_pre);
+        assert_eq!(st_pre["open"], json!(true));
+        assert_eq!(st_pre["session"], json!("preMarket"));
+
+        //    - 23:45 KST = Regular Market (23:30-06:00 KST)
+        let t_reg = at_kst(2026, 12, 9, 23, 45);
+        let st_reg = session_status("US", &synthesize_market_calendar_at("US", t_reg), t_reg);
+        assert_eq!(st_reg["open"], json!(true));
+        assert_eq!(st_reg["session"], json!("regularMarket"));
+        assert_eq!(
+            DateTime::parse_from_rfc3339(st_reg["until"].as_str().unwrap())
+                .unwrap()
+                .with_timezone(&kst)
+                .format("%Y-%m-%d %H:%M")
+                .to_string(),
+            "2026-12-10 06:00"
+        );
+
+        //    - 07:00 KST (Dec 10) = After-Market (06:00-10:00 KST)
+        let t_aft = at_kst(2026, 12, 10, 7, 0);
+        let st_aft = session_status("US", &synthesize_market_calendar_at("US", t_aft), t_aft);
+        assert_eq!(st_aft["open"], json!(true));
+        assert_eq!(st_aft["session"], json!("afterMarket"));
+
+        // 2) Monday 11:15 KST (Sunday 21:15 EST) opens weekly 23/5 dayMarket immediately
+        let t_mon_open = at_kst(2026, 12, 7, 11, 15);
+        let st_mon = session_status("US", &synthesize_market_calendar_at("US", t_mon_open), t_mon_open);
+        assert_eq!(st_mon["open"], json!(true));
+        assert_eq!(st_mon["session"], json!("dayMarket"));
+
+        // 3) Summer EDT (2026-07-15 Wed KST): shifted 1 hour earlier
+        //    - 10:15 KST = dayMarket (10:00-17:00 KST)
+        let t_sum_day = at_kst(2026, 7, 15, 10, 15);
+        let st_sum_day = session_status("US", &synthesize_market_calendar_at("US", t_sum_day), t_sum_day);
+        assert_eq!(st_sum_day["open"], json!(true));
+        assert_eq!(st_sum_day["session"], json!("dayMarket"));
+        //    - 22:45 KST = regularMarket (22:30-05:00 KST)
+        let t_sum_reg = at_kst(2026, 7, 15, 22, 45);
+        let st_sum_reg = session_status("US", &synthesize_market_calendar_at("US", t_sum_reg), t_sum_reg);
+        assert_eq!(st_sum_reg["open"], json!(true));
+        assert_eq!(st_sum_reg["session"], json!("regularMarket"));
+        assert_eq!(
+            DateTime::parse_from_rfc3339(st_sum_reg["until"].as_str().unwrap())
+                .unwrap()
+                .with_timezone(&kst)
+                .format("%Y-%m-%d %H:%M")
+                .to_string(),
+            "2026-07-16 05:00"
+        );
+
+        // 4) Exact UTC DST transition boundaries (2026-03-08 07:00Z spring forward, 2026-11-01 06:00Z fall back)
+        assert_eq!(
+            us_eastern_offset_utc(Utc.with_ymd_and_hms(2026, 3, 8, 6, 59, 0).unwrap()).local_minus_utc(),
+            -5 * 3600
+        );
+        assert_eq!(
+            us_eastern_offset_utc(Utc.with_ymd_and_hms(2026, 3, 8, 7, 0, 0).unwrap()).local_minus_utc(),
+            -4 * 3600
+        );
+        assert_eq!(
+            us_eastern_offset_utc(Utc.with_ymd_and_hms(2026, 11, 1, 5, 59, 0).unwrap()).local_minus_utc(),
+            -4 * 3600
+        );
+        assert_eq!(
+            us_eastern_offset_utc(Utc.with_ymd_and_hms(2026, 11, 1, 6, 0, 0).unwrap()).local_minus_utc(),
+            -5 * 3600
+        );
+
+        // 5) Official NYSE/NASDAQ holidays & early close days (2026)
+        assert!(is_us_market_holiday(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap())); // New Year's
+        assert!(is_us_market_holiday(NaiveDate::from_ymd_opt(2026, 4, 3).unwrap())); // Good Friday
+        assert!(is_us_market_holiday(NaiveDate::from_ymd_opt(2026, 7, 3).unwrap())); // Independence Day observed
+        assert!(is_us_market_holiday(NaiveDate::from_ymd_opt(2026, 11, 26).unwrap())); // Thanksgiving
+        assert!(is_us_market_holiday(NaiveDate::from_ymd_opt(2026, 12, 25).unwrap())); // Christmas
+        assert!(!is_us_market_holiday(NaiveDate::from_ymd_opt(2026, 12, 24).unwrap()));
+        assert!(is_us_early_close(NaiveDate::from_ymd_opt(2026, 11, 27).unwrap())); // Black Friday
+        assert!(is_us_early_close(NaiveDate::from_ymd_opt(2026, 12, 24).unwrap())); // Christmas Eve
+
+        // Christmas Eve 2026 regularMarket ends at 13:00 EST = 2026-12-25 03:00 KST
+        let xmas_eve = build_day_sessions("US", NaiveDate::from_ymd_opt(2026, 12, 24).unwrap());
+        let reg_end = DateTime::parse_from_rfc3339(xmas_eve["regularMarket"]["endTime"].as_str().unwrap())
+            .unwrap()
+            .with_timezone(&kst);
+        assert_eq!(reg_end.format("%Y-%m-%d %H:%M").to_string(), "2026-12-25 03:00");
+
+        // Christmas Day 2026 is closed (no regularMarket)
+        let xmas = build_day_sessions("US", NaiveDate::from_ymd_opt(2026, 12, 25).unwrap());
+        assert!(xmas.get("regularMarket").is_none());
     }
 
     #[test]

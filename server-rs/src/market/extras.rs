@@ -1,7 +1,7 @@
 //! Toss-only extras (KOSPI/KOSDAQ overview, session calendar, warnings, investor flow, orderbook)
 //! and Toss numeric JSON normalization shared with Account & Trading.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Utc};
 use dashmap::DashMap;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -83,6 +83,8 @@ fn session_labels(market: &str) -> &'static [(&'static str, &'static str)] {
     } else {
         &[
             ("dayMarket", "데이마켓"),
+            ("overnightMarket", "야간거래"),
+            ("nightMarket", "야간거래"),
             ("preMarket", "프리마켓"),
             ("regularMarket", "정규장"),
             ("afterMarket", "애프터마켓"),
@@ -193,7 +195,10 @@ pub fn sessions_from_calendar(market: &str, cal: &Value) -> Vec<(String, DateTim
                 let start = s.get("startTime").and_then(|v| v.as_str()).and_then(parse_dt);
                 let end = s.get("endTime").and_then(|v| v.as_str()).and_then(parse_dt);
                 if let (Some(st), Some(en)) = (start, end) {
-                    out.push(((*name).to_string(), st, en));
+                    let item = ((*name).to_string(), st, en);
+                    if !out.contains(&item) {
+                        out.push(item);
+                    }
                 }
             }
         }
@@ -239,9 +244,19 @@ pub fn session_status(market: &str, cal: &Value, now: DateTime<Utc>) -> Value {
     })
 }
 
+fn market_local_date(market: &str, now: DateTime<Utc>) -> String {
+    if market == "KR" {
+        let kst = FixedOffset::east_opt(9 * 3600).unwrap();
+        now.with_timezone(&kst).date_naive().to_string()
+    } else {
+        let et = crate::integrations::kiwoom::us_eastern_offset_utc(now);
+        now.with_timezone(&et).date_naive().to_string()
+    }
+}
+
 pub async fn calendar(state: &AppState, user_id: &str, market: &str) -> ApiResult<Value> {
     let broker = crate::users::credentials::active_broker(state, user_id).as_str();
-    let today = Utc::now().date_naive().to_string();
+    let today = market_local_date(market, Utc::now());
     let key = format!("{user_id}:{broker}:calendar:{market}:{today}");
     if let Some(hit) = state.market_extras.get(&key) {
         return Ok(hit);
@@ -260,33 +275,46 @@ pub async fn market_status(state: &AppState, user_id: &str, market: &str) -> Api
     Ok(session_status(market, &cal, Utc::now()))
 }
 
+pub fn regular_session_from_calendar(
+    market: &str,
+    cal: &Value,
+    now: DateTime<Utc>,
+) -> Option<(String, DateTime<Utc>, DateTime<Utc>)> {
+    let mut today_entry: Option<(String, DateTime<Utc>, DateTime<Utc>)> = None;
+    for day in ["previousBusinessDay", "today", "nextBusinessDay"] {
+        let Some(d) = cal.get(day) else {
+            continue;
+        };
+        let block = if market == "KR" { d.get("integrated") } else { Some(d) };
+        let Some(reg) = block.and_then(|b| b.get("regularMarket")) else {
+            continue;
+        };
+        let Some(date_str) = d.get("date").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(st) = reg.get("startTime").and_then(|v| v.as_str()).and_then(parse_dt) else {
+            continue;
+        };
+        let Some(en) = reg.get("endTime").and_then(|v| v.as_str()).and_then(parse_dt) else {
+            continue;
+        };
+        if st <= now && now < en {
+            return Some((date_str.to_string(), st, en));
+        }
+        if day == "today" {
+            today_entry = Some((date_str.to_string(), st, en));
+        }
+    }
+    today_entry
+}
+
 pub async fn regular_session(
     state: &AppState,
     user_id: &str,
     market: &str,
 ) -> ApiResult<Option<(String, DateTime<Utc>, DateTime<Utc>)>> {
     let cal = calendar(state, user_id, market).await?;
-    let Some(today) = cal.get("today") else {
-        return Ok(None);
-    };
-    let block = if market == "KR" {
-        today.get("integrated")
-    } else {
-        Some(today)
-    };
-    let Some(reg) = block.and_then(|b| b.get("regularMarket")) else {
-        return Ok(None);
-    };
-    let Some(date_str) = today.get("date").and_then(|v| v.as_str()) else {
-        return Ok(None);
-    };
-    let Some(st) = reg.get("startTime").and_then(|v| v.as_str()).and_then(parse_dt) else {
-        return Ok(None);
-    };
-    let Some(en) = reg.get("endTime").and_then(|v| v.as_str()).and_then(parse_dt) else {
-        return Ok(None);
-    };
-    Ok(Some((date_str.to_string(), st, en)))
+    Ok(regular_session_from_calendar(market, &cal, Utc::now()))
 }
 
 pub async fn overview(state: &AppState, user_id: &str) -> ApiResult<Value> {
@@ -463,4 +491,46 @@ pub async fn orderbook(state: &AppState, user_id: &str, market: Market, symbol: 
         "",
     );
     Ok(json!({ "orderbook": book, "trades": trades }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn supports_overnight_alias_and_kst_midnight_regular_session() {
+        let cal = json!({
+            "previousBusinessDay": {
+                "date": "2026-12-09",
+                "regularMarket": {
+                    "startTime": "2026-12-09T23:30:00+09:00",
+                    "endTime": "2026-12-10T06:00:00+09:00",
+                }
+            },
+            "today": {
+                "date": "2026-12-10",
+                "overnightMarket": {
+                    "startTime": "2026-12-10T11:00:00+09:00",
+                    "endTime": "2026-12-10T18:00:00+09:00",
+                },
+                "regularMarket": {
+                    "startTime": "2026-12-10T23:30:00+09:00",
+                    "endTime": "2026-12-11T06:00:00+09:00",
+                }
+            }
+        });
+        let kst = FixedOffset::east_opt(9 * 3600).unwrap();
+        // 01:00 KST on Dec 10 is inside Dec 9's active US regular session
+        let t_mid = kst.with_ymd_and_hms(2026, 12, 10, 1, 0, 0).single().unwrap().with_timezone(&Utc);
+        let reg = regular_session_from_calendar("US", &cal, t_mid).unwrap();
+        assert_eq!(reg.0, "2026-12-09");
+
+        // 12:00 KST on Dec 10 matches overnightMarket alias
+        let t_ovn = kst.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).single().unwrap().with_timezone(&Utc);
+        let st = session_status("US", &cal, t_ovn);
+        assert_eq!(st["open"], json!(true));
+        assert_eq!(st["session"], json!("overnightMarket"));
+        assert_eq!(st["label"], json!("야간거래"));
+    }
 }

@@ -1,11 +1,14 @@
 import { useEffect, useState } from 'react'
 import { marketApi, type IndexQuote, type MarketRegime, type SessionStatus } from '../../api/market'
+import { formatUsScheduleTooltip } from '../../lib/usMarketHours'
 
-const time = (iso?: string) => (iso ? new Date(iso).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', hour12: false }) : '')
+const time = (iso?: string) => (iso ? new Date(iso).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : '')
 
-function Status({ name, s }: { name: string; s: SessionStatus }) {
+function Status({ name, s, extraTip }: { name: string; s: SessionStatus; extraTip?: string }) {
+  const baseTip = s.open ? `${time(s.until)}까지` : s.next ? `다음: ${s.next.label} ${new Date(s.next.at).toLocaleString('ko-KR')}` : ''
+  const tip = extraTip ? (baseTip ? `${baseTip}\n\n${extraTip}` : extraTip) : baseTip
   return (
-    <span className="mb-status" title={s.open ? `${time(s.until)}까지` : s.next ? `다음: ${s.next.label} ${new Date(s.next.at).toLocaleString('ko-KR')}` : ''}>
+    <span className="mb-status" title={tip}>
       <i className={`dot ${s.open ? 'on' : ''}`} aria-hidden />
       {name} <b>{s.label}</b>
       <span className="muted">{s.open ? ` ~${time(s.until)}` : s.next ? ` · ${s.next.label} ${time(s.next.at)}` : ''}</span>
@@ -71,7 +74,7 @@ export default function MarketBar() {
       <RegimePill r={regimes?.US} />
       <div className="spacer" />
       {data && <Status name="국내" s={data.status.KR} />}
-      {data && <Status name="미국" s={data.status.US} />}
+      {data && <Status name="미국" s={data.status.US} extraTip={formatUsScheduleTooltip()} />}
     </div>
   )
 }

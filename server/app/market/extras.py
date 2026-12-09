@@ -19,7 +19,14 @@ from .models import Market
 INDICES = ("KOSPI", "KOSDAQ")
 SESSION_LABELS = {
     "KR": {"preMarket": "장전 거래 (NXT)", "regularMarket": "정규장", "afterMarket": "장후 거래 (NXT)"},
-    "US": {"dayMarket": "데이마켓", "preMarket": "프리마켓", "regularMarket": "정규장", "afterMarket": "애프터마켓"},
+    "US": {
+        "dayMarket": "데이마켓",
+        "overnightMarket": "야간거래",
+        "nightMarket": "야간거래",
+        "preMarket": "프리마켓",
+        "regularMarket": "정규장",
+        "afterMarket": "애프터마켓",
+    },
 }
 WARNING_LABELS = {
     "LIQUIDATION_TRADING": ("정리매매", "critical"),
@@ -134,14 +141,23 @@ def market_status(market: str, now: datetime | None = None) -> dict:
     return session_status(market, calendar(market), now or datetime.now(timezone.utc))
 
 
-def regular_session(market: str) -> tuple | None:
-    """(trading date, regular start, regular end) for today's regular session, or None on holidays."""
-    cal = calendar(market).get("today") or {}
-    block = cal.get("integrated") if market == "KR" else cal
-    reg = (block or {}).get("regularMarket") if isinstance(block, dict) else None
-    if not isinstance(reg, dict):
-        return None
-    return cal.get("date"), _ts(reg["startTime"]), _ts(reg["endTime"])
+def regular_session(market: str, now: datetime | None = None) -> tuple | None:
+    """(trading date, regular start, regular end) preferring active regular session, else today's."""
+    cal = calendar(market)
+    cur = now or datetime.now(timezone.utc)
+    today_entry = None
+    for day in ("previousBusinessDay", "today", "nextBusinessDay"):
+        d = cal.get(day) or {}
+        block = d.get("integrated") if market == "KR" else d
+        reg = (block or {}).get("regularMarket") if isinstance(block, dict) else None
+        if not isinstance(reg, dict) or not reg.get("startTime") or not reg.get("endTime"):
+            continue
+        st, en = _ts(reg["startTime"]), _ts(reg["endTime"])
+        if st <= cur < en:
+            return d.get("date"), st, en
+        if day == "today":
+            today_entry = (d.get("date"), st, en)
+    return today_entry
 
 
 def warnings(market: Market, symbol: str) -> list:
