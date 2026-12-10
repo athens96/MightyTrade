@@ -1,8 +1,10 @@
-import { useEffect, useState } from 'react'
-import { marketApi, type IndexQuote, type MarketRegime, type SessionStatus } from '../../api/market'
+import type { MarketRegime, SessionStatus } from '../../api/market'
+import { useMarketData } from '../../context/MarketDataContext'
 import { formatUsScheduleTooltip } from '../../lib/usMarketHours'
 
 const time = (iso?: string) => (iso ? new Date(iso).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : '')
+const fmtSec = (ts: number | null) =>
+  ts ? new Date(ts).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }) : ''
 
 function Status({ name, s, extraTip }: { name: string; s: SessionStatus; extraTip?: string }) {
   const baseTip = s.open ? `${time(s.until)}까지` : s.next ? `다음: ${s.next.label} ${new Date(s.next.at).toLocaleString('ko-KR')}` : ''
@@ -26,41 +28,15 @@ function RegimePill({ r }: { r?: MarketRegime }) {
   )
 }
 
-/** KOSPI / KOSDAQ, Market Timing traffic lights, and KR / US session status. */
+/** KOSPI / KOSDAQ, Market Timing traffic lights, and KR / US session status (pre-warmed globally). */
 export default function MarketBar() {
-  const [data, setData] = useState<{ indices: IndexQuote[]; status: Record<'KR' | 'US', SessionStatus> } | null>(null)
-  const [regimes, setRegimes] = useState<{ KR: MarketRegime; US: MarketRegime } | null>(null)
-  useEffect(() => {
-    let alive = true
-    let lastOv = 0
-    const loadOverview = (force = false) => {
-      if (!force && Date.now() - lastOv < 10_000) return
-      lastOv = Date.now()
-      marketApi.overview().then((d) => alive && setData(d)).catch(() => undefined)
-    }
-    const loadRegimes = () => {
-      marketApi.regimes().then((r) => alive && setRegimes(r)).catch(() => undefined)
-    }
-    loadOverview(true)
-    loadRegimes()
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') loadOverview()
-    }
-    document.addEventListener('visibilitychange', onVisible)
-    const tOv = window.setInterval(() => document.visibilityState === 'visible' && loadOverview(), 30_000)
-    const tReg = window.setInterval(() => document.visibilityState === 'visible' && loadRegimes(), 300_000)
-    return () => {
-      alive = false
-      document.removeEventListener('visibilitychange', onVisible)
-      window.clearInterval(tOv)
-      window.clearInterval(tReg)
-    }
-  }, [])
+  const { overview: data, overviewAt, regimes } = useMarketData()
   if (!data && !regimes) return null
+  const updatedNote = overviewAt ? `최근 갱신: ${fmtSec(overviewAt)} (다른 탭에 있어도 백그라운드에서 적정 주기로 자동 갱신)` : ''
   return (
     <div className="market-bar">
       {data?.indices.map((i) => (
-        <span key={i.symbol} className="mb-index">
+        <span key={i.symbol} className="mb-index" title={updatedNote || undefined}>
           <span className="muted">{i.symbol}</span>{' '}
           <b>{i.price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</b>{' '}
           <span className={i.change > 0 ? 'up' : i.change < 0 ? 'down' : 'muted'}>

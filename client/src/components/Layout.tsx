@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import { adminApi } from '../api/admin'
 import { useAuth } from '../auth/AuthContext'
+import { MarketDataProvider } from '../context/MarketDataContext'
 import { useOrderEvents } from '../hooks/useOrderEvents'
 import { APP_VERSION } from '../lib/version'
 import RequestModal from './RequestModal'
@@ -65,7 +66,8 @@ export default function Layout() {
   const moreActive = ['/settings', '/admin'].some((p) => location.pathname.startsWith(p))
 
   return (
-    <div className="app">
+    <MarketDataProvider>
+      <div className="app">
       {/* three columns: menu | centered title | user — the title stays centred whatever the menu width */}
       <header className="topbar">
         <nav className="topbar-left desktop-only">
@@ -154,6 +156,7 @@ export default function Layout() {
       <div className="toasts" aria-live="polite">
         {toasts.map((t) => <div key={t.id} className={`toast ${t.tone}`}>{t.text}</div>)}
       </div>
-    </div>
+      </div>
+    </MarketDataProvider>
   )
 }

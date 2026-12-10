@@ -1,5 +1,6 @@
 use chrono::{DateTime, TimeZone, Utc};
 use dashmap::DashMap;
+use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -25,6 +26,16 @@ const MAX_CANDLE_CACHE: usize = 512;
 const OHLC_CACHE_TTL: f64 = 300.0;
 const OHLC_NEG_TTL: f64 = 60.0;
 const QUOTE_CACHE_TTL: f64 = 3.0;
+const PRICE_BATCH_SIZE: usize = 20;
+const TOSS_QUOTE_BUILD_CONCURRENCY: usize = 6;
+
+fn is_fatal_quote_batch_err(e: &ApiError) -> bool {
+    matches!(e.status.as_u16(), 401 | 403 | 409 | 429)
+        || matches!(
+            e.code.as_str(),
+            "toss_credentials_required" | "kiwoom_credentials_required" | "toss_rate_limited"
+        )
+}
 
 #[derive(Clone, Copy)]
 struct DailyOhlc {
@@ -685,31 +696,117 @@ impl TossMarketProvider {
             }
         }
         if !to_fetch.is_empty() {
-            let mut params = HashMap::new();
-            params.insert("symbols".to_string(), to_fetch.join(","));
-            let rows = client
-                .request("GET", "/api/v1/prices", Some(&params), None, None)
-                .await?
-                .and_then(|v| v.as_array().cloned())
-                .unwrap_or_default();
             let mut by_sym: HashMap<String, Value> = HashMap::new();
-            for r in rows {
-                if let Some(s) = r.get("symbol").and_then(|v| v.as_str()) {
-                    by_sym.insert(s.to_string(), r);
+            let mut fatal_err: Option<ApiError> = None;
+
+            for chunk in to_fetch.chunks(PRICE_BATCH_SIZE) {
+                let mut params = HashMap::new();
+                params.insert("symbols".to_string(), chunk.join(","));
+                match client
+                    .request("GET", "/api/v1/prices", Some(&params), None, None)
+                    .await
+                {
+                    Ok(val) => {
+                        for r in val.and_then(|v| v.as_array().cloned()).unwrap_or_default() {
+                            if let Some(s) = r.get("symbol").and_then(|v| v.as_str()) {
+                                let up = s.trim().to_uppercase();
+                                if !up.is_empty() {
+                                    by_sym.insert(up, r);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if is_fatal_quote_batch_err(&e) => {
+                        fatal_err = Some(e);
+                        break;
+                    }
+                    Err(e) => {
+                        // A single bad/delisted symbol can reject an entire batch on broker APIs:
+                        // fall back per-symbol so every valid symbol in the list still gets its quote.
+                        if chunk.len() > 1 {
+                            for sym in chunk {
+                                let mut sp = HashMap::new();
+                                sp.insert("symbols".to_string(), sym.clone());
+                                match client
+                                    .request("GET", "/api/v1/prices", Some(&sp), None, None)
+                                    .await
+                                {
+                                    Ok(val) => {
+                                        for r in val.and_then(|v| v.as_array().cloned()).unwrap_or_default() {
+                                            if let Some(s) = r.get("symbol").and_then(|v| v.as_str()) {
+                                                let up = s.trim().to_uppercase();
+                                                if !up.is_empty() {
+                                                    by_sym.insert(up, r);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(se) if is_fatal_quote_batch_err(&se) => {
+                                        fatal_err = Some(se);
+                                        break;
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            if fatal_err.is_some() {
+                                break;
+                            }
+                        } else if out.is_empty() && by_sym.is_empty() {
+                            fatal_err = Some(e);
+                        }
+                    }
                 }
             }
-            for sym in to_fetch {
-                match by_sym.get(&sym) {
-                    Some(row) if !row.get("lastPrice").unwrap_or(&Value::Null).is_null() => {
-                        out.insert(
-                            sym.clone(),
-                            self.build_quote(state, user_id, bkind, market, &sym, row)
-                                .await,
-                        );
+
+            if by_sym.is_empty() && out.is_empty() {
+                if let Some(err) = fatal_err {
+                    return Err(err);
+                }
+            }
+
+            if client.is_kiwoom() {
+                for sym in to_fetch {
+                    match by_sym.get(&sym) {
+                        Some(row) if !row.get("lastPrice").unwrap_or(&Value::Null).is_null() => {
+                            out.insert(
+                                sym.clone(),
+                                self.build_quote(state, user_id, bkind, market, &sym, row)
+                                    .await,
+                            );
+                        }
+                        _ => {
+                            out.insert(sym.clone(), Err(ApiError::not_found("stock_not_found", &sym)));
+                        }
                     }
-                    _ => {
-                        out.insert(sym.clone(), Err(ApiError::not_found("stock_not_found", &sym)));
-                    }
+                }
+            } else {
+                let pairs: Vec<(String, Option<Value>)> = to_fetch
+                    .into_iter()
+                    .map(|sym| {
+                        let row = by_sym
+                            .get(&sym)
+                            .filter(|r| !r.get("lastPrice").unwrap_or(&Value::Null).is_null())
+                            .cloned();
+                        (sym, row)
+                    })
+                    .collect();
+                let built: Vec<(String, Result<Quote, ApiError>)> = stream::iter(pairs)
+                    .map(|(sym, row_opt)| async move {
+                        match row_opt {
+                            Some(row) => {
+                                let res = self
+                                    .build_quote(state, user_id, bkind, market, &sym, &row)
+                                    .await;
+                                (sym, res)
+                            }
+                            None => (sym.clone(), Err(ApiError::not_found("stock_not_found", &sym))),
+                        }
+                    })
+                    .buffer_unordered(TOSS_QUOTE_BUILD_CONCURRENCY)
+                    .collect()
+                    .await;
+                for (sym, res) in built {
+                    out.insert(sym, res);
                 }
             }
         }
@@ -922,5 +1019,77 @@ impl TossMarketProvider {
         }
         scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         Ok(scored.into_iter().take(SEARCH_LIMIT).map(|x| x.2).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::integrations::toss::TossHttpOverride;
+    use crate::users::credentials;
+    use async_trait::async_trait;
+    use serde_json::json;
+
+    struct PartialFailToss;
+
+    #[async_trait]
+    impl TossHttpOverride for PartialFailToss {
+        async fn request(
+            &self,
+            _method: &str,
+            path: &str,
+            params: Option<&HashMap<String, String>>,
+            _json_body: Option<&Value>,
+            _account_seq: Option<i64>,
+        ) -> ApiResult<Option<Value>> {
+            if path == "/api/v1/prices" {
+                let syms = params
+                    .and_then(|p| p.get("symbols"))
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                if syms.contains("BADSYM") {
+                    return Err(ApiError::bad_request("toss_invalid_symbol", "unknown symbol BADSYM"));
+                }
+                let rows: Vec<Value> = syms
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        json!({
+                            "symbol": s,
+                            "lastPrice": if s == "NVDA" { 132.5 } else { 120.0 },
+                            "prevClose": 130.0,
+                            "openPrice": 131.0,
+                            "highPrice": 133.0,
+                            "lowPrice": 129.0,
+                            "currency": "USD",
+                        })
+                    })
+                    .collect();
+                return Ok(Some(Value::Array(rows)));
+            }
+            if path == "/api/v1/stocks" {
+                return Ok(Some(json!([])));
+            }
+            Ok(Some(json!({ "candles": [] })))
+        }
+    }
+
+    #[tokio::test]
+    async fn get_quotes_falls_back_per_symbol_when_batch_contains_bad_symbol() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::from_env();
+        cfg.data_dir = dir.path().to_path_buf();
+        let mut state = AppState::new(cfg).unwrap();
+        state.toss_override = Some(Arc::new(PartialFailToss));
+        credentials::save_toss(&state, "u1", "cid", "csec", Some(1));
+
+        let provider = TossMarketProvider::new();
+        let syms = vec!["NVDA".to_string(), "BADSYM".to_string(), "ANT".to_string()];
+        let out = provider.get_quotes(&state, "u1", Market::US, &syms).await.unwrap();
+
+        assert_eq!(out.get("NVDA").unwrap().as_ref().unwrap().price, 132.5);
+        assert_eq!(out.get("ANT").unwrap().as_ref().unwrap().price, 120.0);
+        assert!(out.get("BADSYM").unwrap().is_err());
     }
 }

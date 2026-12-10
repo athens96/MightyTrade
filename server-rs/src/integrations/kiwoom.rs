@@ -1913,7 +1913,14 @@ impl KiwoomClient {
                 .await
             {
                 if let Some(px) = parse_kiwoom_abs(v.get("cur_prc")) {
-                    out.push(json!({ "symbol": sym, "lastPrice": px }));
+                    let prev = parse_kiwoom_signed(v.get("pred_pre"))
+                        .map(|diff| (px - diff).max(0.0))
+                        .filter(|p| *p > 0.0);
+                    let mut obj = json!({ "symbol": sym, "lastPrice": px });
+                    if let Some(p) = prev {
+                        obj["prevClose"] = json!(p);
+                    }
+                    out.push(obj);
                 }
             }
         }

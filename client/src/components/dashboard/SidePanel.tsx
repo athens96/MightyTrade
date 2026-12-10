@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { marketApi, type FlowRecord, type OrderBook, type StockResearch, type Tick } from '../../api/market'
 import type { Market } from '../../api/types'
 import type { StreamState } from '../../hooks/useRealtime'
+import { formatTickTime } from '../../lib/marketRefresh'
 import { earningsDdayBadge, formatRatio, formatSignedPct, macroTone, safeHttpUrl } from '../../lib/researchHub'
 import { compact, priceFormatter } from '../chart/format'
 import OrderTicket from '../trading/OrderTicket'
@@ -63,7 +64,7 @@ function Ticks({ ticks, market }: { ticks: Tick[]; market: Market }) {
           const c = prev === undefined || t.price === prev ? '' : t.price > prev ? 'up' : 'down'
           return (
             <tr key={`${t.timestamp}-${i}`}>
-              <td className="muted">{new Date(t.timestamp).toLocaleTimeString('en-GB', { hour12: false })}</td>
+              <td className="muted">{formatTickTime(t.timestamp)}</td>
               <td className={c}>{fmt(t.price)}</td>
               <td>{t.volume.toLocaleString()}</td>
             </tr>

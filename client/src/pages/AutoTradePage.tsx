@@ -1383,6 +1383,7 @@ export default function AutoTradePage() {
   const upsert = (b: Bot) => {
     setBots((list) => (list.some((x) => x.id === b.id) ? list.map((x) => (x.id === b.id ? b : x)) : [...list, b]))
     autotradeApi.overview().then(setOverview).catch(() => undefined)
+    window.dispatchEvent(new Event('mt:bots-changed'))
   }
   const current = orderedVisible.find((b) => b.id === selected) ?? bots.find((b) => b.id === selected)
   const countOf = (c: BotCategory) => fundingBots.filter((b) => b.category === c).length
@@ -1640,7 +1641,7 @@ export default function AutoTradePage() {
         </aside>
         {current ? (
           <BotDetail bot={current} strategies={strategies} portfolioModels={portfolioModels} extractors={extractors} onChanged={upsert}
-                     onDeleted={() => { setBots((l) => l.filter((x) => x.id !== current.id)); setSelected(null) }} />
+                     onDeleted={() => { setBots((l) => l.filter((x) => x.id !== current.id)); setSelected(null); window.dispatchEvent(new Event('mt:bots-changed')) }} />
         ) : <div className="placeholder muted">봇을 선택하세요.</div>}
       </div>
 

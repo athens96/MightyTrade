@@ -31,8 +31,8 @@ import {
 } from '../../indicators/registry'
 import { BandFill } from './bandFill'
 import { compact, priceFormatOption, priceFormatter, valueFormatter } from './format'
+import { computeInitialVisibleRange } from './viewport'
 
-const VISIBLE_BARS = 150
 const DAY = 86400
 const STEP: Record<Interval, number> = { '1m': 60, '5m': 300, '15m': 900, '1h': 3600, '1d': DAY, '1w': 7 * DAY }
 const NO_PARAM_SUMMARY = new Set(['ma', 'ema', 'volume', 'vwap', 'obv'])
@@ -301,10 +301,36 @@ export default function TradingChart({ candles, market, interval, indicators, vi
       if (it) b.fill.setPoints(bandPoints(it.out, b.band, disp))
     }
 
-    if (candles.length && viewKeyRef.current !== viewKey) {
+    if (!candles.length) {
+      viewKeyRef.current = ''
+      return
+    }
+
+    let fitRaf: number | undefined
+    if (viewKeyRef.current !== viewKey) {
       viewKeyRef.current = viewKey
       const n = candles.length
-      chart.timeScale().setVisibleLogicalRange({ from: visibleFrom ?? Math.max(0, n - VISIBLE_BARS), to: n + 3 })
+      const applyFullFit = () => {
+        const curChart = chartRef.current
+        if (!curChart) return
+        curChart.panes().forEach((_, paneIdx) => {
+          try {
+            curChart.priceScale('right', paneIdx).applyOptions({ autoScale: true })
+          } catch {
+            // ignore if pane was removed
+          }
+        })
+        const range = computeInitialVisibleRange(n, {
+          containerWidth: containerRef.current?.clientWidth,
+          visibleFrom,
+        })
+        if (range) curChart.timeScale().setVisibleLogicalRange(range)
+      }
+      applyFullFit()
+      fitRaf = requestAnimationFrame(applyFullFit)
+    }
+    return () => {
+      if (fitRaf !== undefined) cancelAnimationFrame(fitRaf)
     }
   }, [computed, candles, market, intraday, viewKey, visibleFrom, logScale])
 

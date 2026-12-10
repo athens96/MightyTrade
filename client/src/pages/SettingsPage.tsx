@@ -165,6 +165,7 @@ export default function SettingsPage() {
     try {
       const ov = await brokerApi.setActiveBroker(kind)
       applyBrokersOverview(ov, true)
+      window.dispatchEvent(new Event('mt:broker-changed'))
       setSwitchMsg({
         ok: true,
         text: `활성 증권사가 ${kind === 'kiwoom' ? '키움증권' : '토스증권'}으로 전환되었습니다.`,
@@ -235,6 +236,7 @@ export default function SettingsPage() {
       })
       setStatus(next)
       await refreshBrokers()
+      window.dispatchEvent(new Event('mt:broker-changed'))
       setMessage({ ok: true, text: '토스증권 API 키가 확인되어 저장되었습니다.' })
     } catch (err) {
       setMessage({ ok: false, text: (err as Error).message })
@@ -251,6 +253,7 @@ export default function SettingsPage() {
     try {
       setStatus(await brokerApi.deleteToss())
       await refreshBrokers()
+      window.dispatchEvent(new Event('mt:broker-changed'))
       setMessage({ ok: true, text: '토스증권 키가 삭제되었습니다.' })
     } catch (err) {
       setMessage({ ok: false, text: (err as Error).message })
@@ -273,6 +276,7 @@ export default function SettingsPage() {
       })
       setKwStatus(next)
       await refreshBrokers()
+      window.dispatchEvent(new Event('mt:broker-changed'))
       setKwMessage({
         ok: true,
         text: `키움증권(${kwIsMock ? '공식 모의투자' : '실전투자'}) API 키가 확인되어 저장·활성화되었습니다.`,
@@ -291,6 +295,7 @@ export default function SettingsPage() {
     try {
       setKwStatus(await brokerApi.deleteKiwoom())
       await refreshBrokers()
+      window.dispatchEvent(new Event('mt:broker-changed'))
       setKwMessage({ ok: true, text: '키움증권 키가 삭제되었습니다.' })
     } catch (err) {
       setKwMessage({ ok: false, text: (err as Error).message })

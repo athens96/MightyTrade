@@ -347,25 +347,48 @@ pub async fn overview(state: &AppState, user_id: &str) -> ApiResult<Value> {
                 .get("lastPrice")
                 .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
                 .unwrap_or(0.0);
-            let mut cp = HashMap::new();
-            cp.insert("interval".to_string(), "1d".to_string());
-            cp.insert("count".to_string(), "2".to_string());
-            let daily = client
-                .request(
-                    "GET",
-                    &format!("/api/v1/market-indicators/{sym}/candles"),
-                    Some(&cp),
-                    None,
-                    None,
-                )
-                .await?
-                .and_then(|v| v.get("candles").and_then(|c| c.as_array()).cloned())
-                .unwrap_or_default();
-            let prev = daily
-                .get(1)
-                .and_then(|c| c.get("closePrice"))
+            let prev_key = format!("{user_id}:{broker}:index_prev:{sym}");
+            let inline_prev = row
+                .get("prevClose")
                 .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                .unwrap_or(price);
+                .filter(|x| x.is_finite() && *x > 0.0);
+            let prev = if let Some(p) = inline_prev {
+                state.market_extras.set(prev_key, 300.0, json!(p));
+                p
+            } else if let Some(cached_p) = state
+                .market_extras
+                .get(&prev_key)
+                .and_then(|v| v.as_f64())
+                .filter(|x| x.is_finite() && *x > 0.0)
+            {
+                cached_p
+            } else {
+                let mut cp = HashMap::new();
+                cp.insert("interval".to_string(), "1d".to_string());
+                cp.insert("count".to_string(), "2".to_string());
+                let daily = client
+                    .request(
+                        "GET",
+                        &format!("/api/v1/market-indicators/{sym}/candles"),
+                        Some(&cp),
+                        None,
+                        None,
+                    )
+                    .await?
+                    .and_then(|v| v.get("candles").and_then(|c| c.as_array()).cloned())
+                    .unwrap_or_default();
+                let fetched_prev = daily
+                    .get(1)
+                    .and_then(|c| c.get("closePrice"))
+                    .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .filter(|x| x.is_finite() && *x > 0.0);
+                if let Some(p) = fetched_prev {
+                    state.market_extras.set(prev_key, 300.0, json!(p));
+                    p
+                } else {
+                    price
+                }
+            };
             out.push(json!({
                 "symbol": sym,
                 "price": price,
@@ -532,5 +555,16 @@ mod tests {
         assert_eq!(st["open"], json!(true));
         assert_eq!(st["session"], json!("overnightMarket"));
         assert_eq!(st["label"], json!("야간거래"));
+    }
+
+    #[test]
+    fn extras_cache_stores_and_retrieves_index_prev_close() {
+        let cache = ExtrasCache::new();
+        cache.set("u1:toss:index_prev:KOSPI".to_string(), 300.0, json!(2510.25));
+        assert_eq!(
+            cache.get("u1:toss:index_prev:KOSPI").and_then(|v| v.as_f64()),
+            Some(2510.25)
+        );
+        assert_eq!(cache.get("u1:toss:index_prev:KOSDAQ"), None);
     }
 }
