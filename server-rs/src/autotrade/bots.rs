@@ -349,19 +349,23 @@ pub fn validate(state: &AppState, body: &Value, existing: Option<&Value>) -> Api
                 "알 수 없는 후보 종목 묶음입니다",
             ));
         }
-        let custom_syms: Vec<String> = match src.get("custom_symbols") {
-            Some(Value::String(s)) => SPLIT_RE
-                .split(s)
-                .map(|x| x.trim().to_uppercase())
-                .filter(|x| !x.is_empty())
-                .collect(),
-            Some(Value::Array(arr)) => arr
-                .iter()
-                .filter_map(|v| v.as_str())
-                .map(|x| x.trim().to_uppercase())
-                .filter(|x| !x.is_empty())
-                .collect(),
-            _ => vec![],
+        let custom_syms: Vec<String> = {
+            let raw: Vec<String> = match src.get("custom_symbols") {
+                Some(Value::String(s)) => SPLIT_RE
+                    .split(s)
+                    .map(|x| x.trim().to_uppercase())
+                    .filter(|x| !x.is_empty())
+                    .collect(),
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|x| x.trim().to_uppercase())
+                    .filter(|x| !x.is_empty())
+                    .collect(),
+                _ => vec![],
+            };
+            let mut seen = HashSet::new();
+            raw.into_iter().filter(|s| seen.insert(s.clone())).collect()
         };
         if universe == "custom" && custom_syms.len() < 2 {
             return Err(ApiError::bad_request(
@@ -496,19 +500,23 @@ pub fn validate(state: &AppState, body: &Value, existing: Option<&Value>) -> Api
                 .trim(),
             40,
         );
-        let custom_syms: Vec<String> = match src.get("custom_symbols") {
-            Some(Value::String(s)) => SPLIT_RE
-                .split(s)
-                .map(|x| x.trim().to_uppercase())
-                .filter(|x| !x.is_empty())
-                .collect(),
-            Some(Value::Array(arr)) => arr
-                .iter()
-                .filter_map(|v| v.as_str())
-                .map(|x| x.trim().to_uppercase())
-                .filter(|x| !x.is_empty())
-                .collect(),
-            _ => vec![],
+        let custom_syms: Vec<String> = {
+            let raw: Vec<String> = match src.get("custom_symbols") {
+                Some(Value::String(s)) => SPLIT_RE
+                    .split(s)
+                    .map(|x| x.trim().to_uppercase())
+                    .filter(|x| !x.is_empty())
+                    .collect(),
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|x| x.trim().to_uppercase())
+                    .filter(|x| !x.is_empty())
+                    .collect(),
+                _ => vec![],
+            };
+            let mut seen = HashSet::new();
+            raw.into_iter().filter(|s| seen.insert(s.clone())).collect()
         };
 
         if extractor_id == "kiwoom_condition" && condition_seq.is_empty() {
@@ -603,6 +611,8 @@ pub fn validate(state: &AppState, body: &Value, existing: Option<&Value>) -> Api
                 || ex.get("extractor").and_then(|v| v.as_str()) != Some(extractor_id)
                 || ex.get("universe").and_then(|v| v.as_str()) != Some(universe)
                 || ex.get("condition_seq").and_then(|v| v.as_str()).unwrap_or("") != condition_seq.as_str()
+                || ((extractor_id == "custom_list" || universe == "custom")
+                    && parse_sym_list(ex.get("custom_symbols")) != custom_syms)
         });
         let explicit_locked = body.get("locked_symbols").is_some();
         let locked_symbols: Vec<String> = if source_changed && !explicit_locked {
@@ -773,19 +783,23 @@ pub fn validate(state: &AppState, body: &Value, existing: Option<&Value>) -> Api
                 .trim(),
             40,
         );
-        let custom_syms: Vec<String> = match src.get("custom_symbols") {
-            Some(Value::String(s)) => SPLIT_RE
-                .split(s)
-                .map(|x| x.trim().to_uppercase())
-                .filter(|x| !x.is_empty())
-                .collect(),
-            Some(Value::Array(arr)) => arr
-                .iter()
-                .filter_map(|v| v.as_str())
-                .map(|x| x.trim().to_uppercase())
-                .filter(|x| !x.is_empty())
-                .collect(),
-            _ => vec![],
+        let custom_syms: Vec<String> = {
+            let raw: Vec<String> = match src.get("custom_symbols") {
+                Some(Value::String(s)) => SPLIT_RE
+                    .split(s)
+                    .map(|x| x.trim().to_uppercase())
+                    .filter(|x| !x.is_empty())
+                    .collect(),
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|x| x.trim().to_uppercase())
+                    .filter(|x| !x.is_empty())
+                    .collect(),
+                _ => vec![],
+            };
+            let mut seen = HashSet::new();
+            raw.into_iter().filter(|s| seen.insert(s.clone())).collect()
         };
         if source == "kiwoom_condition" && condition_seq.is_empty() {
             return Err(ApiError::bad_request(
@@ -1605,5 +1619,37 @@ mod tests {
         });
         assert!((live_effective_capital(&bot_loss) - 750_000.0).abs() < 1e-6);
         assert!((live_remaining_budget(&bot_loss) - 750_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn editing_custom_universe_symbols_resets_daily_lock_and_deduplicates() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = AppState::new(crate::config::Config::test_default(dir.path().to_path_buf())).unwrap();
+        let existing = json!({
+            "kind": "multi_daytrade",
+            "market": "US",
+            "strategy": "vol_breakout",
+            "extractor": "larry_low_noise",
+            "universe": "custom",
+            "extract_mode": "daily",
+            "custom_symbols": ["NVDA", "TSLA", "AAPL"],
+            "daily_locked_date": "2026-12-10",
+            "daily_locked_symbols": ["NVDA", "TSLA"],
+            "scan_limit": 2,
+            "max_positions": 2,
+            "max_trades_per_day": 6,
+            "capital": 6000.0
+        });
+        let updated = validate(
+            &state,
+            &json!({
+                "custom_symbols": "NVDA, PLTR, AMD, NVDA"
+            }),
+            Some(&existing),
+        )
+        .expect("custom_symbols edit should validate");
+        assert_eq!(updated["custom_symbols"], json!(["NVDA", "PLTR", "AMD"]));
+        assert_eq!(updated["daily_locked_date"], Value::Null);
+        assert_eq!(updated["daily_locked_symbols"], json!([]));
     }
 }

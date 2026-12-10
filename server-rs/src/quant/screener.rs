@@ -338,6 +338,24 @@ pub async fn resolve_candidates(
     };
 
     if uni == "custom" {
+        let mut wl_names: HashMap<String, String> = HashMap::new();
+        if let Some(items) = state
+            .store
+            .get("watchlists", user_id)
+            .and_then(|r| r.get("items").and_then(|v| v.as_array()).cloned())
+        {
+            for it in items {
+                if it.get("market").and_then(|v| v.as_str()) != Some(m) {
+                    continue;
+                }
+                if let (Some(s), Some(n)) = (
+                    it.get("symbol").and_then(|v| v.as_str()),
+                    it.get("name").and_then(|v| v.as_str()).filter(|x| !x.trim().is_empty()),
+                ) {
+                    wl_names.insert(s.trim().to_uppercase(), n.trim().to_string());
+                }
+            }
+        }
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for s in custom_symbols.unwrap_or(&[]) {
@@ -352,7 +370,13 @@ pub async fn resolve_candidates(
                 ));
             }
             seen.insert(sym.clone());
-            out.push((sym.clone(), sym));
+            let name = wl_names
+                .get(&sym)
+                .cloned()
+                .or_else(|| lookup_known_name(market, &sym))
+                .or_else(|| state.market_toss.cached_name(market, &sym))
+                .unwrap_or_else(|| sym.clone());
+            out.push((sym, name));
             if out.len() >= MAX_CUSTOM_SYMBOLS {
                 break;
             }

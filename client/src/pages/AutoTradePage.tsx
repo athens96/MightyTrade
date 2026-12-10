@@ -397,7 +397,11 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
             )}
             {bot.extractor === 'custom_list' && bot.custom_symbols?.length ? ` (${bot.custom_symbols.join(', ')})` : ''}
             {bot.extractor === 'kiwoom_condition' ? ` (#${bot.condition_seq}${bot.condition_name ? ` ${bot.condition_name}` : ''})` : ''}
-            {extMeta?.uses_universe && bot.universe ? ` · 후보군 ${bot.universe}` : ''}
+            {extMeta?.uses_universe && bot.universe
+              ? bot.universe === 'custom' && bot.custom_symbols?.length
+                ? ` · 🎯 직접 고른 후보군 (${bot.custom_symbols.length}종목: ${bot.custom_symbols.map((sym) => symLabel(bot, sym)).join(', ')})`
+                : ` · 후보군 ${bot.universe}`
+              : ''}
             {' '}· 상위 {bot.scan_limit ?? 6}종목 감시 · 최대 {bot.max_positions ?? 2}종목 동시 보유 (일 {bot.max_trades_per_day ?? 8}회)
             {bot.risk && (bot.risk.stop_loss_pct || bot.risk.take_profit_pct || bot.risk.trailing_stop_pct) ? (
               <>

@@ -2,6 +2,18 @@
 
 이 프로젝트의 주요 변경 사항은 [Semantic Versioning](https://semver.org/lang/ko/) 규칙에 따라 기록됩니다.
 
+## [0.7.4] - 2026-12-10
+
+### Added & Improved
+- **멀티 단타 직접 선택 후보군(3번 방식) 종목 검색·관심종목 클릭 선택기 UI 및 백엔드 동기화 개선 (`MT-48`)**:
+  - **종목 검색 · 관심종목 클릭 선택기 (`CustomSymbolPicker.tsx`, `customSymbols.ts`, `BotForm.tsx`, `AutoTradePage.tsx`, `styles.css`)**:
+    - 한글 종목명·영문 티커 실시간 검색 클릭 추가, 내 관심종목 1클릭 토글 칩·전체 담기, 선택 종목 `종목명 (코드) ×` 칩 표시, 쉼표 코드 일괄 붙여넣기 추가를 모두 지원.
+    - 멀티 단타의 `추출 대상 시장 묶음 → 직접 입력 종목`(직접 고른 후보군 안에서 자동 추출) 및 `직접 지정`, 스캘핑, 순환매 봇에 일괄 적용하고 선택한 종목명을 `symbol_names`에 자동 저장.
+    - 봇 상세 요약 문구에서 `후보군 custom` 대신 `🎯 직접 고른 후보군 (N종목: ...)`으로 읽기 쉽게 표시.
+  - **백엔드 후보군 변경 캐시 초기화 & 종목명 보강 (`bots.rs`, `screener.rs`)**:
+    - `custom_symbols` 수정 시 `source_changed`를 감지해 기존 일일 잠금 캐시(`daily_locked_symbols`)를 즉시 초기화하고 중복 티커를 자동 제거.
+    - `screener::resolve_candidates("custom")`에서 관심종목·종목 사전·캐시를 통해 종목명을 자동 보강.
+
 ## [0.7.3] - 2026-12-09
 
 ### Fixed & Improved

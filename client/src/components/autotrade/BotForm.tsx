@@ -24,7 +24,9 @@ import {
   ROI_PRESETS,
 } from '../../lib/botProtections'
 import { getParamHint } from '../../lib/paramHints'
+import { parseCustomSymbols } from '../../lib/customSymbols'
 import { StrategyGuideBox } from '../GuideBox'
+import CustomSymbolPicker from './CustomSymbolPicker'
 
 const ROLE_LABELS: Record<PortfolioRole, string> = {
   offensive: '공격',
@@ -168,6 +170,15 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
   const [extPreview, setExtPreview] = useState<ExtractorPreviewResponse | null>(null)
   const [extPreviewBusy, setExtPreviewBusy] = useState(false)
   const [extPreviewErr, setExtPreviewErr] = useState('')
+  const [pickedNames, setPickedNames] = useState<Record<string, string>>(
+    () => ({ ...(bot?.symbol_names ?? {}), ...(initial?.symbol_names ?? {}) }),
+  )
+  const rememberPickedName = (sym: string, nm: string) => {
+    const key = sym.trim().toUpperCase()
+    const clean = nm.trim()
+    if (!key || !clean || clean === key) return
+    setPickedNames((prev) => (prev[key] === clean ? prev : { ...prev, [key]: clean }))
+  }
   const [capital, setCapital] = useState(initial?.capital ?? (market === 'KR' ? 1_000_000 : 1_000))
   const [name, setName] = useState(initial?.name ?? '')
   const [watch, setWatch] = useState<WatchItem[]>([])
@@ -364,7 +375,7 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
       } else if (isMultiDt) {
         if (!meta) return
         const full = Object.fromEntries(meta.params.map((p) => [p.key, value(p.key, p.default)]))
-        const symNames: Record<string, string> = {}
+        const symNames: Record<string, string> = { ...pickedNames }
         for (const w of watch) {
           if (w.market === market && w.name && w.name !== w.symbol) symNames[w.symbol.toUpperCase()] = w.name
         }
@@ -522,16 +533,16 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
     ? (scalpSource === 'kiwoom_condition'
       ? !!scalpCondSeq.trim()
       : scalpSource === 'extractor'
-        ? (dtUniverse !== 'custom' || scalpCustom.split(/[\s,;]+/).filter(Boolean).length >= 2)
-        : scalpCustom.split(/[\s,;]+/).filter(Boolean).length >= 1)
+        ? (dtUniverse !== 'custom' || parseCustomSymbols(scalpCustom, 15).length >= 2)
+        : parseCustomSymbols(scalpCustom, 15).length >= 1)
     : isMultiDt
       ? (dtExtractor === 'kiwoom_condition'
         ? !!scalpCondSeq.trim()
         : dtExtractor === 'custom_list' || (activeExtMeta?.uses_universe && dtUniverse === 'custom')
-          ? dtCustom.split(/[\s,;]+/).filter(Boolean).length >= 2
+          ? parseCustomSymbols(dtCustom, 20).length >= 2
           : true)
       : isRot
-        ? (rotUniverse !== 'custom' || rotCustom.split(/[\s,;]+/).filter(Boolean).length >= 2)
+        ? (rotUniverse !== 'custom' || parseCustomSymbols(rotCustom, 20).length >= 2)
         : isRebal
           ? assets.length >= 2 && assets.every((a) => a.symbol.trim())
           : !!symbol.trim()
@@ -823,29 +834,26 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
               )}
 
               {(dtExtractor === 'custom_list' || (activeExtMeta?.uses_universe && dtUniverse === 'custom')) && (
-                <label title="단타로 감시할 여러 종목 코드를 쉼표로 구분해 입력합니다 (2~20개)">
-                  <span>
-                    단타 종목 리스트 (2~20개){' '}
-                    {watch.some((w) => w.market === market) && (
-                      <button
-                        type="button"
-                        className="link small"
-                        title="시세/차트에 저장해 둔 내 관심종목 코드를 한 번에 채워 넣습니다"
-                        onClick={() => {
-                          const syms = watch.filter((w) => w.market === market).map((w) => w.symbol).slice(0, 20)
-                          setDtCustom(syms.join(', '))
-                        }}
-                      >
-                        ⭐ 관심종목 불러오기
-                      </button>
-                    )}
-                  </span>
-                  <input
-                    value={dtCustom}
-                    onChange={(e) => setDtCustom(e.target.value.toUpperCase())}
-                    placeholder={market === 'KR' ? '005930, 000660, 012450, 042700' : 'NVDA, TSLA, AAPL, AMD, PLTR'}
-                  />
-                </label>
+                <CustomSymbolPicker
+                  market={market}
+                  value={dtCustom}
+                  onChange={(next) => { setDtCustom(next); setLockedSymbols([]); setExtPreview(null) }}
+                  watchlist={watch}
+                  knownNames={pickedNames}
+                  onResolveName={rememberPickedName}
+                  minCount={2}
+                  maxCount={20}
+                  title={
+                    dtExtractor === 'custom_list'
+                      ? '📋 직접 지정 단타 종목 (2~20개)'
+                      : '🎯 직접 고른 자동 추출 후보군 (2~20개)'
+                  }
+                  hint={
+                    dtExtractor === 'custom_list'
+                      ? '고른 종목 전체를 그대로 감시하며 단타 신호가 뜬 종목에 진입합니다.'
+                      : `내가 고른 아래 종목들 안에서만 [${activeExtMeta?.name ?? '선택한 추출 로직'}]으로 상위 ${dtScanLimit}개 종목을 자동 선별합니다.`
+                  }
+                />
               )}
 
               {dtExtractor === 'kiwoom_condition' && (
@@ -1006,25 +1014,33 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
                     </label>
                   )}
                   {activeScalpExtMeta?.uses_universe && dtUniverse === 'custom' && (
-                    <label title="추출 후보로 비교할 종목 코드를 쉼표로 입력하세요 (2~20개)">
-                      <span>직접 입력 종목 (쉼표 구분)</span>
-                      <input
-                        value={scalpCustom}
-                        onChange={(e) => setScalpCustom(e.target.value.toUpperCase())}
-                        placeholder={market === 'KR' ? '005930, 000660, 042700' : 'NVDA, TSLA, AAPL, AMD'}
-                      />
-                    </label>
+                    <CustomSymbolPicker
+                      market={market}
+                      value={scalpCustom}
+                      onChange={(next) => { setScalpCustom(next); setExtPreview(null) }}
+                      watchlist={watch}
+                      knownNames={pickedNames}
+                      onResolveName={rememberPickedName}
+                      minCount={2}
+                      maxCount={15}
+                      title="🎯 스캘핑 자동 추출 후보군 (2~15개)"
+                      hint="직접 고른 종목들 안에서만 추출 로직으로 상위 스캘핑 대장주를 선별합니다."
+                    />
                   )}
                 </>
               ) : (
-                <label title="장중 체결강도와 호가를 감시할 주도주 종목 코드를 쉼표로 구분해 입력합니다 (최대 15개)">
-                  <span>감시 주도주 코드 (쉼표 구분)</span>
-                  <input
-                    value={scalpCustom}
-                    onChange={(e) => setScalpCustom(e.target.value.toUpperCase())}
-                    placeholder={market === 'KR' ? '005930, 000660, 042700' : 'NVDA, TSLA, AAPL, AMD'}
-                  />
-                </label>
+                <CustomSymbolPicker
+                  market={market}
+                  value={scalpCustom}
+                  onChange={setScalpCustom}
+                  watchlist={watch}
+                  knownNames={pickedNames}
+                  onResolveName={rememberPickedName}
+                  minCount={1}
+                  maxCount={15}
+                  title="📋 감시 주도주 선택 (1~15개)"
+                  hint="장중 체결강도와 호가를 감시할 주도주를 검색하거나 관심종목에서 클릭해 고릅니다."
+                />
               )}
 
               <label title="매수 체결량이 매도 체결량보다 얼마나 압도적이어야 진입할지 정합니다 (한봉호·창원개미 기준 120~150% 이상)">
@@ -1158,10 +1174,18 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
                 </select>
               </label>
               {rotUniverse === 'custom' && (
-                <label title="직접 순환매할 후보 종목 코드들을 쉼표로 구분해 입력합니다 (최소 2개)">
-                  <span>직접 입력 종목 코드</span>
-                  <input value={rotCustom} title="쉼표로 구분해 종목 코드들을 입력합니다" onChange={(e) => setRotCustom(e.target.value.toUpperCase())} placeholder={market === 'KR' ? '005930, 000660, 005380' : 'AAPL, MSFT, NVDA'} />
-                </label>
+                <CustomSymbolPicker
+                  market={market}
+                  value={rotCustom}
+                  onChange={setRotCustom}
+                  watchlist={watch}
+                  knownNames={pickedNames}
+                  onResolveName={rememberPickedName}
+                  minCount={2}
+                  maxCount={20}
+                  title="🎯 순환매 직접 후보군 (2~20개)"
+                  hint="고른 종목들 사이에서만 순위를 매겨 상위 종목으로 자동 순환 교체합니다."
+                />
               )}
               <label title="얼마나 자주 종목 순위를 다시 매겨 하위 탈락 종목을 교체할지 선택합니다">
                 <span>순환 교체 주기</span>
@@ -1304,20 +1328,33 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
                     : '🔍 추출 종목 미리보기'}
               </button>
             </div>
-            {isMultiDt && dtExtractor === 'custom_list' && (() => {
-              const parsed = Array.from(new Set(dtCustom.split(/[\s,;]+/).map((s) => s.trim().toUpperCase()).filter(Boolean)))
+            {isMultiDt && (dtExtractor === 'custom_list' || (activeExtMeta?.uses_universe && dtUniverse === 'custom')) && (() => {
+              const parsed = parseCustomSymbols(dtCustom, 20)
               if (!parsed.length) return null
+              const isCustomPool = dtExtractor !== 'custom_list'
               return (
                 <div className="locked-symbols-bar">
                   <div className="small">
-                    <b>📋 직접 픽한 감시 종목 ({parsed.length}개)</b>{' '}
-                    <span className="muted">— 생성 즉시 이 종목들이 봇 카드와 상세 화면에 표시됩니다</span>
+                    <b>
+                      {isCustomPool
+                        ? `🎯 직접 고른 추출 후보군 (${parsed.length}개)`
+                        : `📋 직접 픽한 감시 종목 (${parsed.length}개)`}
+                    </b>{' '}
+                    <span className="muted">
+                      {isCustomPool
+                        ? `— 이 종목들 안에서만 추출 로직으로 상위 ${Math.min(dtScanLimit, parsed.length)}개를 자동 선별합니다`
+                        : '— 생성 즉시 이 종목들이 봇 카드와 상세 화면에 표시됩니다'}
+                    </span>
                   </div>
                   <div className="locked-chips">
                     {parsed.map((sym) => {
                       const wHit = watch.find((w) => w.market === market && w.symbol.toUpperCase() === sym)
                       const pHit = extPreview?.items.find((it) => it.symbol.toUpperCase() === sym)
-                      const nm = pHit?.name && pHit.name !== sym ? pHit.name : (wHit?.name && wHit.name !== sym ? wHit.name : '')
+                      const kName = pickedNames[sym]
+                      const nm =
+                        (pHit?.name && pHit.name !== sym ? pHit.name : '') ||
+                        (kName && kName !== sym ? kName : '') ||
+                        (wHit?.name && wHit.name !== sym ? wHit.name : '')
                       return (
                         <span key={sym} className="locked-chip">
                           {nm ? `${nm} (${sym})` : sym}
