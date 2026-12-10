@@ -233,6 +233,9 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
         limit: lim,
       })
       setExtPreview(r)
+      for (const it of r.items) {
+        if (it.name && it.name !== it.symbol) rememberPickedName(it.symbol, it.name)
+      }
       if (!forScalp && (overrides?.lockResult || extractMode === 'once') && extId !== 'custom_list') {
         setLockedSymbols(r.items.map((it) => it.symbol))
       }
@@ -1388,40 +1391,32 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
                 </div>
               </div>
             )}
-            {isMultiDt && dtExtractor !== 'custom_list' && extractMode === 'once' && (
-              <div className="locked-symbols-bar">
-                <div className="small">
-                  <b>📌 고정 운용 종목 ({lockedSymbols.length}개)</b>{' '}
-                  <span className="muted">
-                    {lockedSymbols.length > 0
-                      ? '— 이 종목들로 매일 계속 운용합니다 (상세 화면에서 언제든 다시 추출 가능)'
-                      : '— 지금 추출하거나 그대로 만들면 첫 점검·실행 시 자동으로 추출해 고정됩니다'}
-                  </span>
+            {isMultiDt && dtExtractor !== 'custom_list' && extractMode === 'once' && (() => {
+              const mergedNames: Record<string, string> = { ...pickedNames }
+              for (const it of extPreview?.items ?? []) {
+                if (it.name && it.name !== it.symbol) mergedNames[it.symbol.toUpperCase()] = it.name
+              }
+              return (
+                <div style={{ marginTop: 8 }}>
+                  <CustomSymbolPicker
+                    market={market}
+                    value={lockedSymbols.join(', ')}
+                    onChange={(next) => setLockedSymbols(parseCustomSymbols(next, 20))}
+                    watchlist={watch}
+                    knownNames={mergedNames}
+                    onResolveName={rememberPickedName}
+                    minCount={1}
+                    maxCount={20}
+                    title="📌 고정 운용 종목 (검색·클릭으로 추가 / × 삭제)"
+                    hint={
+                      lockedSymbols.length > 0
+                        ? '이 종목들로 매일 계속 운용합니다. 원하는 종목을 검색하거나 관심종목에서 클릭해 바로 추가·삭제할 수 있습니다.'
+                        : '위 [지금 추출해서 종목 고정]을 누르거나, 아래에서 직접 검색·클릭해 원하는 종목을 담아 고정하세요.'
+                    }
+                  />
                 </div>
-                {lockedSymbols.length > 0 && (
-                  <div className="locked-chips">
-                    {lockedSymbols.map((sym) => {
-                      const hit = extPreview?.items.find((it) => it.symbol === sym)
-                      return (
-                        <span key={sym} className="locked-chip">
-                          {hit && hit.name !== sym ? `${hit.name} (${sym})` : sym}
-                          {lockedSymbols.length > 1 && (
-                            <button
-                              type="button"
-                              className="locked-chip-x"
-                              title="고정 목록에서 이 종목을 뺍니다"
-                              onClick={() => setLockedSymbols((prev) => prev.filter((x) => x !== sym))}
-                            >
-                              ×
-                            </button>
-                          )}
-                        </span>
-                      )
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
+              )
+            })()}
             {extPreviewErr && <p className="error small" style={{ margin: '4px 0 0' }}>{extPreviewErr}</p>}
             {extPreview && (
               <div className="trades-wrap" style={{ marginTop: 8, maxHeight: 200 }}>
@@ -1433,31 +1428,56 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
                       <th>등락</th>
                       <th>점수</th>
                       <th>추출 근거</th>
+                      {isMultiDt && dtExtractor !== 'custom_list' && extractMode === 'once' && <th>고정</th>}
                     </tr>
                   </thead>
                   <tbody>
-                    {extPreview.items.map((it) => (
-                      <tr key={it.symbol}>
-                        <td>
-                          <b>{it.name !== it.symbol ? `${it.name} (${it.symbol})` : it.symbol}</b>
-                          {it.qualified && <span className="match-badge">적합</span>}
-                        </td>
-                        <td>{it.price > 0 ? priceFormatter(market)(it.price) : '-'}</td>
-                        <td className={it.change_pct > 0 ? 'up' : it.change_pct < 0 ? 'down' : 'muted'}>
-                          {it.price > 0 ? `${it.change_pct > 0 ? '+' : ''}${it.change_pct.toFixed(2)}%` : '-'}
-                        </td>
-                        <td><b>{it.score.toFixed(0)}</b></td>
-                        <td className="small">
-                          <div className="reason-tags">
-                            {it.tags.map((tg, idx) => (
-                              <span key={idx} className="reason-tag">{tg}</span>
-                            ))}
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                    {extPreview.items.map((it) => {
+                      const symUp = it.symbol.toUpperCase()
+                      const isLocked = lockedSymbols.includes(symUp)
+                      return (
+                        <tr key={it.symbol}>
+                          <td>
+                            <b>{it.name !== it.symbol ? `${it.name} (${it.symbol})` : it.symbol}</b>
+                            {it.qualified && <span className="match-badge">적합</span>}
+                          </td>
+                          <td>{it.price > 0 ? priceFormatter(market)(it.price) : '-'}</td>
+                          <td className={it.change_pct > 0 ? 'up' : it.change_pct < 0 ? 'down' : 'muted'}>
+                            {it.price > 0 ? `${it.change_pct > 0 ? '+' : ''}${it.change_pct.toFixed(2)}%` : '-'}
+                          </td>
+                          <td><b>{it.score.toFixed(0)}</b></td>
+                          <td className="small">
+                            <div className="reason-tags">
+                              {it.tags.map((tg, idx) => (
+                                <span key={idx} className="reason-tag">{tg}</span>
+                              ))}
+                            </div>
+                          </td>
+                          {isMultiDt && dtExtractor !== 'custom_list' && extractMode === 'once' && (
+                            <td>
+                              <button
+                                type="button"
+                                className={`picker-toggle-chip ${isLocked ? 'active' : ''}`}
+                                onClick={() => {
+                                  if (it.name && it.name !== it.symbol) rememberPickedName(symUp, it.name)
+                                  setLockedSymbols((prev) =>
+                                    prev.includes(symUp)
+                                      ? prev.filter((x) => x !== symUp)
+                                      : prev.length >= 20
+                                        ? prev
+                                        : [...prev, symUp],
+                                  )
+                                }}
+                              >
+                                {isLocked ? '✓ 담김' : '+ 담기'}
+                              </button>
+                            </td>
+                          )}
+                        </tr>
+                      )
+                    })}
                     {extPreview.items.length === 0 && (
-                      <tr><td colSpan={5} className="muted small">추출된 후보 종목이 없습니다.</td></tr>
+                      <tr><td colSpan={isMultiDt && dtExtractor !== 'custom_list' && extractMode === 'once' ? 6 : 5} className="muted small">추출된 후보 종목이 없습니다.</td></tr>
                     )}
                   </tbody>
                 </table>

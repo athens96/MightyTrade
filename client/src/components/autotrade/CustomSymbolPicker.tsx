@@ -36,6 +36,8 @@ export default function CustomSymbolPicker({
   const [query, setQuery] = useState('')
   const [results, setResults] = useState<Instrument[]>([])
   const [searching, setSearching] = useState(false)
+  const [searchedOnce, setSearchedOnce] = useState(false)
+  const [searchErr, setSearchErr] = useState('')
   const [feedback, setFeedback] = useState('')
 
   const selected = useMemo(() => parseCustomSymbols(value, maxCount), [value, maxCount])
@@ -62,18 +64,40 @@ export default function CustomSymbolPicker({
     if (!q || q.includes(',') || q.includes(';')) {
       setResults([])
       setSearching(false)
+      setSearchedOnce(false)
+      setSearchErr('')
       return
     }
     let alive = true
     setSearching(true)
+    setSearchErr('')
+    const ql = q.toLowerCase()
+    const localHits: Instrument[] = marketWatch
+      .filter((w) => w.symbol.toLowerCase().includes(ql) || w.name.toLowerCase().includes(ql))
+      .slice(0, 5)
+      .map((w) => ({ market, symbol: w.symbol, name: w.name, exchange: '', english_name: '' }))
+    if (localHits.length > 0) setResults(localHits)
+
     const timer = window.setTimeout(() => {
       marketApi
         .search(market, q)
         .then((r) => {
-          if (alive) setResults((r.items ?? []).slice(0, 8))
+          if (!alive) return
+          const remote = (r.items ?? []).slice(0, 8)
+          if (remote.length > 0) {
+            setResults(remote)
+          } else {
+            setResults(localHits)
+          }
+          setSearchedOnce(true)
         })
         .catch(() => {
-          if (alive) setResults([])
+          if (!alive) return
+          setResults(localHits)
+          setSearchedOnce(true)
+          if (localHits.length === 0) {
+            setSearchErr('종목 검색 서버 응답이 지연되고 있습니다. 티커/코드를 직접 입력하고 [+ 추가]를 눌러 추가할 수 있습니다.')
+          }
         })
         .finally(() => {
           if (alive) setSearching(false)
@@ -83,7 +107,7 @@ export default function CustomSymbolPicker({
       alive = false
       window.clearTimeout(timer)
     }
-  }, [market, query])
+  }, [market, query, marketWatch])
 
   const handleToggle = (sym: string, name?: string) => {
     const upper = sym.trim().toUpperCase()
@@ -208,7 +232,7 @@ export default function CustomSymbolPicker({
         </button>
       </div>
 
-      {(searching || results.length > 0) && (
+      {(searching || results.length > 0 || (searchedOnce && query.trim() && !query.includes(',') && !query.includes(';'))) && (
         <div className="custom-picker-results" role="listbox" aria-label="종목 검색 결과">
           {searching && results.length === 0 && (
             <div className="muted small" style={{ padding: '6px 8px' }}>검색 중…</div>
@@ -237,6 +261,11 @@ export default function CustomSymbolPicker({
               </button>
             )
           })}
+          {!searching && results.length === 0 && searchedOnce && (
+            <div className="muted small" style={{ padding: '7px 10px' }}>
+              {searchErr || `검색 결과가 없습니다. 종목 코드(${query.trim().toUpperCase()})를 알고 계시면 오른쪽 [+ 추가]를 눌러 바로 담을 수 있습니다.`}
+            </div>
+          )}
         </div>
       )}
 
