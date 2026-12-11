@@ -248,6 +248,8 @@ export interface Bot {
     selected_picks?: { symbol: string; name: string; rank: number; score: number }[]
     last_candidates?: ScalpCandidate[]
     last_extract_at?: string | null
+    stopped_today_date?: string | null
+    stopped_today?: string[]
     today_trades_count?: number
     last_prices?: Record<string, number>
     last_rebalance_date?: string | null

@@ -2,6 +2,13 @@
 
 이 프로젝트의 주요 변경 사항은 [Semantic Versioning](https://semver.org/lang/ko/) 규칙에 따라 기록됩니다.
 
+## [0.7.7] - 2026-12-11
+
+### Fixed & Improved
+- **시세 화면 봇 투자 목록을 현재 보유·감시 중인 종목만 표시하도록 정리 (`MT-53`)**:
+  - **백엔드 잔류 후보 정리 (`multi_daytrade.rs`, `scalp.rs`, `bots.rs`)**: 모의·실거래 매도 체결 시 `last_candidates`의 잔류 `"현재 보유 종목"` 항목을 즉시 제거하고, `extract_mode != "daily"` 전환 시 과거 `daily_locked_symbols`를 정리하며 당일 재진입 차단 목록(`stopped_today`)을 API 응답에 포함.
+  - **프론트엔드 시세 목록·차트 봇 스트립 정밀 필터링 (`multiDaytrade.ts`, `botFunding.ts`, `DashboardPage.tsx`, `MarketDataContext.tsx`)**: 현재 보유(`qty > 0`), 미체결 매수 진행, 또는 가동 중(`enabled`)인 봇이 오늘/고정으로 감시 중인 종목만 표시하고, 과거 매매 후 미보유·미감시 종목, 당일 차단/청산 종목, 전일 만료 `daily`/`intraday` 후보, 꺼진 봇 미보유 종목을 자동 제외. 시세 화면 복귀·새로고침 시 봇 목록을 즉시 동기화.
+
 ## [0.7.6] - 2026-12-10
 
 ### Added & Fixed

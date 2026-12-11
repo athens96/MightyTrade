@@ -1177,6 +1177,17 @@ fn apply_live_scalp_fill(
             if let Some(pm) = st["positions"].as_object_mut() {
                 pm.remove(sym);
             }
+            if let Some(cands) = st.get_mut("last_candidates").and_then(|v| v.as_array_mut()) {
+                cands.retain(|c| {
+                    let same = c
+                        .get("symbol")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(sym));
+                    let was_held_only = c.get("held").and_then(|v| v.as_bool()).unwrap_or(false)
+                        || c.get("extract_reason").and_then(|v| v.as_str()) == Some("현재 보유 종목");
+                    !(same && was_held_only)
+                });
+            }
             if let Some(trades) = st["trades"].as_array_mut() {
                 if let Some(t) = trades.iter_mut().rev().find(|t| {
                     t.get("symbol").and_then(|v| v.as_str()) == Some(sym)
@@ -1245,5 +1256,27 @@ mod tests {
         let tr = check_exit_reason(&cfg, 100.0, 101.8, 100.9).unwrap();
         assert!(tr.0.contains("트레일링"));
         assert!(!tr.1);
+    }
+
+    #[test]
+    fn live_sell_fill_prunes_stale_held_candidate_entry() {
+        let mut st = json!({
+            "positions": {
+                "403870": { "qty": 5.0, "entry_price": 40000.0, "peak_price": 41000.0, "entry_date": "2026-12-10", "name": "HPSP" }
+            },
+            "last_candidates": [
+                { "symbol": "403870", "name": "HPSP", "held": true, "extract_reason": "현재 보유 종목", "signal": "watch" },
+                { "symbol": "267260", "name": "HD현대일렉트릭", "held": false, "extract_reason": "거래량 급증", "signal": "watch" }
+            ],
+            "trades": [
+                { "symbol": "403870", "entry_date": "2026-12-10", "entry_price": 40000.0, "qty": 5.0, "exit_date": null }
+            ],
+            "realized": 0.0
+        });
+        apply_live_scalp_fill(&mut st, "403870", "HPSP", "SELL", 5.0, 38550.0, "2026-12-11", "익일 청산");
+        assert!(st["positions"].get("403870").is_none());
+        let cands = st["last_candidates"].as_array().unwrap();
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0]["symbol"], json!("267260"));
     }
 }

@@ -1,6 +1,6 @@
 import type { Bot, BotCategory, BotFunding, BotMode, BotTrade, OverviewSheetRow } from '../api/autotrade'
 import type { Candle, Market } from '../api/types'
-import { getMultiBotStocks } from './multiDaytrade'
+import { getMultiBotStocks, isoToMarketDate, marketLocalDate } from './multiDaytrade'
 
 export type FundingFilter = 'all' | 'real' | 'virtual'
 
@@ -140,6 +140,7 @@ export interface BotSymbolExposure {
   category: BotCategory
   enabled: boolean
   held: boolean
+  watching: boolean
   qty: number
   entryPrice: number
   lastPrice: number | null
@@ -192,9 +193,21 @@ function resolveSymbolName(
 function botTrackedEntries(
   bot: Bot,
   extraNames?: Readonly<Record<string, string>>,
-): { symbol: string; name: string; qty: number; entryPrice: number; lastPrice: number | null }[] {
-  const out = new Map<string, { symbol: string; name: string; qty: number; entryPrice: number; lastPrice: number | null }>()
-  const add = (rawSym: string, qty: number, entryPrice: number, lastPrice: number | null, nameHint?: string) => {
+  opts?: { activeOnly?: boolean; now?: Date },
+): { symbol: string; name: string; qty: number; entryPrice: number; lastPrice: number | null; activeOrder?: boolean }[] {
+  const activeOnly = opts?.activeOnly ?? false
+  const out = new Map<
+    string,
+    { symbol: string; name: string; qty: number; entryPrice: number; lastPrice: number | null; activeOrder?: boolean }
+  >()
+  const add = (
+    rawSym: string,
+    qty: number,
+    entryPrice: number,
+    lastPrice: number | null,
+    nameHint?: string,
+    activeOrder = false,
+  ) => {
     const sym = rawSym.trim().toUpperCase()
     if (!sym || sym.includes(':') || sym.includes(',')) return
     const prev = out.get(sym)
@@ -203,43 +216,91 @@ function botTrackedEntries(
       validStockName(prev?.name, sym) ||
       resolveSymbolName(bot, sym, extraNames)
     if (!prev || qty > prev.qty) {
-      out.set(sym, { symbol: sym, name, qty, entryPrice, lastPrice: lastPrice ?? prev?.lastPrice ?? null })
-    } else if (prev && !validStockName(prev.name, sym) && validStockName(name, sym)) {
-      out.set(sym, { ...prev, name })
+      out.set(sym, {
+        symbol: sym,
+        name,
+        qty,
+        entryPrice,
+        lastPrice: lastPrice ?? prev?.lastPrice ?? null,
+        activeOrder: activeOrder || prev?.activeOrder,
+      })
+    } else if (prev) {
+      const nextName = !validStockName(prev.name, sym) && validStockName(name, sym) ? name : prev.name
+      const nextOrder = prev.activeOrder || activeOrder
+      if (nextName !== prev.name || nextOrder !== prev.activeOrder) {
+        out.set(sym, { ...prev, name: nextName, activeOrder: nextOrder })
+      }
     }
   }
 
   const isMulti = bot.kind === 'rebalance' || bot.kind === 'rotation' || bot.kind === 'scalp' || bot.kind === 'multi_daytrade'
   if (isMulti) {
+    // 1. Always include currently held positions (qty > 0)
     for (const [sym, p] of Object.entries(bot.state.positions ?? {})) {
       if (p.qty > 0) {
         const px = bot.state.last_prices?.[sym] ?? p.entry_price
         add(sym, p.qty, p.entry_price, px > 0 ? px : null, p.name)
       }
     }
-    if (bot.kind === 'rebalance') {
-      for (const a of bot.assets ?? []) {
-        add(a.symbol, 0, 0, bot.state.last_prices?.[a.symbol] ?? null, a.name)
+    // 2. Include unsettled BUY orders currently being executed
+    for (const p of bot.state.pending ?? []) {
+      if (p.symbol && p.side?.toUpperCase() === 'BUY') {
+        add(p.symbol, 0, 0, bot.state.last_prices?.[p.symbol] ?? null, undefined, true)
       }
-    } else if (bot.kind === 'rotation') {
-      for (const p of bot.state.selected_picks ?? []) {
-        add(p.symbol, 0, 0, bot.state.last_prices?.[p.symbol] ?? null, p.name)
-      }
-    } else if (bot.kind === 'multi_daytrade') {
-      const picks = getMultiBotStocks(bot)
-      for (const it of picks.items) {
-        add(it.symbol, 0, 0, bot.state.last_prices?.[it.symbol] ?? null, it.name)
-      }
-    } else if (bot.kind === 'scalp') {
-      for (const s of bot.custom_symbols ?? []) {
-        add(s, 0, 0, bot.state.last_prices?.[s] ?? null)
+    }
+    // 3. Include currently watched symbols only when the bot is actively enabled
+    if (!activeOnly || bot.enabled) {
+      if (bot.kind === 'rebalance') {
+        for (const a of bot.assets ?? []) {
+          add(a.symbol, 0, 0, bot.state.last_prices?.[a.symbol] ?? null, a.name)
+        }
+      } else if (bot.kind === 'rotation') {
+        for (const p of bot.state.selected_picks ?? []) {
+          add(p.symbol, 0, 0, bot.state.last_prices?.[p.symbol] ?? null, p.name)
+        }
+      } else if (bot.kind === 'multi_daytrade') {
+        const picks = getMultiBotStocks(bot, undefined, { activeOnly, now: opts?.now })
+        for (const it of picks.items) {
+          add(it.symbol, 0, 0, bot.state.last_prices?.[it.symbol] ?? null, it.name)
+        }
+      } else if (bot.kind === 'scalp') {
+        const today = marketLocalDate(bot.market, opts?.now)
+        const stopped = new Set(
+          bot.state.stopped_today_date === today
+            ? (bot.state.stopped_today ?? []).map((s) => s.trim().toUpperCase())
+            : [],
+        )
+        const usesCustom = !bot.source || bot.source === 'watchlist'
+        if (usesCustom) {
+          for (const s of bot.custom_symbols ?? []) {
+            const up = s.trim().toUpperCase()
+            if (activeOnly && stopped.has(up)) continue
+            add(up, 0, 0, bot.state.last_prices?.[up] ?? null)
+          }
+        } else {
+          const scanDate =
+            isoToMarketDate(bot.state.last_extract_at, bot.market) ??
+            isoToMarketDate(bot.state.last_run_date, bot.market)
+          const expired = activeOnly && Boolean(scanDate && scanDate < today)
+          if (!expired) {
+            for (const c of bot.state.last_candidates ?? []) {
+              const up = c.symbol?.trim().toUpperCase()
+              if (!up) continue
+              if (activeOnly && (c.signal === 'sell' || c.signal === 'skip' || stopped.has(up))) continue
+              add(up, 0, 0, bot.state.last_prices?.[up] ?? null, c.name)
+            }
+          }
+        }
       }
     }
   } else {
     const qty = bot.state.position?.qty ?? 0
     const ep = bot.state.position?.entry_price ?? 0
     const lp = bot.state.last_price ?? null
-    add(bot.symbol, qty, ep, lp)
+    const hasBuyPending = (bot.state.pending ?? []).some((p) => p.side?.toUpperCase() === 'BUY')
+    if (!activeOnly || qty > 0 || hasBuyPending || bot.enabled) {
+      add(bot.symbol, qty, ep, lp, undefined, hasBuyPending)
+    }
   }
 
   return [...out.values()]
@@ -249,6 +310,7 @@ export function collectMarketBotSymbols(
   bots: readonly Bot[],
   market: Market,
   extraNames?: Readonly<Record<string, string>>,
+  now?: Date,
 ): { real: BotMarketStock[]; virtual: BotMarketStock[] } {
   const buckets: Record<BotFunding, Map<string, {
     symbol: string
@@ -265,11 +327,11 @@ export function collectMarketBotSymbols(
   for (const bot of bots) {
     if (bot.market !== market) continue
     const funding = fundingOf(bot.mode)
-    const entries = botTrackedEntries(bot, extraNames)
+    const entries = botTrackedEntries(bot, extraNames, { activeOnly: true, now })
     const map = buckets[funding]
     for (const e of entries) {
-      // Only list watching stocks if the bot is enabled or actively holding
-      if (e.qty <= 0 && !bot.enabled) continue
+      // Only list stocks that are currently held, have an active buy order, or are watched by an enabled bot
+      if (e.qty <= 0 && !e.activeOrder && !bot.enabled) continue
       const cur = map.get(e.symbol) ?? {
         symbol: e.symbol,
         name: e.name,
@@ -321,6 +383,7 @@ export function extractBotChartOverlay(
   bots: readonly Bot[],
   market: Market,
   symbol: string,
+  now?: Date,
 ): { real: BotSymbolExposure[]; virtual: BotSymbolExposure[] } {
   const sym = symbol.trim().toUpperCase()
   const real: BotSymbolExposure[] = []
@@ -328,7 +391,7 @@ export function extractBotChartOverlay(
 
   for (const bot of bots) {
     if (bot.market !== market) continue
-    const entries = botTrackedEntries(bot)
+    const entries = botTrackedEntries(bot, undefined, { activeOnly: true, now })
     const hit = entries.find((e) => e.symbol === sym)
     const isSingleKind = bot.kind === 'single' || bot.kind === 'dca' || bot.kind === 'webhook'
     const matchingTrades = (bot.state.trades ?? []).filter((t) => {
@@ -338,6 +401,7 @@ export function extractBotChartOverlay(
     if (!hit && matchingTrades.length === 0) continue
 
     const qty = hit?.qty ?? 0
+    const watching = Boolean(hit && (bot.enabled || hit.activeOrder))
     const entryPrice = hit?.entryPrice ?? 0
     const lastPrice = hit?.lastPrice ?? null
     const returnPct = qty > 0 && entryPrice > 0 && lastPrice != null && lastPrice > 0
@@ -352,6 +416,7 @@ export function extractBotChartOverlay(
       category: bot.category,
       enabled: bot.enabled,
       held: qty > 0,
+      watching,
       qty,
       entryPrice,
       lastPrice,

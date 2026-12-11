@@ -259,4 +259,131 @@ describe('botFunding helpers (MT-28 / MT-44)', () => {
     const withExtra = collectMarketBotSymbols([legacyBot], 'KR', { '042700': '한미반도체' })
     expect(withExtra.real[0].name).toBe('한미반도체')
   })
+
+  it('keeps only currently held or actively watched stocks and removes previously traded unwatched stocks (MT-53)', () => {
+    // 2026-12-11 11:30 KST (= 02:30 UTC)
+    const now = new Date('2026-12-11T02:30:00Z')
+
+    // 1. Intraday multi-daytrade bot: holds 021240, watches 267260; 403870 was sold (ghost-held in last_candidates), 036570 was stopped out today
+    const intradayBot = makeBot({
+      id: 'mdt-intraday',
+      kind: 'multi_daytrade',
+      category: 'daytrade',
+      name: '장중 멀티단타',
+      market: 'KR',
+      symbol: 'EXT:volume_surge:kr_all_150:TOP6',
+      mode: 'live',
+      enabled: true,
+      extract_mode: 'intraday',
+      state: {
+        position: { qty: 0, entry_price: 0, entry_date: null },
+        positions: {
+          '021240': { qty: 10, entry_price: 107_000, name: '코웨이' },
+        },
+        last_extract_at: '2026-12-11T02:00:00Z',
+        last_run_date: '2026-12-11',
+        stopped_today_date: '2026-12-11',
+        stopped_today: ['036570'],
+        last_candidates: [
+          { symbol: '021240', name: '코웨이', price: 108_000, change_pct: 1, strength: 0, spread_pct: null, bid_ask_ratio: null, vwap: null, above_vwap: false, qualified: false, reject_reason: null, score: 100, held: true, signal: 'watch', extract_reason: '현재 보유 종목' },
+          { symbol: '403870', name: 'HPSP', price: 38_550, change_pct: -2, strength: 0, spread_pct: null, bid_ask_ratio: null, vwap: null, above_vwap: false, qualified: false, reject_reason: null, score: 100, held: true, signal: 'sell', extract_reason: '현재 보유 종목' },
+          { symbol: '036570', name: 'NC', price: 187_600, change_pct: -1, strength: 0, spread_pct: null, bid_ask_ratio: null, vwap: null, above_vwap: false, qualified: false, reject_reason: '당일 청산/손절 종목 재진입 차단', score: 80, held: false, signal: 'skip' },
+          { symbol: '267260', name: 'HD현대일렉트릭', price: 527_000, change_pct: 3, strength: 0, spread_pct: null, bid_ask_ratio: null, vwap: null, above_vwap: false, qualified: true, reject_reason: null, score: 92, held: false, signal: 'watch' },
+        ],
+        pending: [],
+        last_price: 0,
+        trades: [
+          { symbol: '403870', entry_date: '2026-12-10', entry_price: 40_000, qty: 5, entry_reason: '돌파', exit_date: '2026-12-11', exit_price: 38_550, exit_reason: '익일 청산', pnl: -7250, return_pct: -3.6 },
+        ],
+        equity: [],
+      },
+    })
+
+    // 2. Daily multi-daytrade bot with EXPIRED yesterday daily_locked_symbols (holds 058610, yesterday watched 347850)
+    const expiredDailyBot = makeBot({
+      id: 'mdt-daily-old',
+      kind: 'multi_daytrade',
+      category: 'daytrade',
+      name: '전일 만료 데일리 봇',
+      market: 'KR',
+      symbol: 'EXT:volume_surge:kr_all_150:TOP6',
+      mode: 'live',
+      enabled: true,
+      extract_mode: 'daily',
+      daily_locked_date: '2026-12-10',
+      daily_locked_symbols: ['347850', '058610'],
+      state: {
+        position: { qty: 0, entry_price: 0, entry_date: null },
+        positions: {
+          '058610': { qty: 5, entry_price: 112_000, name: '에스피지' },
+        },
+        pending: [],
+        last_run_date: '2026-12-10',
+        last_price: 0,
+        trades: [],
+        equity: [],
+      },
+    })
+
+    // 3. Disabled single bot with NO open position (previously traded 000660)
+    const disabledBot = makeBot({
+      id: 'disabled-1',
+      kind: 'single',
+      name: '꺼진 스윙봇',
+      market: 'KR',
+      symbol: '000660',
+      mode: 'live',
+      enabled: false,
+      state: {
+        position: { qty: 0, entry_price: 0, entry_date: null },
+        pending: [],
+        last_run_date: '2026-12-09',
+        last_price: 190_000,
+        trades: [{ symbol: '000660', entry_date: '2026-12-01', entry_price: 180_000, qty: 2, entry_reason: '진입', exit_date: '2026-12-05', exit_price: 190_000, exit_reason: '익절', pnl: 20_000, return_pct: 5.5 }],
+        equity: [],
+      },
+    })
+
+    // 4. Scalp bot using kiwoom_condition must NOT leak stale leftover custom_symbols
+    const scalpBot = makeBot({
+      id: 'scalp-cond',
+      kind: 'scalp',
+      category: 'daytrade',
+      name: '조건식 스캘핑',
+      market: 'KR',
+      symbol: 'COND:001',
+      source: 'kiwoom_condition',
+      custom_symbols: ['005380'],
+      mode: 'paper',
+      enabled: true,
+      state: {
+        position: { qty: 0, entry_price: 0, entry_date: null },
+        positions: {},
+        last_extract_at: '2026-12-11T01:00:00Z',
+        last_candidates: [
+          { symbol: '012450', name: '한화에어로스페이스', price: 320_000, change_pct: 4, strength: 140, spread_pct: 0.1, bid_ask_ratio: 1.4, vwap: 315_000, above_vwap: true, qualified: true, reject_reason: null, score: 90 },
+        ],
+        pending: [],
+        last_run_date: '2026-12-11',
+        last_price: 0,
+        trades: [],
+        equity: [],
+      },
+    })
+
+    const res = collectMarketBotSymbols([intradayBot, expiredDailyBot, disabledBot, scalpBot], 'KR', undefined, now)
+    // Real: ONLY currently held (021240, 058610) + actively watched today (267260).
+    // Excluded: 403870 (sold ghost), 036570 (stopped_today/skip), 347850 (expired yesterday daily), 000660 (disabled & unheld).
+    expect(res.real.map((x) => [x.symbol, x.held])).toEqual([
+      ['021240', true],
+      ['058610', true],
+      ['267260', false],
+    ])
+    // Virtual: scalp shows only active condition candidate 012450, NOT stale custom_symbols 005380.
+    expect(res.virtual.map((x) => x.symbol)).toEqual(['012450'])
+
+    // Chart overlay for previously traded & sold 403870 must NOT mark it as held or watching
+    const soldOverlay = extractBotChartOverlay([intradayBot], 'KR', '403870', now)
+    expect(soldOverlay.real.filter((e) => e.held || e.watching)).toEqual([])
+  })
 })

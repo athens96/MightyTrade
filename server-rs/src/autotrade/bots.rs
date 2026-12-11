@@ -642,19 +642,20 @@ pub fn validate(state: &AppState, body: &Value, existing: Option<&Value>) -> Api
         } else {
             json!(now_iso())
         };
-        let (daily_locked_date, daily_locked_symbols): (Value, Vec<String>) = if source_changed {
-            (Value::Null, vec![])
-        } else {
-            (
-                existing
-                    .and_then(|ex| ex.get("daily_locked_date"))
-                    .cloned()
-                    .unwrap_or(Value::Null),
-                existing
-                    .map(|ex| parse_sym_list(ex.get("daily_locked_symbols")))
-                    .unwrap_or_default(),
-            )
-        };
+        let (daily_locked_date, daily_locked_symbols): (Value, Vec<String>) =
+            if source_changed || extract_mode != "daily" {
+                (Value::Null, vec![])
+            } else {
+                (
+                    existing
+                        .and_then(|ex| ex.get("daily_locked_date"))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    existing
+                        .map(|ex| parse_sym_list(ex.get("daily_locked_symbols")))
+                        .unwrap_or_default(),
+                )
+            };
 
         let mut symbol_names = Map::new();
         if !source_changed {
@@ -1492,6 +1493,8 @@ pub fn public(bot: &Value) -> Value {
             "selected_picks": st.get("selected_picks").cloned().unwrap_or_else(|| json!([])),
             "last_candidates": st.get("last_candidates").cloned().unwrap_or_else(|| json!([])),
             "last_extract_at": st.get("last_extract_at").cloned().unwrap_or(Value::Null),
+            "stopped_today_date": st.get("stopped_today_date").cloned().unwrap_or(Value::Null),
+            "stopped_today": st.get("stopped_today").cloned().unwrap_or_else(|| json!([])),
             "today_trades_count": st.get("today_trades_count").cloned().unwrap_or_else(|| json!(0)),
             "last_prices": last_prices,
             "last_price": pos_val,

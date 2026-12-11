@@ -72,6 +72,7 @@ export default function DashboardPage() {
     saveWatchlist: saveWatchlistStore,
     refreshMarketQuotes,
     refreshOverview,
+    refreshBots,
     upsertQuote,
     getCachedCandles,
     putCachedCandles,
@@ -422,19 +423,27 @@ export default function DashboardPage() {
     () => (selected ? extractBotChartOverlay(bots, selected.market, selected.symbol) : { real: [], virtual: [] }),
     [bots, selected],
   )
-  const hasBotOverlay = botOverlay.real.length > 0 || botOverlay.virtual.length > 0
+  // Only show bots in the chart strip that are currently holding or actively watching this stock.
+  const activeRealOverlay = useMemo(() => botOverlay.real.filter((e) => e.held || e.watching), [botOverlay.real])
+  const activeVirtualOverlay = useMemo(() => botOverlay.virtual.filter((e) => e.held || e.watching), [botOverlay.virtual])
+  const hasBotOverlay = activeRealOverlay.length > 0 || activeVirtualOverlay.length > 0
   const chartBotArtifacts = useMemo(
     () =>
-      buildBotChartArtifacts(botOverlay, liveCandles, {
-        showReal: showRealOverlay,
-        showVirtual: showVirtualOverlay,
-      }),
-    [botOverlay, liveCandles, showRealOverlay, showVirtualOverlay],
+      buildBotChartArtifacts(
+        { real: activeRealOverlay, virtual: activeVirtualOverlay },
+        liveCandles,
+        {
+          showReal: showRealOverlay,
+          showVirtual: showVirtualOverlay,
+        },
+      ),
+    [activeRealOverlay, activeVirtualOverlay, liveCandles, showRealOverlay, showVirtualOverlay],
   )
   const fmtMarketPx = useMemo(() => priceFormatter(selected?.market ?? market), [selected?.market, market])
   const fmtRowPrice = useMemo(() => priceFormatter(market), [market])
 
   const handleManualRefresh = () => {
+    refreshBots(true)
     refreshMarketQuotes(market, true)
     refreshOverview(true)
     if (selectedMarket && selectedSymbol) {
@@ -734,7 +743,7 @@ export default function DashboardPage() {
         />
         {hasBotOverlay && (
           <div className="bot-chart-strip">
-            {botOverlay.real.length > 0 && (
+            {activeRealOverlay.length > 0 && (
               <div className="bot-chart-lane real">
                 <div className="bot-chart-lane-head">
                   <span className="funding-pill real">💰 실제 투자 봇</span>
@@ -748,7 +757,7 @@ export default function DashboardPage() {
                   </button>
                 </div>
                 <div className="bot-chart-chips">
-                  {botOverlay.real.map((e) => {
+                  {activeRealOverlay.map((e) => {
                     const px = shown?.price ?? e.lastPrice
                     const ret = e.held && e.entryPrice > 0 && px ? (px / e.entryPrice - 1) * 100 : e.returnPct
                     return (
@@ -771,7 +780,7 @@ export default function DashboardPage() {
                 </div>
               </div>
             )}
-            {botOverlay.virtual.length > 0 && (
+            {activeVirtualOverlay.length > 0 && (
               <div className="bot-chart-lane virtual">
                 <div className="bot-chart-lane-head">
                   <span className="funding-pill virtual">🧪 가상 투자 봇</span>
@@ -785,7 +794,7 @@ export default function DashboardPage() {
                   </button>
                 </div>
                 <div className="bot-chart-chips">
-                  {botOverlay.virtual.map((e) => {
+                  {activeVirtualOverlay.map((e) => {
                     const px = shown?.price ?? e.lastPrice
                     const ret = e.held && e.entryPrice > 0 && px ? (px / e.entryPrice - 1) * 100 : e.returnPct
                     return (

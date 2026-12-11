@@ -1287,6 +1287,17 @@ fn paper_sell(st: &mut Value, sym: &str, price: f64, c: Costs, date: &str, reaso
     if let Some(pm) = st["positions"].as_object_mut() {
         pm.remove(sym);
     }
+    if let Some(cands) = st.get_mut("last_candidates").and_then(|v| v.as_array_mut()) {
+        cands.retain(|c| {
+            let same = c
+                .get("symbol")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case(sym));
+            let was_held_only = c.get("held").and_then(|v| v.as_bool()).unwrap_or(false)
+                || c.get("extract_reason").and_then(|v| v.as_str()) == Some("현재 보유 종목");
+            !(same && was_held_only)
+        });
+    }
     if !st["last_prices"].is_object() {
         st["last_prices"] = json!({});
     }
@@ -1534,10 +1545,10 @@ pub async fn run_step(
             let is_loss = px < hp.entry_price;
             exit_decision = Some((ev.signal_reason.clone(), is_loss));
         }
-        held_evals.push(ev);
 
         if let Some((reason, is_loss)) = exit_decision {
             if mode == "live" && pending_sell_syms.contains(&hp.symbol) {
+                held_evals.push(ev);
                 continue;
             }
             exits += 1;
@@ -1567,8 +1578,12 @@ pub async fn run_step(
                     if is_loss || same_day_overnight_exit {
                         mark_stopped_today(&mut bot["state"]["live"], today, &hp.symbol);
                     }
+                } else {
+                    held_evals.push(ev);
                 }
             }
+        } else {
+            held_evals.push(ev);
         }
     }
 

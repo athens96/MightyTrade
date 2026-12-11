@@ -76,7 +76,7 @@ interface MarketDataContextValue {
   saveWatchlist: (next: WatchItem[]) => Promise<void>
   refreshMarketQuotes: (market: Market, force?: boolean) => Promise<void>
   refreshOverview: (force?: boolean) => Promise<void>
-  refreshBots: () => Promise<void>
+  refreshBots: (force?: boolean) => Promise<void>
   upsertQuote: (market: Market, q: Quote, touchTimestamp?: boolean) => void
   getCachedCandles: (market: Market, symbol: string, interval: Interval) => CachedCandles | null
   putCachedCandles: (market: Market, symbol: string, interval: Interval, candles: Candle[], provider: string) => void
@@ -106,6 +106,7 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
   const overviewBusyRef = useRef(false)
   const lastOverviewFetchRef = useRef(0)
   const overviewPausedRef = useRef(false)
+  const lastBotsFetchRef = useRef(0)
 
   const quotesBusyRef = useRef<Record<Market, boolean>>({ KR: false, US: false })
   const quotesPendingRef = useRef<Record<Market, boolean>>({ KR: false, US: false })
@@ -227,7 +228,9 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  const refreshBots = useCallback(async () => {
+  const refreshBots = useCallback(async (force = false) => {
+    if (!force && Date.now() - lastBotsFetchRef.current < 10_000) return
+    lastBotsFetchRef.current = Date.now()
     try {
       const r = await autotradeApi.bots()
       setBots(r.items)
@@ -315,12 +318,12 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
         setWatchlistError('')
       })
       .catch((e) => setWatchlistError(e instanceof Error ? e.message : '관심종목 불러오기 실패'))
-    refreshBots()
+    refreshBots(true)
     refreshOverview(true)
     refreshRegimes(true)
 
     const botsTimer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') refreshBots()
+      if (document.visibilityState === 'visible') refreshBots(false)
     }, 60_000)
     const regimesTimer = window.setInterval(() => {
       if (document.visibilityState === 'visible') refreshRegimes()
@@ -335,7 +338,7 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
       refreshMarketQuotes(activeMarketRef.current, true)
     }
     const onBotsChanged = () => {
-      refreshBots()
+      refreshBots(true)
     }
     window.addEventListener('mt:broker-changed', onBrokerChanged)
     window.addEventListener('mt:bots-changed', onBotsChanged)
@@ -434,6 +437,7 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
   // Returning to 시세/차트 or switching KR<->US: keep cached prices visible at 0ms and silently refresh if missing/stale.
   useEffect(() => {
     if (!onDashboard) return
+    refreshBots(false)
     if (isStale(overviewAtRef.current, DASHBOARD_RETURN_STALE_MS)) {
       refreshOverview(false)
     }
@@ -444,13 +448,14 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
         refreshMarketQuotes(activeMarket, missing)
       }
     }
-  }, [onDashboard, activeMarket, refreshOverview, refreshMarketQuotes])
+  }, [onDashboard, activeMarket, refreshBots, refreshOverview, refreshMarketQuotes])
 
   // Refresh cleanly when browser tab becomes visible, window focuses, or mobile Safari restores bfcache (pageshow).
   useEffect(() => {
     const onWake = () => {
       if (document.visibilityState !== 'visible') return
       const staleWindow = onDashboard ? DASHBOARD_RETURN_STALE_MS : 20_000
+      if (onDashboard) refreshBots(false)
       if (isStale(overviewAtRef.current, staleWindow)) refreshOverview(false)
       const m = activeMarketRef.current
       const symKey = symbolsKeyRef.current[m]
@@ -469,7 +474,7 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
       window.removeEventListener('focus', onWake)
       window.removeEventListener('pageshow', onWake)
     }
-  }, [onDashboard, refreshOverview, refreshMarketQuotes])
+  }, [onDashboard, refreshBots, refreshOverview, refreshMarketQuotes])
 
   const value = useMemo<MarketDataContextValue>(
     () => ({
