@@ -130,6 +130,172 @@ fn equal_weights(
     assets.iter().map(|a| (a.symbol.clone(), eq)).collect()
 }
 
+/// Analytical Ledoit-Wolf (2004) covariance matrix shrinkage toward the scaled identity matrix
+/// `F = (trace(S)/n) * I`. Stabilizes noisy small-sample covariance matrices for portfolio optimization.
+/// Returns `(shrunk_cov, shrinkage_intensity_delta)`.
+pub fn ledoit_wolf_covariance(rets: &[Vec<f64>]) -> (Vec<Vec<f64>>, f64) {
+    let n = rets.len();
+    if n == 0 {
+        return (vec![], 1.0);
+    }
+    let m = rets[0].len();
+    if m < 3 {
+        let mut eye = vec![vec![0.0; n]; n];
+        for a in 0..n {
+            eye[a][a] = 1e-4;
+        }
+        return (eye, 1.0);
+    }
+
+    let mf = m as f64;
+    let means: Vec<f64> = rets.iter().map(|r| r.iter().sum::<f64>() / mf).collect();
+    let centered: Vec<Vec<f64>> = (0..n)
+        .map(|a| rets[a].iter().map(|&v| v - means[a]).collect())
+        .collect();
+
+    let mut s_mle = vec![vec![0.0; n]; n];
+    let mut trace = 0.0;
+    for a in 0..n {
+        for b in a..n {
+            let v: f64 = (0..m).map(|t| centered[a][t] * centered[b][t]).sum::<f64>() / mf;
+            s_mle[a][b] = v;
+            s_mle[b][a] = v;
+        }
+        trace += s_mle[a][a].max(0.0);
+    }
+    let mu = (trace / n as f64).max(1e-8);
+
+    let mut d2 = 0.0;
+    let mut s_frob2 = 0.0;
+    for a in 0..n {
+        for b in 0..n {
+            let f_ab = if a == b { mu } else { 0.0 };
+            let diff = s_mle[a][b] - f_ab;
+            d2 += diff * diff;
+            s_frob2 += s_mle[a][b] * s_mle[a][b];
+        }
+    }
+
+    let mut sum_err = 0.0;
+    for t in 0..m {
+        let mut norm2 = 0.0;
+        for a in 0..n {
+            norm2 += centered[a][t] * centered[a][t];
+        }
+        let mut x_s_x = 0.0;
+        for a in 0..n {
+            let xa = centered[a][t];
+            let mut row_dot = 0.0;
+            for b in 0..n {
+                row_dot += s_mle[a][b] * centered[b][t];
+            }
+            x_s_x += xa * row_dot;
+        }
+        sum_err += (norm2 * norm2 - 2.0 * x_s_x + s_frob2).max(0.0);
+    }
+    let b2_bar = sum_err / (mf * mf);
+    let b2 = b2_bar.min(d2).max(0.0);
+    let delta = if d2 > 1e-16 {
+        (b2 / d2).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
+    // Unbiased variance scaling `m / (m - 1)` applied cleanly to both sample & target
+    let scale = mf / (mf - 1.0);
+    let mut cov = vec![vec![0.0; n]; n];
+    for a in 0..n {
+        for b in a..n {
+            let f_ab = if a == b { mu } else { 0.0 };
+            let mut v = ((1.0 - delta) * s_mle[a][b] + delta * f_ab) * scale;
+            if a == b {
+                v = v.max(1e-8);
+            }
+            cov[a][b] = v;
+            cov[b][a] = v;
+        }
+    }
+    (cov, delta)
+}
+
+fn sample_covariance(rets: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let n = rets.len();
+    let m = rets.first().map(|r| r.len()).unwrap_or(0);
+    if n == 0 || m < 2 {
+        let mut eye = vec![vec![0.0; n]; n];
+        for a in 0..n {
+            eye[a][a] = 1e-4;
+        }
+        return eye;
+    }
+    let means: Vec<f64> = rets.iter().map(|r| r.iter().sum::<f64>() / m as f64).collect();
+    let mut cov = vec![vec![0.0; n]; n];
+    for a in 0..n {
+        for b in a..n {
+            let mut v: f64 = (0..m)
+                .map(|t| (rets[a][t] - means[a]) * (rets[b][t] - means[b]))
+                .sum::<f64>()
+                / (m - 1) as f64;
+            if a == b {
+                v = v.max(1e-8);
+            }
+            cov[a][b] = v;
+            cov[b][a] = v;
+        }
+    }
+    cov
+}
+
+/// Exact Euclidean projection onto the box-constrained simplex `{ w : 0 <= w_i <= max_w, sum w_i = 1 }`.
+fn project_capped_simplex(v: &[f64], max_w: f64) -> Vec<f64> {
+    let n = v.len();
+    if n == 0 {
+        return vec![];
+    }
+    let cap = max_w.clamp(1.0 / n as f64, 1.0);
+    let lo_v = v.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi_v = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut lo = lo_v - cap - 1.0;
+    let mut hi = hi_v + 1.0;
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        let s: f64 = v.iter().map(|&x| (x - mid).clamp(0.0, cap)).sum();
+        if s > 1.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let tau = 0.5 * (lo + hi);
+    let mut w: Vec<f64> = v.iter().map(|&x| (x - tau).clamp(0.0, cap)).collect();
+    let sum_w: f64 = w.iter().sum();
+    if sum_w > 1e-12 {
+        for x in &mut w {
+            *x /= sum_w;
+        }
+    } else {
+        let eq = 1.0 / n as f64;
+        w.fill(eq);
+    }
+    w
+}
+
+/// Computes empirical Conditional Value-at-Risk (Expected Shortfall) of a return series at tail `alpha`
+/// (e.g. `alpha = 0.05` = average loss of the worst 5% days, returned as a positive loss magnitude).
+pub fn empirical_cvar(series: &[f64], alpha: f64) -> f64 {
+    if series.is_empty() {
+        return 1e-4;
+    }
+    let a = alpha.clamp(0.01, 0.5);
+    let mut losses: Vec<f64> = series.iter().map(|&r| -r).collect();
+    losses.sort_by(|x, y| x.total_cmp(y));
+    let m = losses.len();
+    let idx = (((1.0 - a) * (m as f64 - 1.0)).floor() as usize).min(m - 1);
+    let zeta = losses[idx];
+    let excess: f64 = losses.iter().map(|&l| (l - zeta).max(0.0)).sum();
+    (zeta + excess / (a * m as f64)).max(1e-6)
+}
+
 fn risk_parity_weights(
     closes: &HashMap<String, Vec<f64>>,
     i: usize,
@@ -137,6 +303,31 @@ fn risk_parity_weights(
     params: &ResolvedParams,
 ) -> HashMap<String, f64> {
     let w = params.get("vol_window").copied().unwrap_or(60.0) as usize;
+    let use_shrink = params.get("shrinkage").copied().unwrap_or(0.0) >= 0.5;
+    let n = assets.len();
+    if use_shrink && n >= 2 {
+        let start = (i + 1).saturating_sub(w).max(1);
+        let rets: Vec<Vec<f64>> = assets
+            .iter()
+            .map(|a| {
+                let cs = &closes[&a.symbol];
+                (start..=i)
+                    .map(|k| if cs[k - 1] > 0.0 { cs[k] / cs[k - 1] - 1.0 } else { 0.0 })
+                    .collect()
+            })
+            .collect();
+        if rets[0].len() >= 5 {
+            let (cov, _) = ledoit_wolf_covariance(&rets);
+            let inv: Vec<f64> = (0..n).map(|k| 1.0 / cov[k][k].max(1e-8).sqrt()).collect();
+            let tot: f64 = inv.iter().sum();
+            let denom = if tot > 0.0 { tot } else { 1.0 };
+            return assets
+                .iter()
+                .enumerate()
+                .map(|(k, a)| (a.symbol.clone(), inv[k] / denom))
+                .collect();
+        }
+    }
     let mut inv = HashMap::new();
     for a in assets {
         let cs = &closes[&a.symbol];
@@ -429,21 +620,12 @@ fn hrp_weights(
         let eq = 1.0 / n as f64;
         return assets.iter().map(|a| (a.symbol.clone(), eq)).collect();
     }
-    let means: Vec<f64> = rets.iter().map(|r| r.iter().sum::<f64>() / m as f64).collect();
-    let mut cov = vec![vec![0.0; n]; n];
-    for a in 0..n {
-        for b in a..n {
-            let mut v: f64 = (0..m)
-                .map(|t| (rets[a][t] - means[a]) * (rets[b][t] - means[b]))
-                .sum::<f64>()
-                / (m - 1) as f64;
-            if a == b {
-                v = v.max(1e-8);
-            }
-            cov[a][b] = v;
-            cov[b][a] = v;
-        }
-    }
+    let use_shrink = params.get("shrinkage").copied().unwrap_or(1.0) >= 0.5;
+    let cov = if use_shrink {
+        ledoit_wolf_covariance(&rets).0
+    } else {
+        sample_covariance(&rets)
+    };
     let mut dist = vec![vec![0.0; n]; n];
     for a in 0..n {
         for b in (a + 1)..n {
@@ -643,22 +825,19 @@ fn cov_max_sharpe_weights(
         return assets.iter().map(|a| (a.symbol.clone(), eq)).collect();
     }
 
-    let means: Vec<f64> = rets.iter().map(|r| r.iter().sum::<f64>() / m as f64).collect();
-    let mut cov = vec![vec![0.0; n]; n];
-    let mut diag_sum = 0.0;
-    for a in 0..n {
-        for b in a..n {
-            let v: f64 = (0..m)
-                .map(|t| (rets[a][t] - means[a]) * (rets[b][t] - means[b]))
-                .sum::<f64>()
-                / (m - 1) as f64;
-            cov[a][b] = v;
-            cov[b][a] = v;
-        }
-        diag_sum += cov[a][a].max(0.0);
-    }
+    let use_shrink = params.get("shrinkage").copied().unwrap_or(1.0) >= 0.5;
+    let mut cov = if use_shrink {
+        ledoit_wolf_covariance(&rets).0
+    } else {
+        sample_covariance(&rets)
+    };
+    let diag_sum: f64 = (0..n).map(|a| cov[a][a].max(0.0)).sum();
     let avg_var = (diag_sum / n as f64).max(1e-8);
-    let ridge = (avg_var * 0.05).max(1e-6);
+    let ridge = if use_shrink {
+        (avg_var * 0.01).max(1e-6)
+    } else {
+        (avg_var * 0.05).max(1e-6)
+    };
     for a in 0..n {
         cov[a][a] += ridge;
     }
@@ -746,6 +925,540 @@ fn cov_max_sharpe_weights(
         .collect()
 }
 
+/// Conditional Value-at-Risk (Expected Shortfall) minimization optimizer (Rockafellar & Uryasev 2000).
+/// Minimizes worst-`alpha` tail crash loss (e.g. worst 5% days at 95% confidence) subject to
+/// long-only simplex & single-asset cap constraints (`0 <= w_i <= max_w, sum w_i = 1`),
+/// using projected subgradient descent with exact per-step VaR threshold and Ledoit-Wolf tie-breaking.
+pub fn min_cvar_weights(
+    closes: &HashMap<String, Vec<f64>>,
+    i: usize,
+    assets: &[AssetItem],
+    params: &ResolvedParams,
+) -> HashMap<String, f64> {
+    let n = assets.len();
+    if n == 0 {
+        return HashMap::new();
+    }
+    if n == 1 {
+        return [(assets[0].symbol.clone(), 1.0)].into_iter().collect();
+    }
+    let lb = (params.get("lookback").copied().unwrap_or(120.0) as usize).max(20);
+    let conf = params.get("confidence_pct").copied().unwrap_or(95.0).clamp(80.0, 99.0);
+    let alpha = ((100.0 - conf) / 100.0).clamp(0.01, 0.20);
+    let max_w = (params.get("max_weight_pct").copied().unwrap_or(45.0) / 100.0)
+        .clamp(1.0 / n as f64, 1.0);
+
+    let start = (i + 1).saturating_sub(lb).max(1);
+    let rets: Vec<Vec<f64>> = assets
+        .iter()
+        .map(|a| {
+            let cs = &closes[&a.symbol];
+            (start..=i)
+                .map(|k| if cs[k - 1] > 0.0 { cs[k] / cs[k - 1] - 1.0 } else { 0.0 })
+                .collect()
+        })
+        .collect();
+    let m = rets[0].len();
+    if m < 10 {
+        let eq = 1.0 / n as f64;
+        return assets.iter().map(|a| (a.symbol.clone(), eq)).collect();
+    }
+
+    let (lw_cov, _) = ledoit_wolf_covariance(&rets);
+    let init_raw: Vec<f64> = (0..n)
+        .map(|a| 1.0 / empirical_cvar(&rets[a], alpha).max(1e-5))
+        .collect();
+    let init_sum: f64 = init_raw.iter().sum();
+    let mut w: Vec<f64> = init_raw.iter().map(|&v| v / init_sum.max(1e-12)).collect();
+    w = project_capped_simplex(&w, max_w);
+
+    let eval_obj_and_grad = |cur_w: &[f64]| -> (f64, Vec<f64>) {
+        let mut losses: Vec<(f64, usize)> = Vec::with_capacity(m);
+        for t in 0..m {
+            let mut pr = 0.0;
+            for a in 0..n {
+                pr += cur_w[a] * rets[a][t];
+            }
+            losses.push((-pr, t));
+        }
+        losses.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let idx = (((1.0 - alpha) * (m as f64 - 1.0)).floor() as usize).min(m - 1);
+        let zeta = losses[idx].0;
+
+        let mut excess = 0.0;
+        let mut grad = vec![0.0; n];
+        let inv_am = 1.0 / (alpha * m as f64);
+        let mut tail_cnt = 0usize;
+        for &(loss, t) in &losses {
+            if loss > zeta {
+                excess += loss - zeta;
+                for a in 0..n {
+                    grad[a] -= rets[a][t] * inv_am;
+                }
+                tail_cnt += 1;
+            }
+        }
+        // Account for exact VaR boundary weight `(alpha*m - tail_cnt)` so subgradient is unbiased
+        let rem_mass = (alpha * m as f64 - tail_cnt as f64).max(0.0);
+        if rem_mass > 0.0 {
+            let t_b = losses[idx].1;
+            let frac = rem_mass * inv_am;
+            for a in 0..n {
+                grad[a] -= rets[a][t_b] * frac;
+            }
+        }
+        let cvar = zeta + excess * inv_am;
+
+        // Tiny Ledoit-Wolf variance tie-breaker for smooth diversification among similarly safe assets
+        let mut quad = 0.0;
+        for a in 0..n {
+            let mut row = 0.0;
+            for b in 0..n {
+                row += lw_cov[a][b] * cur_w[b];
+            }
+            quad += cur_w[a] * row;
+            grad[a] += 0.02 * row;
+        }
+        (cvar + 0.01 * quad, grad)
+    };
+
+    let (mut best_obj, _) = eval_obj_and_grad(&w);
+    let mut best_w = w.clone();
+
+    for iter in 0..160usize {
+        let (obj, grad) = eval_obj_and_grad(&w);
+        if obj < best_obj {
+            best_obj = obj;
+            best_w = w.clone();
+        }
+        let g_norm = grad.iter().map(|g| g * g).sum::<f64>().sqrt();
+        if g_norm < 1e-12 {
+            break;
+        }
+        let step = 0.18 / ((iter as f64) + 2.0).sqrt();
+        let next_raw: Vec<f64> = (0..n).map(|a| w[a] - step * (grad[a] / g_norm)).collect();
+        w = project_capped_simplex(&next_raw, max_w);
+    }
+
+    let (final_obj, _) = eval_obj_and_grad(&w);
+    if final_obj < best_obj {
+        best_w = w;
+    }
+
+    assets
+        .iter()
+        .enumerate()
+        .map(|(idx, a)| (a.symbol.clone(), best_w[idx]))
+        .collect()
+}
+
+/// Hierarchical Equal Risk Contribution (HERC, Raffinot 2018) optimizer.
+/// Uses Ledoit-Wolf shrunk correlation distance + Average-Linkage hierarchical clustering
+/// + top-down Equal Risk Contribution splitting (CVaR tail-risk or variance) and intra-cluster risk parity.
+pub fn herc_weights(
+    closes: &HashMap<String, Vec<f64>>,
+    i: usize,
+    assets: &[AssetItem],
+    params: &ResolvedParams,
+) -> HashMap<String, f64> {
+    let n = assets.len();
+    if n == 0 {
+        return HashMap::new();
+    }
+    if n == 1 {
+        return [(assets[0].symbol.clone(), 1.0)].into_iter().collect();
+    }
+    let w = (params.get("vol_window").copied().unwrap_or(90.0) as usize).max(20);
+    let use_cvar = params.get("tail_risk").copied().unwrap_or(1.0) >= 0.5;
+    let use_shrink = params.get("shrinkage").copied().unwrap_or(1.0) >= 0.5;
+
+    let start = (i + 1).saturating_sub(w).max(1);
+    let rets: Vec<Vec<f64>> = assets
+        .iter()
+        .map(|a| {
+            let cs = &closes[&a.symbol];
+            (start..=i)
+                .map(|k| if cs[k - 1] > 0.0 { cs[k] / cs[k - 1] - 1.0 } else { 0.0 })
+                .collect()
+        })
+        .collect();
+    let m = rets[0].len();
+    if m < 5 {
+        let eq = 1.0 / n as f64;
+        return assets.iter().map(|a| (a.symbol.clone(), eq)).collect();
+    }
+
+    let cov = if use_shrink {
+        ledoit_wolf_covariance(&rets).0
+    } else {
+        sample_covariance(&rets)
+    };
+
+    // Correlation distance matrix
+    let mut dist = vec![vec![0.0; n]; n];
+    for a in 0..n {
+        for b in (a + 1)..n {
+            let corr = (cov[a][b] / (cov[a][a] * cov[b][b]).sqrt()).clamp(-1.0, 1.0);
+            let d = (0.5 * (1.0 - corr)).max(0.0).sqrt();
+            dist[a][b] = d;
+            dist[b][a] = d;
+        }
+    }
+
+    // Average-linkage (UPGMA) hierarchical clustering — avoids single-linkage chaining
+    let mut nodes: Vec<HrpNode> = (0..n)
+        .map(|k| HrpNode {
+            leaves: vec![k],
+            left: None,
+            right: None,
+        })
+        .collect();
+    while nodes.len() > 1 {
+        let mut best_d = f64::INFINITY;
+        let mut bi = 0;
+        let mut bj = 1;
+        for a in 0..nodes.len() {
+            for b in (a + 1)..nodes.len() {
+                let mut sum_d = 0.0;
+                let pairs = (nodes[a].leaves.len() * nodes[b].leaves.len()).max(1);
+                for &u in &nodes[a].leaves {
+                    for &v in &nodes[b].leaves {
+                        sum_d += dist[u][v];
+                    }
+                }
+                let avg_d = sum_d / pairs as f64;
+                if avg_d < best_d {
+                    best_d = avg_d;
+                    bi = a;
+                    bj = b;
+                }
+            }
+        }
+        let right = nodes.remove(bj);
+        let left = nodes.remove(bi);
+        let mut leaves = left.leaves.clone();
+        leaves.extend_from_slice(&right.leaves);
+        nodes.insert(
+            bi,
+            HrpNode {
+                leaves,
+                left: Some(Box::new(left)),
+                right: Some(Box::new(right)),
+            },
+        );
+    }
+
+    // Individual asset risk measure (CVaR 95% or std dev)
+    let asset_risk: Vec<f64> = (0..n)
+        .map(|k| {
+            if use_cvar {
+                empirical_cvar(&rets[k], 0.05)
+            } else {
+                cov[k][k].max(1e-8).sqrt()
+            }
+        })
+        .collect();
+
+    let cluster_risk = |idxs: &[usize]| -> f64 {
+        let inv: Vec<f64> = idxs.iter().map(|&k| 1.0 / asset_risk[k].max(1e-6)).collect();
+        let s_inv: f64 = inv.iter().sum();
+        let cw: Vec<f64> = inv.iter().map(|&x| x / s_inv.max(1e-12)).collect();
+        if use_cvar {
+            let mut series = vec![0.0; m];
+            for (p, &kp) in idxs.iter().enumerate() {
+                let w_p = cw[p];
+                for t in 0..m {
+                    series[t] += w_p * rets[kp][t];
+                }
+            }
+            empirical_cvar(&series, 0.05)
+        } else {
+            let mut var = 0.0;
+            for (p, &kp) in idxs.iter().enumerate() {
+                for (q, &kq) in idxs.iter().enumerate() {
+                    var += cw[p] * cw[q] * cov[kp][kq];
+                }
+            }
+            var.max(1e-10).sqrt()
+        }
+    };
+
+    fn bisect_erc(
+        node: &HrpNode,
+        cluster_risk: &dyn Fn(&[usize]) -> f64,
+        weights: &mut [f64],
+    ) {
+        let (Some(ref l), Some(ref r)) = (&node.left, &node.right) else {
+            return;
+        };
+        let rl = cluster_risk(&l.leaves);
+        let rr = cluster_risk(&r.leaves);
+        // Equal Risk Contribution split: alpha * rl == (1 - alpha) * rr
+        let alpha = if rl + rr > 0.0 { rr / (rl + rr) } else { 0.5 };
+        for &k in &l.leaves {
+            weights[k] *= alpha;
+        }
+        for &k in &r.leaves {
+            weights[k] *= 1.0 - alpha;
+        }
+        bisect_erc(l, cluster_risk, weights);
+        bisect_erc(r, cluster_risk, weights);
+    }
+
+    let mut weights = vec![1.0; n];
+    bisect_erc(&nodes[0], &cluster_risk, &mut weights);
+    let tot: f64 = weights.iter().sum();
+    let denom = if tot > 0.0 { tot } else { 1.0 };
+    assets
+        .iter()
+        .enumerate()
+        .map(|(k, a)| (a.symbol.clone(), weights[k] / denom))
+        .collect()
+}
+
+/// Optimal integer share allocation (Discrete Allocation — PyPortfolioOpt style, MT-40).
+/// Minimizes leftover idle cash and tracking error vs target portfolio weights for whole-share markets.
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscreteAllocItem {
+    pub symbol: String,
+    pub name: String,
+    pub price: f64,
+    pub unit_cost: f64,
+    pub target_weight_pct: f64,
+    pub actual_weight_pct: f64,
+    pub weight_diff_pct: f64,
+    pub shares: i64,
+    pub naive_shares: i64,
+    pub amount: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscreteAllocationResult {
+    pub market: String,
+    pub currency: String,
+    pub total_capital: f64,
+    pub invested_amount: f64,
+    pub leftover_cash: f64,
+    pub naive_leftover_cash: f64,
+    pub cash_saved: f64,
+    pub cash_utilization_pct: f64,
+    pub tracking_error_pct: f64,
+    pub items: Vec<DiscreteAllocItem>,
+    pub summary_ko: String,
+}
+
+pub fn discrete_allocation(
+    target_weights: &HashMap<String, f64>,
+    prices: &HashMap<String, f64>,
+    names: &HashMap<String, String>,
+    total_capital: f64,
+    market: &str,
+    commission_pct: f64,
+    slippage_pct: f64,
+) -> DiscreteAllocationResult {
+    let m_up = market.trim().to_uppercase();
+    let currency = if m_up == "KR" { "KRW" } else { "USD" }.to_string();
+    let cost_mult = (1.0 + slippage_pct.max(0.0) / 100.0) * (1.0 + commission_pct.max(0.0) / 100.0);
+    let r2 = |x: f64| (x * 100.0).round() / 100.0;
+
+    // Collect valid target assets (positive weight & positive price)
+    let mut entries: Vec<(String, f64, f64, f64)> = Vec::new(); // (sym, raw_w, price, unit_cost)
+    for (sym, &raw_w) in target_weights {
+        if !raw_w.is_finite() || raw_w <= 0.0 {
+            continue;
+        }
+        let px = prices.get(sym).copied().unwrap_or(0.0);
+        if !px.is_finite() || px <= 0.0 {
+            continue;
+        }
+        entries.push((sym.clone(), raw_w, px, px * cost_mult));
+    }
+    entries.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let w_sum: f64 = entries.iter().map(|e| e.1).sum();
+    if entries.is_empty() || w_sum <= 0.0 || !total_capital.is_finite() || total_capital <= 0.0 {
+        return DiscreteAllocationResult {
+            market: m_up,
+            currency,
+            total_capital: total_capital.max(0.0),
+            invested_amount: 0.0,
+            leftover_cash: total_capital.max(0.0),
+            naive_leftover_cash: total_capital.max(0.0),
+            cash_saved: 0.0,
+            cash_utilization_pct: 0.0,
+            tracking_error_pct: 0.0,
+            items: vec![],
+            summary_ko: "배분 가능한 유효 종목이나 투자 금액이 없습니다.".to_string(),
+        };
+    }
+
+    let n = entries.len();
+    let norm_w: Vec<f64> = entries.iter().map(|e| e.1 / w_sum).collect();
+    let units: Vec<f64> = entries.iter().map(|e| e.3).collect();
+
+    // Pass 1: Naive floor shares
+    let mut naive_q: Vec<i64> = (0..n)
+        .map(|k| ((total_capital * norm_w[k]) / units[k]).floor().max(0.0) as i64)
+        .collect();
+    // Guard against floating-point rounding slightly exceeding capital
+    let mut naive_spent: f64 = (0..n).map(|k| naive_q[k] as f64 * units[k]).sum();
+    while naive_spent > total_capital + 1e-6 {
+        if let Some(idx) = (0..n).filter(|&k| naive_q[k] > 0).max_by(|&a, &b| units[a].total_cmp(&units[b])) {
+            naive_q[idx] -= 1;
+            naive_spent -= units[idx];
+        } else {
+            break;
+        }
+    }
+    let naive_leftover = (total_capital - naive_spent).max(0.0);
+
+    // Pass 2: Greedy remainder optimization — assign leftover cash to affordable shares
+    // prioritizing largest weight deficit `(target_w - actual_w)` to minimize both idle cash & tracking error.
+    let mut q = naive_q.clone();
+    let mut rem = naive_leftover;
+    let min_unit = units.iter().copied().fold(f64::INFINITY, f64::min);
+
+    let l2_err = |shares: &[i64]| -> f64 {
+        (0..n)
+            .map(|k| {
+                let aw = (shares[k] as f64 * units[k]) / total_capital;
+                (aw - norm_w[k]).powi(2)
+            })
+            .sum::<f64>()
+    };
+
+    let mut guard_steps = 0usize;
+    while rem + 1e-6 >= min_unit && guard_steps < 10_000 {
+        guard_steps += 1;
+        // Choose affordable asset k with the largest positive relative deficit, or smallest post-buy L2 error
+        let mut best_k: Option<usize> = None;
+        let mut best_score = f64::NEG_INFINITY;
+        for k in 0..n {
+            if units[k] <= rem + 1e-6 {
+                let cur_w = (q[k] as f64 * units[k]) / total_capital;
+                let after_w = ((q[k] + 1) as f64 * units[k]) / total_capital;
+                let improvement = (norm_w[k] - cur_w).powi(2) - (norm_w[k] - after_w).powi(2);
+                // Prefer reducing tracking error first; if all assets are at/above target, prefer smallest overshoot
+                let score = improvement * 1000.0 + (norm_w[k] - after_w);
+                if score > best_score {
+                    best_score = score;
+                    best_k = Some(k);
+                }
+            }
+        }
+        let Some(k) = best_k else { break };
+        q[k] += 1;
+        rem = (rem - units[k]).max(0.0);
+    }
+
+    // Pass 3: 1-step local swap polish — check if releasing 1 share of an overweight asset lets us
+    // buy shares of underweight assets with strictly less leftover cash AND no worse tracking error.
+    let mut best_err = l2_err(&q);
+    for drop_k in 0..n {
+        if q[drop_k] <= 0 {
+            continue;
+        }
+        let mut cand = q.clone();
+        cand[drop_k] -= 1;
+        let mut cand_rem = rem + units[drop_k];
+        for _ in 0..32 {
+            let mut pick: Option<usize> = None;
+            let mut pick_sc = f64::NEG_INFINITY;
+            for k in 0..n {
+                if k == drop_k || units[k] > cand_rem + 1e-6 {
+                    continue;
+                }
+                let cur_w = (cand[k] as f64 * units[k]) / total_capital;
+                let after_w = ((cand[k] + 1) as f64 * units[k]) / total_capital;
+                let imp = (norm_w[k] - cur_w).powi(2) - (norm_w[k] - after_w).powi(2);
+                if imp > 0.0 && imp > pick_sc {
+                    pick_sc = imp;
+                    pick = Some(k);
+                }
+            }
+            let Some(k) = pick else { break };
+            cand[k] += 1;
+            cand_rem = (cand_rem - units[k]).max(0.0);
+        }
+        let cand_err = l2_err(&cand);
+        if (cand_rem < rem - 1e-6 && cand_err <= best_err * 1.05)
+            || (cand_err < best_err - 1e-9 && cand_rem <= rem + 1e-6)
+        {
+            q = cand;
+            rem = cand_rem;
+            best_err = cand_err;
+        }
+    }
+
+    let invested: f64 = (0..n).map(|k| q[k] as f64 * units[k]).sum();
+    let leftover = (total_capital - invested).max(0.0);
+    let util_pct = (invested / total_capital * 100.0).clamp(0.0, 100.0);
+    let mut l1_diff = 0.0;
+    let mut items = Vec::with_capacity(n);
+    for k in 0..n {
+        let (ref sym, _, price, unit_cost) = entries[k];
+        let amt = q[k] as f64 * unit_cost;
+        let tw_pct = norm_w[k] * 100.0;
+        let aw_pct = if total_capital > 0.0 {
+            amt / total_capital * 100.0
+        } else {
+            0.0
+        };
+        l1_diff += (aw_pct - tw_pct).abs();
+        items.push(DiscreteAllocItem {
+            symbol: sym.clone(),
+            name: names.get(sym).cloned().unwrap_or_else(|| sym.clone()),
+            price: r2(price),
+            unit_cost: r2(unit_cost),
+            target_weight_pct: r2(tw_pct),
+            actual_weight_pct: r2(aw_pct),
+            weight_diff_pct: r2(aw_pct - tw_pct),
+            shares: q[k],
+            naive_shares: naive_q[k],
+            amount: r2(amt),
+        });
+    }
+    let tracking_error_pct = r2(l1_diff / 2.0);
+    let cash_saved = (naive_leftover - leftover).max(0.0);
+    let fmt_cur = |v: f64| -> String {
+        if currency == "KRW" {
+            format!("{}원", v.round() as i64)
+        } else {
+            format!("${v:.2}")
+        }
+    };
+    let summary_ko = if cash_saved > 1.0 {
+        format!(
+            "자금 활용률 {:.1}% · 남는 현금 {} (단순 내림 대비 {} 추가 투자 · 비중 오차 {:.1}%p)",
+            r2(util_pct),
+            fmt_cur(leftover),
+            fmt_cur(cash_saved),
+            tracking_error_pct
+        )
+    } else {
+        format!(
+            "자금 활용률 {:.1}% · 남는 현금 {} · 목표 대비 비중 오차 {:.1}%p",
+            r2(util_pct),
+            fmt_cur(leftover),
+            tracking_error_pct
+        )
+    };
+
+    DiscreteAllocationResult {
+        market: m_up,
+        currency,
+        total_capital: r2(total_capital),
+        invested_amount: r2(invested),
+        leftover_cash: r2(leftover),
+        naive_leftover_cash: r2(naive_leftover),
+        cash_saved: r2(cash_saved),
+        cash_utilization_pct: r2(util_pct),
+        tracking_error_pct,
+        items,
+        summary_ko,
+    }
+}
+
 // ------------------------------------------------------------------ model registry
 pub struct PortfolioModelSpec {
     pub id: &'static str,
@@ -793,7 +1506,10 @@ impl PortfolioModelSpec {
 }
 
 const EMPTY_PARAMS: &[Param] = &[];
-const RP_PARAMS: &[Param] = &[Param::int("vol_window", "변동성 기간 (일)", 60.0, 10.0, 252.0)];
+const RP_PARAMS: &[Param] = &[
+    Param::int("vol_window", "변동성 기간 (일)", 60.0, 10.0, 252.0),
+    Param::int("shrinkage", "Ledoit-Wolf 수축 안정화 (1=켬, 0=끔)", 0.0, 0.0, 1.0),
+];
 const GEM_PARAMS: &[Param] = &[
     Param::int("lookback", "모멘텀 기간 (일)", 252.0, 20.0, 360.0),
     Param::int("top_n", "상위 선택 개수", 1.0, 1.0, 5.0),
@@ -808,7 +1524,10 @@ const BAA_PARAMS: &[Param] = &[
     Param::int("top_defensive", "방어 분산 종목 수", 3.0, 1.0, 5.0),
 ];
 const LAA_PARAMS: &[Param] = &[Param::int("trend_days", "시장 추세 기준선 (일)", 200.0, 50.0, 300.0)];
-const HRP_PARAMS: &[Param] = &[Param::int("vol_window", "상관·변동성 기간 (일)", 60.0, 20.0, 252.0)];
+const HRP_PARAMS: &[Param] = &[
+    Param::int("vol_window", "상관·변동성 기간 (일)", 60.0, 20.0, 252.0),
+    Param::int("shrinkage", "Ledoit-Wolf 수축 안정화 (1=켬, 0=끔)", 1.0, 0.0, 1.0),
+];
 const SECTOR_PARAMS: &[Param] = &[
     Param::int("lookback", "수익률 비교 기간 (일)", 126.0, 20.0, 252.0),
     Param::int("ma_days", "상승 추세 확인선 (일)", 200.0, 20.0, 252.0),
@@ -818,6 +1537,17 @@ const COV_SHARPE_PARAMS: &[Param] = &[
     Param::int("cov_window", "공분산 측정 기간 (일)", 120.0, 30.0, 252.0),
     Param::int("mom_days", "기대수익 기간 (일)", 60.0, 10.0, 252.0),
     Param::int("max_weight_pct", "단일 종목 최대 비중 (%)", 45.0, 20.0, 100.0),
+    Param::int("shrinkage", "Ledoit-Wolf 수축 안정화 (1=켬, 0=끔)", 1.0, 0.0, 1.0),
+];
+const MIN_CVAR_PARAMS: &[Param] = &[
+    Param::int("lookback", "폭락 위험 측정 기간 (일)", 120.0, 30.0, 252.0),
+    Param::int("confidence_pct", "신뢰수준 (% · 95=최악 5% 방어)", 95.0, 90.0, 99.0),
+    Param::int("max_weight_pct", "단일 종목 최대 비중 (%)", 45.0, 20.0, 100.0),
+];
+const HERC_PARAMS: &[Param] = &[
+    Param::int("vol_window", "상관·위험 측정 기간 (일)", 90.0, 20.0, 252.0),
+    Param::int("tail_risk", "위험 척도 (1=폭락 CVaR, 0=분산)", 1.0, 0.0, 1.0),
+    Param::int("shrinkage", "Ledoit-Wolf 수축 안정화 (1=켬, 0=끔)", 1.0, 0.0, 1.0),
 ];
 
 const ROLES_OD: &[&str] = &["offensive", "defensive"];
@@ -1325,6 +2055,85 @@ pub static PORTFOLIO_MODELS: &[PortfolioModelSpec] = &[
             "caution": "패닉 급락장에서는 자산 간 상관관계가 일시적으로 1에 수렴할 수 있으므로 주식·채권·금처럼 성격이 다른 자산을 함께 담으세요."
         }),
     },
+    PortfolioModelSpec {
+        id: "min_cvar",
+        name: "CVaR 폭락 방어 최적화 (꼬리위험 최소화)",
+        theory: "로카펠라 & 유리아세프 (2000) · 평소 출렁임보다 '최악의 폭락장 5% 구간 손실'을 줄이는 데 집중",
+        summary: "평상시 변동성 대신 가장 무서운 폭락장 상위 5%(꼬리 위험)에서 손실이 가장 적도록 종목 비중을 수학적으로 최적화합니다",
+        description: "조건부 위험가치(CVaR · Expected Shortfall)를 직접 최소화하는 기관급 방어 모델입니다. 하락장 충격이 큰 자산 비중을 자동으로 줄이고 폭락장 방어력이 뛰어난 자산에 분산해 계좌의 최대 낙폭을 억제합니다.",
+        uses_roles: false,
+        allowed_roles: ROLES_OD,
+        uses_weights: false,
+        default_rebalance: "monthly",
+        params: MIN_CVAR_PARAMS,
+        warmup_fn: |p| p.get("lookback").copied().unwrap_or(120.0) as usize + 1,
+        weight_fn: min_cvar_weights,
+        presets: || json!({
+            "US": [
+                {"symbol": "SPY", "name": "미국 S&P500", "role": "offensive", "weight": 20},
+                {"symbol": "QQQ", "name": "미국 나스닥100", "role": "offensive", "weight": 20},
+                {"symbol": "TLT", "name": "미국 장기국채", "role": "defensive", "weight": 20},
+                {"symbol": "IEF", "name": "미국 중기국채", "role": "defensive", "weight": 20},
+                {"symbol": "GLD", "name": "금", "role": "defensive", "weight": 20}
+            ],
+            "KR": [
+                {"symbol": "069500", "name": "KODEX 200", "role": "offensive", "weight": 20},
+                {"symbol": "360750", "name": "미국 S&P500", "role": "offensive", "weight": 20},
+                {"symbol": "148070", "name": "국고채10년", "role": "defensive", "weight": 20},
+                {"symbol": "114260", "name": "국고채3년", "role": "defensive", "weight": 20},
+                {"symbol": "132030", "name": "골드선물", "role": "defensive", "weight": 20}
+            ]
+        }),
+        guide: || json!({
+            "background": "Riskfolio-Lib · skfolio의 핵심 방어 모델인 CVaR(조건부 위험가치) 최소화를 적용해 극단적 폭락장(Tail Risk)에 초점을 맞춥니다.",
+            "setup": [
+                "폭락 위험 측정 기간(기본 120일): 최근 반년간의 최악 하락일 분포를 분석합니다.",
+                "신뢰수준 95%: 최악 5% 폭락 구간의 평균 손실을 최소화합니다.",
+                "단일 종목 최대 비중(기본 45%): 초안전 채권 한 곳에만 100% 쏠리지 않도록 분산합니다."
+            ],
+            "execution": ["매월 초 최악 5% 구간의 예상 손실(CVaR)을 최소화하는 롱-온리 비중으로 리밸런싱합니다."],
+            "caution": "폭락 방어에 특화되어 있어 초강세장에서는 공격형 모델보다 수익률이 완만할 수 있습니다."
+        }),
+    },
+    PortfolioModelSpec {
+        id: "herc",
+        name: "HERC 계층적 동일 위험 기여도",
+        theory: "라피노 (2018) · HRP를 한 단계 업그레이드해 비슷한 자산 묶음끼리 폭락 위험(CVaR)을 똑같이 나누기",
+        summary: "비슷하게 움직이는 종목끼리 계층 군집으로 묶은 뒤, 각 묶음이 전체 폭락 위험에 기여하는 크기가 똑같아지도록 정교하게 배분합니다",
+        description: "Ledoit-Wolf 수축 상관행렬과 평균 연결 계층 클러스터링으로 자산군을 나누고, 각 클러스터의 하방 꼬리 위험(CVaR) 또는 변동성 기여도를 동일하게(Equal Risk Contribution) 맞추는 차세대 분산 모델입니다.",
+        uses_roles: false,
+        allowed_roles: ROLES_OD,
+        uses_weights: false,
+        default_rebalance: "monthly",
+        params: HERC_PARAMS,
+        warmup_fn: |p| p.get("vol_window").copied().unwrap_or(90.0) as usize + 1,
+        weight_fn: herc_weights,
+        presets: || json!({
+            "US": [
+                {"symbol": "SPY", "name": "미국 S&P500", "role": "offensive", "weight": 20},
+                {"symbol": "QQQ", "name": "미국 나스닥100", "role": "offensive", "weight": 20},
+                {"symbol": "TLT", "name": "미국 장기국채", "role": "defensive", "weight": 20},
+                {"symbol": "IEF", "name": "미국 중기국채", "role": "defensive", "weight": 20},
+                {"symbol": "GLD", "name": "금", "role": "defensive", "weight": 20}
+            ],
+            "KR": [
+                {"symbol": "069500", "name": "KODEX 200", "role": "offensive", "weight": 20},
+                {"symbol": "360750", "name": "미국 S&P500", "role": "offensive", "weight": 20},
+                {"symbol": "091160", "name": "KODEX 반도체", "role": "offensive", "weight": 20},
+                {"symbol": "148070", "name": "국고채10년", "role": "defensive", "weight": 20},
+                {"symbol": "132030", "name": "골드선물", "role": "defensive", "weight": 20}
+            ]
+        }),
+        guide: || json!({
+            "background": "기존 HRP에 Ledoit-Wolf 수축 안정화, 평균 연결 군집화, 클러스터 단위 동일 위험 기여도(ERC·CVaR)를 결합한 모델입니다.",
+            "setup": [
+                "위험 척도 1(기본): 폭락 꼬리 위험(CVaR) 기준으로 각 군집 위험을 균등화합니다.",
+                "Ledoit-Wolf 수축 1(기본): 표본이 짧아도 상관행렬 노이즈로 인한 쏠림을 방지합니다."
+            ],
+            "execution": ["매월 초 자산 군집을 다시 묶고 각 군집이 계좌 전체에 주는 위험이 같아지도록 배분합니다."],
+            "caution": "서로 성격이 다른 자산(주식·채권·금·원자재 등) 4개 이상을 넣을 때 군집 분산 효과가 가장 잘 나타납니다."
+        }),
+    },
 ];
 
 pub fn get_model(id: &str) -> Option<&'static PortfolioModelSpec> {
@@ -1736,10 +2545,33 @@ pub fn run_portfolio_backtest(
     let seg_times = &times[start..];
     let latest_target = (model.weight_fn)(&closes, times.len() - 1, assets, params);
     let mut cur_w_json = Map::new();
+    let mut latest_prices: HashMap<String, f64> = HashMap::new();
+    let mut latest_prices_json = Map::new();
+    let mut names_map: HashMap<String, String> = HashMap::new();
+    for a in assets {
+        names_map.insert(a.symbol.clone(), a.name.clone());
+    }
     for s in &syms {
         let w = latest_target.get(s).copied().unwrap_or(0.0);
         cur_w_json.insert(s.clone(), json!((w * 10000.0).round() / 100.0));
+        let last_px = *closes[s].last().unwrap_or(&0.0);
+        latest_prices.insert(s.clone(), last_px);
+        latest_prices_json.insert(s.clone(), json!((last_px * 100.0).round() / 100.0));
     }
+    let mkt_guess = if syms.iter().all(|s| s.len() == 6 && s.chars().all(|c| c.is_ascii_digit())) {
+        "KR"
+    } else {
+        "US"
+    };
+    let disc = discrete_allocation(
+        &latest_target,
+        &latest_prices,
+        &names_map,
+        capital,
+        mkt_guess,
+        costs.commission_pct,
+        costs.slippage_pct,
+    );
 
     let mut metrics = performance(seg_times, &equity);
     let rel = benchmark_relative(seg_times, &equity, &bench);
@@ -1783,6 +2615,8 @@ pub fn run_portfolio_backtest(
         "benchmark": performance(seg_times, &bench),
         "rebalances": rebalances,
         "current_weights": Value::Object(cur_w_json),
+        "latest_prices": Value::Object(latest_prices_json),
+        "discrete_allocation": disc,
         "period": { "start": seg_times[0], "end": seg_times[seg_times.len() - 1] },
         "warnings": warnings,
         "tearsheet": tearsheet,

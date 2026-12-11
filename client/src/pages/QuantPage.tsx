@@ -38,12 +38,13 @@ import PortfolioView from '../components/quant/PortfolioView'
 import KiwoomConditionsPanel from '../components/quant/KiwoomConditionsPanel'
 import ScreenerView from '../components/quant/ScreenerView'
 import FactorLabView from '../components/quant/FactorLabView'
+import CustomStrategyBuilder from '../components/quant/CustomStrategyBuilder'
 import WalkForwardView from '../components/quant/WalkForwardView'
 import { ARENA_SORT_LABELS } from '../lib/arena'
 import { FEATURE_GUIDES } from '../lib/featureGuides'
 import { getParamHint } from '../lib/paramHints'
 
-type Mode = 'backtest' | 'arena' | 'optimize' | 'walkforward' | 'montecarlo' | 'portfolio' | 'screener' | 'factors'
+type Mode = 'backtest' | 'builder' | 'arena' | 'optimize' | 'walkforward' | 'montecarlo' | 'portfolio' | 'screener' | 'factors'
 
 const ROLE_LABELS: Record<PortfolioRole, string> = {
   offensive: '공격',
@@ -54,6 +55,7 @@ const ROLE_LABELS: Record<PortfolioRole, string> = {
 
 const MODES: { id: Mode; label: string; hint: string; tip: string }[] = [
   { id: 'backtest', label: '백테스트', hint: '설정 하나로 과거 성과 확인', tip: '선택한 종목과 전략 하나로 과거 몇 년간 매매했을 때의 수익률·낙폭·매매 내역을 확인합니다' },
+  { id: 'builder', label: '🧩 나만의 전략', hint: '코딩 없이 조건 블록 조립 → 즉시 백테스트·봇 연동', tip: '이동평균·RSI·볼린저·신고가·거래량 블록을 조합해 나만의 전략을 만들고 6-Gate 백테스트 후 자동매매 봇으로 바로 연결합니다' },
   { id: 'arena', label: '전략 토너먼트', hint: '18종 전략을 한 번에 병렬 비교', tip: '종목 하나에 대해 18종 전체 전략을 동시에 병렬 백테스트해 6-Gate 통과 여부와 순위를 한눈에 비교합니다' },
   { id: 'optimize', label: '최적화', hint: '파라미터 조합을 격자로 비교', tip: '전략 숫자(예: 평균선 일수)를 여러 개로 바꿔가며 넓고 안정적인 구간을 격자 지도로 찾습니다' },
   { id: 'walkforward', label: '워크포워드', hint: '처음 보는 기간에도 통하는지 검증', tip: '과거 구간으로 공부한 설정이 처음 보는 미래 구간에서도 통하는지 실전처럼 검증합니다' },
@@ -200,6 +202,7 @@ export default function QuantPage() {
   const [symHits, setSymHits] = useState<Instrument[]>([])
   const [costs, setCosts] = useState<CostDefaults | null>(null)
   const [running, setRunning] = useState(false)
+  const [builderRunTrigger, setBuilderRunTrigger] = useState(0)
   const isMobile = useMediaQuery(MOBILE)
   const [formOpen, setFormOpen] = useState(true) // mobile: the form folds away after a run to show results
   const [error, setError] = useState('')
@@ -281,10 +284,11 @@ export default function QuantPage() {
   const yKey = form.yKey[sid] ?? meta?.params[1]?.key ?? ''
   const gridMode = form.mode === 'optimize' || form.mode === 'walkforward'
   const isArena = form.mode === 'arena'
+  const isBuilder = form.mode === 'builder'
   const isPortfolio = form.mode === 'portfolio'
   const isScreener = form.mode === 'screener'
   const isFactors = form.mode === 'factors'
-  const isIntraday = !isPortfolio && !isScreener && !isArena && !isFactors && !!meta && meta.timeframe !== '1d'
+  const isIntraday = !isPortfolio && !isScreener && !isArena && !isFactors && !isBuilder && !!meta && meta.timeframe !== '1d'
   const wfBlockedByIntraday = form.mode === 'walkforward' && isIntraday
   const selectedFactor = factors.find((f) => f.id === form.factorId) ?? factors[0]
 
@@ -375,6 +379,11 @@ export default function QuantPage() {
       } finally {
         setRunning(false)
       }
+      return
+    }
+    if (mode === 'builder') {
+      setBuilderRunTrigger((n) => n + 1)
+      if (isMobile) setFormOpen(false)
       return
     }
     if (mode === 'screener') {
@@ -536,7 +545,7 @@ export default function QuantPage() {
       <input type="number" step={step} value={value} title={tip} onChange={(e) => onChange(Number(e.target.value))} />
     </label>
   )
-  const current = results[form.mode]
+  const current = form.mode === 'builder' ? true : results[form.mode]
 
   return (
     <div className="quant">
@@ -623,7 +632,7 @@ export default function QuantPage() {
               )}
             </div>
 
-            {!isArena && (
+            {!isArena && !isBuilder && (
               <>
                 <label title="검증할 투자 전략(일봉 스윙 또는 장중 분봉 단타)을 선택합니다">
                   <span>전략</span>
@@ -844,7 +853,7 @@ export default function QuantPage() {
 
         {meta && !gridMode && !isPortfolio && !isScreener && !isFactors && (
           <>
-            {!isArena && (
+            {!isArena && !isBuilder && (
               <div className="params">
                 {meta.params.map((p) => {
                   const tip = getParamHint(sid, p.key, p.label, p.min, p.max)
@@ -1238,6 +1247,37 @@ export default function QuantPage() {
         <FeatureGuideBox guide={FEATURE_GUIDES.quant} />
         {!current && <div className="placeholder muted">왼쪽에서 설정하고 실행하세요.</div>}
         {form.mode === 'backtest' && results.backtest && <BacktestView result={results.backtest} title={titleOf(results.backtest)} />}
+        {form.mode === 'builder' && (
+          <CustomStrategyBuilder
+            market={form.market}
+            symbol={form.symbol}
+            symbolName={`${symbolName(form.symbol)} (${form.symbol})`}
+            period={form.period}
+            costs={costs}
+            risk={{
+              stop_loss_pct: form.stopLossPct || 0,
+              take_profit_pct: form.takeProfitPct || 0,
+              trailing_stop_pct: form.trailingStopPct || 0,
+            }}
+            marketTiming={{
+              mode: form.mtMode,
+              benchmark: form.mtBenchmark?.[form.market] ?? (form.market === 'KR' ? '069500' : 'SPY'),
+              ma_short: 20,
+              ma_long: 60,
+            }}
+            execution={
+              form.realisticExecution
+                ? {
+                    realistic: true,
+                    tick_round: form.execTickRound !== false,
+                    strict_limit_fill: form.execStrictLimit !== false,
+                    max_participation_pct: form.execMaxParticipationPct ?? 10,
+                  }
+                : undefined
+            }
+            runTrigger={builderRunTrigger}
+          />
+        )}
         {form.mode === 'arena' && results.arena && (
           <ArenaView
             result={results.arena}

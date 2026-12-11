@@ -2,6 +2,18 @@
 
 이 프로젝트의 주요 변경 사항은 [Semantic Versioning](https://semver.org/lang/ko/) 규칙에 따라 기록됩니다.
 
+## [0.8.1] - 2026-12-11
+
+### Added
+- **포트폴리오 최적화 고도화 (`Ledoit-Wolf · CVaR · HERC · 정수 주식 배분`) 및 과적합 차단 CPCV/PBO 검증 (`MT-40`)**:
+  - **Ledoit-Wolf 공분산 축소 & CVaR · HERC 모델 (`quant/portfolio.rs`, `PortfolioView.tsx`)**: 표본 공분산 추정 노이즈를 수학적으로 완화하는 Ledoit-Wolf 축소를 적용하고, 폭락 꼬리 위험을 최소화하는 **CVaR(조건부 위험가치) 최소화** 모델과 상관관계 클러스터 기반 **HERC(계층적 동일 리스크 기여)** 모델을 추가(총 15종 자산배분 모델).
+  - **정수 주식 배분 (`Discrete Allocation`, `quant/portfolio.rs`, `autotrade/rebalance.rs`, `POST /api/quant/portfolio/allocate`)**: 목표 비중을 실제 매수 가능한 정수 주식 수량으로 변환하며 잔여 현금을 최소화하는 탐욕적 잔차 배분을 백테스트·리밸런싱 봇·UI에 일괄 적용.
+  - **조합 퍼지 교차검증(`CPCV`) 및 과적합 확률(`PBO`) (`quant/cpcv.rs`, `quant/risk_audit.rs`, `POST /api/quant/cpcv`, `RiskAuditCard.tsx`, `WalkForwardView.tsx`)**: Purge·Embargo 구간을 둔 `C(N, k)` 조합 분할로 전략의 과적합 확률(PBO)과 OOS 샤프 분포를 계산해 6-Gate 리스크 검열 카드 및 워크포워드 화면에 표시.
+- **AI 멀티 에이전트 투자위원회 종목 진단 및 노코드 커스텀 전략 빌더 (`MT-42`)**:
+  - **BYOK LLM API 키 암호화 저장 및 호출 추상화 (`users/credentials.rs`, `ai/llm.rs`, `AiCommitteeKeyPanel.tsx`)**: OpenAI · Anthropic(Claude) · Google(Gemini) API 키를 Fernet 대칭키로 암호화 저장(`GET/PUT/DELETE /api/users/me/llm`)하고 응답·에러에서 평문 노출을 차단.
+  - **멀티 에이전트 AI 투자위원회 (`ai/committee.rs`, `ai/routes.rs`, `CommitteePanel.tsx`, `SidePanel.tsx`, `AutoTradePage.tsx`)**: `POST /api/ai/committee/diagnose`로 4인 전문 분석가(기술적·재무·뉴스/거시·리스크) + 강세/약세 찬반 토론 + 위원장 최종 판정 리포트를 15분 캐시와 함께 제공하며, LLM 키가 없어도 무료 퀀트 기본 위원회 엔진으로 즉시 동작. 종목 상세(`🏛️ AI 위원회` 탭) 및 반자동 1클릭 승인 카드(`🏛️ AI 투자위원회 최종 점검`)에 통합.
+  - **노코드 JSON DSL 커스텀 전략 빌더 (`quant/custom_strategy.rs`, `quant/routes.rs`, `autotrade/bots.rs`, `autotrade/executor.rs`, `CustomStrategyBuilder.tsx`, `QuantPage.tsx`, `BotForm.tsx`)**: 코딩 없이 18종 지표·6종 비교/크로스 연산자·AND/OR 블록으로 미래 데이터 유출 없는(Strictly Causal) 나만의 전략을 조립·저장(`custom:<id>`)·6-Gate/CPCV 백테스트·모의/자동매매 봇 연동까지 지원(실거래 전환·승인 시 기존 OTP 안전장치 필수 유지).
+
 ## [0.8.0] - 2026-12-11
 
 ### Added

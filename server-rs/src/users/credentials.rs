@@ -775,3 +775,285 @@ pub async fn send_test_notification(state: &AppState, user_id: &str) -> ApiResul
     }
     Ok(json!({ "sent": sent, "errors": errors }))
 }
+
+// ------------------------------------------------------------------ BYOK LLM API keys (MT-42)
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlmProvider {
+    OpenAi,
+    Anthropic,
+    Gemini,
+}
+
+impl LlmProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI (ChatGPT)",
+            Self::Anthropic => "Anthropic (Claude)",
+            Self::Gemini => "Google (Gemini)",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::OpenAi => "gpt-4o-mini",
+            Self::Anthropic => "claude-3-5-haiku-latest",
+            Self::Gemini => "gemini-2.0-flash",
+        }
+    }
+
+    pub fn parse(raw: &str) -> ApiResult<Self> {
+        match raw.trim().to_lowercase().as_str() {
+            "openai" => Ok(Self::OpenAi),
+            "anthropic" | "claude" => Ok(Self::Anthropic),
+            "gemini" | "google" => Ok(Self::Gemini),
+            _ => Err(ApiError::bad_request(
+                "invalid_llm_provider",
+                "지원하는 AI 공급자는 openai, anthropic, gemini 입니다",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LlmRuntimeCreds {
+    pub provider: LlmProvider,
+    pub api_key: String,
+    pub model: String,
+    pub updated_at: String,
+}
+
+fn validate_model_name(model: &str) -> ApiResult<String> {
+    let m = model.trim();
+    if m.is_empty() || m.len() > 80 {
+        return Err(ApiError::bad_request(
+            "invalid_llm_model",
+            "모델 이름은 1~80자여야 합니다",
+        ));
+    }
+    if !m
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
+    {
+        return Err(ApiError::bad_request(
+            "invalid_llm_model",
+            "모델 이름에 허용되지 않은 문자가 포함되어 있습니다",
+        ));
+    }
+    Ok(m.to_string())
+}
+
+pub fn save_llm(
+    state: &AppState,
+    user_id: &str,
+    provider: LlmProvider,
+    api_key: Option<&str>,
+    model: Option<&str>,
+    set_active: bool,
+) -> ApiResult<Value> {
+    let mut rec = state
+        .store
+        .get(CREDENTIALS, user_id)
+        .unwrap_or_else(|| json!({}));
+    if !rec.is_object() {
+        rec = json!({});
+    }
+    let llm_obj = rec
+        .as_object_mut()
+        .unwrap()
+        .entry("llm".to_string())
+        .or_insert_with(|| json!({ "active_provider": provider.as_str(), "providers": {} }));
+    if !llm_obj.is_object() {
+        *llm_obj = json!({ "active_provider": provider.as_str(), "providers": {} });
+    }
+    let prov_map = llm_obj
+        .as_object_mut()
+        .unwrap()
+        .entry("providers".to_string())
+        .or_insert_with(|| json!({}));
+    if !prov_map.is_object() {
+        *prov_map = json!({});
+    }
+
+    let p_key = provider.as_str().to_string();
+    let existing = prov_map.get(&p_key).cloned().unwrap_or_else(|| json!({}));
+
+    let clean_key = api_key.map(str::trim).filter(|s| !s.is_empty());
+    let (key_enc, key_masked) = if let Some(k) = clean_key {
+        if k.len() < 8 || k.len() > 300 {
+            return Err(ApiError::bad_request(
+                "invalid_api_key",
+                "API 키 길이가 올바르지 않습니다 (8~300자)",
+            ));
+        }
+        (state.crypto.encrypt(k), mask(k))
+    } else {
+        let prev_enc = existing
+            .get("api_key_enc")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiError::bad_request("api_key_required", "저장할 AI API 키를 입력하세요")
+            })?
+            .to_string();
+        let prev_mask = existing
+            .get("api_key_masked")
+            .and_then(|v| v.as_str())
+            .unwrap_or("****")
+            .to_string();
+        (prev_enc, prev_mask)
+    };
+
+    let eff_model = match model.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(m) => validate_model_name(m)?,
+        None => existing
+            .get("model")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(provider.default_model())
+            .to_string(),
+    };
+
+    let now = now_iso();
+    prov_map.as_object_mut().unwrap().insert(
+        p_key.clone(),
+        json!({
+            "api_key_enc": key_enc,
+            "api_key_masked": key_masked,
+            "model": eff_model,
+            "updated_at": now,
+        }),
+    );
+
+    let has_active = llm_obj
+        .get("active_provider")
+        .and_then(|v| v.as_str())
+        .is_some_and(|a| llm_obj["providers"].get(a).is_some());
+    if set_active || !has_active {
+        llm_obj["active_provider"] = json!(p_key);
+    }
+
+    state.store.put(CREDENTIALS, user_id, rec);
+    Ok(llm_public_view(state, user_id))
+}
+
+pub fn get_llm(
+    state: &AppState,
+    user_id: &str,
+    preferred: Option<LlmProvider>,
+) -> Option<LlmRuntimeCreds> {
+    let rec = state.store.get(CREDENTIALS, user_id)?;
+    let llm = rec.get("llm")?.as_object()?;
+    let provs = llm.get("providers")?.as_object()?;
+
+    let target = preferred
+        .or_else(|| {
+            llm.get("active_provider")
+                .and_then(|v| v.as_str())
+                .and_then(|s| LlmProvider::parse(s).ok())
+        })
+        .or_else(|| {
+            [LlmProvider::OpenAi, LlmProvider::Anthropic, LlmProvider::Gemini]
+                .into_iter()
+                .find(|p| provs.contains_key(p.as_str()))
+        })?;
+
+    let entry = provs.get(target.as_str())?.as_object()?;
+    let enc = entry.get("api_key_enc")?.as_str()?;
+    let api_key = state.crypto.decrypt(enc).ok()?;
+    if api_key.trim().is_empty() {
+        return None;
+    }
+    let model = entry
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(target.default_model())
+        .to_string();
+    let updated_at = entry
+        .get("updated_at")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    Some(LlmRuntimeCreds {
+        provider: target,
+        api_key,
+        model,
+        updated_at,
+    })
+}
+
+pub fn delete_llm(state: &AppState, user_id: &str, provider: Option<LlmProvider>) -> Value {
+    if let Some(mut rec) = state.store.get(CREDENTIALS, user_id) {
+        if let Some(llm) = rec.get_mut("llm").and_then(|v| v.as_object_mut()) {
+            match provider {
+                Some(p) => {
+                    if let Some(provs) = llm.get_mut("providers").and_then(|v| v.as_object_mut()) {
+                        provs.remove(p.as_str());
+                        let next_active = provs.keys().next().cloned();
+                        if llm.get("active_provider").and_then(|v| v.as_str()) == Some(p.as_str()) {
+                            llm.insert(
+                                "active_provider".to_string(),
+                                next_active.map(|s| json!(s)).unwrap_or(Value::Null),
+                            );
+                        }
+                    }
+                }
+                None => {
+                    rec.as_object_mut().unwrap().remove("llm");
+                }
+            }
+            state.store.put(CREDENTIALS, user_id, rec);
+        }
+    }
+    llm_public_view(state, user_id)
+}
+
+pub fn llm_public_view(state: &AppState, user_id: &str) -> Value {
+    let rec = state.store.get(CREDENTIALS, user_id);
+    let llm = rec.as_ref().and_then(|r| r.get("llm")).and_then(|v| v.as_object());
+    let provs = llm.and_then(|l| l.get("providers")).and_then(|v| v.as_object());
+    let active = llm
+        .and_then(|l| l.get("active_provider"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let mut providers_out = Map::new();
+    let mut any_configured = false;
+    for p in [LlmProvider::OpenAi, LlmProvider::Anthropic, LlmProvider::Gemini] {
+        let entry = provs.and_then(|m| m.get(p.as_str())).and_then(|v| v.as_object());
+        let configured = entry
+            .and_then(|e| e.get("api_key_enc"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty());
+        if configured {
+            any_configured = true;
+        }
+        providers_out.insert(
+            p.as_str().to_string(),
+            json!({
+                "provider": p.as_str(),
+                "label": p.display_name(),
+                "configured": configured,
+                "api_key_masked": entry.and_then(|e| e.get("api_key_masked")).cloned().unwrap_or(Value::Null),
+                "model": entry.and_then(|e| e.get("model")).and_then(|v| v.as_str()).unwrap_or(p.default_model()),
+                "default_model": p.default_model(),
+                "updated_at": entry.and_then(|e| e.get("updated_at")).cloned().unwrap_or(Value::Null),
+            }),
+        );
+    }
+
+    json!({
+        "configured": any_configured,
+        "active_provider": active,
+        "providers": Value::Object(providers_out),
+    })
+}

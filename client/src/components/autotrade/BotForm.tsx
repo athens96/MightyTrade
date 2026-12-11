@@ -13,7 +13,7 @@ import {
 } from '../../api/autotrade'
 import { brokerApi, type KiwoomConditionItem } from '../../api/broker'
 import { marketApi } from '../../api/market'
-import { quantApi, type MarketTimingMode, type PortfolioAsset, type PortfolioModelMeta, type PortfolioRole, type RebalanceMode, type RoiStep, type ScreenerPresetMeta, type ScreenerUniverseMeta, type StrategyMeta } from '../../api/quant'
+import { quantApi, type MarketTimingMode, type PortfolioAsset, type PortfolioModelMeta, type PortfolioRole, type RebalanceMode, type RoiStep, type SavedCustomStrategy, type ScreenerPresetMeta, type ScreenerUniverseMeta, type StrategyMeta } from '../../api/quant'
 import type { Market, WatchItem } from '../../api/types'
 import { priceFormatter } from '../chart/format'
 import {
@@ -146,6 +146,7 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
   const [kwConditions, setKwConditions] = useState<KiwoomConditionItem[]>([])
   const [kwCondLoading, setKwCondLoading] = useState(false)
   const [kwCondErr, setKwCondErr] = useState('')
+  const [customStrategies, setCustomStrategies] = useState<SavedCustomStrategy[]>([])
   const [extractors, setExtractors] = useState<ExtractorMeta[]>([])
   const [extUniverses, setExtUniverses] = useState<Record<Market, ScreenerUniverseMeta[]>>({ KR: [], US: [] })
   const [dtExtractor, setDtExtractor] = useState(initial?.extractor ?? bot?.extractor ?? 'volume_surge')
@@ -271,8 +272,16 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
       void loadKiwoomConditions()
     }
   }, [isScalp, scalpSource, isMultiDt, dtExtractor, market])
+  useEffect(() => {
+    quantApi
+      .customStrategies()
+      .then((r) => setCustomStrategies(r.items))
+      .catch(() => undefined)
+  }, [])
+  const isCustomStrat = category === 'swing' && strategy.startsWith('custom:')
+  const customStratRec = isCustomStrat ? customStrategies.find((c) => c.strategy_id === strategy) : undefined
   const catStrategies = strategies.filter((s) => s.category === (category === 'daytrade' ? 'daytrade' : 'swing'))
-  const meta = catStrategies.find((s) => s.id === strategy) ?? catStrategies[0]
+  const meta = isCustomStrat ? undefined : (catStrategies.find((s) => s.id === strategy) ?? catStrategies[0])
   const pModel = portfolioModels.find((m) => m.id === modelId) ?? portfolioModels[0]
   const value = (k: string, d: number) => params[k] ?? d
 
@@ -499,14 +508,16 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
           capital,
         })
       } else {
-        if (!meta) return
-        const full = Object.fromEntries(meta.params.map((p) => [p.key, value(p.key, p.default)]))
+        if (!isCustomStrat && !meta) return
+        const full = isCustomStrat
+          ? {}
+          : Object.fromEntries(meta!.params.map((p) => [p.key, value(p.key, p.default)]))
         await onSubmit({
           kind: 'single',
           name: name || undefined,
           market,
           symbol: symbol.trim().toUpperCase(),
-          strategy: meta.id,
+          strategy: isCustomStrat ? strategy : meta!.id,
           params: full,
           risk: {
             stop_loss_pct: stopLossPct || 0,
@@ -698,14 +709,26 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
                 <label title="봇이 어떤 매매 공식에 따라 자동으로 사고팔지 금융 전략을 선택합니다">
                   <span>금융 이론 전략</span>
                   <select
-                    value={meta?.id ?? strategy}
+                    value={isCustomStrat ? strategy : (meta?.id ?? strategy)}
                     disabled={holding}
                     title="봇이 어떤 매매 공식에 따라 자동으로 사고팔지 금융 전략을 선택합니다"
                     onChange={(e) => { setStrategy(e.target.value); setParams({}) }}
                   >
-                    {catStrategies.map((s) => (
-                      <option key={s.id} value={s.id}>{s.name}{s.timeframe !== '1d' ? ` (${s.timeframe})` : ''}</option>
-                    ))}
+                    <optgroup label="기본 금융 이론 전략">
+                      {catStrategies.map((s) => (
+                        <option key={s.id} value={s.id}>{s.name}{s.timeframe !== '1d' ? ` (${s.timeframe})` : ''}</option>
+                      ))}
+                    </optgroup>
+                    {category === 'swing' && (customStrategies.length > 0 || isCustomStrat) && (
+                      <optgroup label="🧩 내 커스텀 전략 (노코드)">
+                        {customStrategies.map((cs) => (
+                          <option key={cs.strategy_id} value={cs.strategy_id}>🧩 {cs.definition.name}</option>
+                        ))}
+                        {isCustomStrat && !customStratRec && (
+                          <option value={strategy}>🧩 {bot?.custom_strategy_name || strategy}</option>
+                        )}
+                      </optgroup>
+                    )}
                   </select>
                 </label>
               )}
@@ -1301,7 +1324,9 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
                        ? (pModel ? `${pModel.name} (${market})` : '')
                        : isMultiDt
                          ? (meta ? `멀티단타 · ${meta.name}` : '')
-                         : (meta ? `${meta.name} · ${symbol}` : '')
+                         : isCustomStrat
+                           ? `${customStratRec?.definition.name ?? bot?.custom_strategy_name ?? '커스텀 전략'} · ${symbol}`
+                           : (meta ? `${meta.name} · ${symbol}` : '')
                    } />
           </label>
         </div>
@@ -1805,6 +1830,12 @@ export default function BotForm({ strategies, portfolioModels, initial, bot, onS
           <p className="muted small" style={{ marginTop: 10 }}>
             <b>🔗 외부 신호 웹훅(Webhook) 연동 안내</b><br />
             봇을 만든 뒤 상세 화면에서 전용 웹훅 주소(URL)와 <b>암호화 비밀 토큰</b>, 그리고 트레이딩뷰(TradingView) 알림창에 그대로 복사해 붙여넣을 수 있는 JSON 템플릿이 제공됩니다.
+          </p>
+        )}
+        {!isRebal && !isRot && !isDca && !isWebhook && !isScalp && isCustomStrat && (
+          <p className="muted small" style={{ marginTop: 10 }}>
+            <b>🧩 노코드 커스텀 전략 · {customStratRec?.definition.name ?? bot?.custom_strategy_name ?? strategy}</b><br />
+            {customStratRec?.summary_ko ?? '퀀트 랩 → 나만의 전략에서 만든 JSON 규칙을 매일 일봉 종가 기준으로 실행합니다.'}
           </p>
         )}
         {!isRebal && !isRot && !isDca && !isWebhook && !isScalp && meta && (

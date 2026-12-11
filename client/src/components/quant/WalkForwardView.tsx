@@ -62,6 +62,31 @@ export default function WalkForwardView({
           <span className="small">{efficiencyNote(e)}</span>
         </div>
       </div>
+      {result.cpcv?.available && (
+        <div
+          className={`panel risk-audit risk-audit-${result.cpcv.status === 'pass' ? 'pass' : result.cpcv.status === 'warn' ? 'caution' : 'fail'}`}
+          style={{ marginBottom: 12 }}
+          title="탐색한 파라미터 조합 전체를 6개 시간 블록의 20가지 퍼지 조합으로 교차 검증해 '학습 1등이 검증 구간에서 평균 이하로 무너질 확률(PBO)'을 계산합니다"
+        >
+          <div className="risk-audit-head">
+            <div className="risk-audit-title">
+              <span className={`risk-audit-badge ${result.cpcv.status === 'pass' ? 'pass' : result.cpcv.status === 'warn' ? 'caution' : 'fail'}`}>
+                PBO {result.cpcv.pbo_pct != null ? `${result.cpcv.pbo_pct.toFixed(1)}%` : '-'}
+              </span>
+              <strong>🧪 CPCV 다중 조합 과적합 확률 (Probability of Backtest Overfitting)</strong>
+              <span className="muted small">
+                후보 {result.cpcv.trials}개 × {result.cpcv.splits}조합 (퍼지 {result.cpcv.purge_bars}일·엠바고 {result.cpcv.embargo_bars}일)
+              </span>
+            </div>
+          </div>
+          <p className="risk-audit-summary">
+            <b>{result.cpcv.label}</b> — {result.cpcv.summary_ko}{' '}
+            <span className="muted">
+              (평균 로짓 {result.cpcv.mean_logit?.toFixed(2) ?? '-'} · IS 샤프 {result.cpcv.mean_is_sharpe?.toFixed(2) ?? '-'} → OOS {result.cpcv.mean_oos_sharpe?.toFixed(2) ?? '-'})
+            </span>
+          </p>
+        </div>
+      )}
       <div className="result-grid">
         <MetricsTable strategy={result.metrics} benchmark={result.benchmark} market={result.market} />
         <EquityChart points={result.equity} market={result.market} />

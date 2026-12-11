@@ -389,7 +389,7 @@ async fn update_bot(
             }
         }
     }
-    let fields = bots::validate(&state, &body, Some(&bot))?;
+    let fields = bots::validate(&state, uid, &body, Some(&bot))?;
     let new_cap = fields["capital"].as_f64().unwrap_or(0.0);
     let old_cap = bot["capital"].as_f64().unwrap_or(0.0);
     if (new_cap - old_cap).abs() > 1e-9 && !bots::has_open_position(&bot, Some("paper")) {

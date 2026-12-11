@@ -243,6 +243,56 @@ export interface RiskAuditGate {
   detail: string
 }
 
+export interface CpcvReport {
+  available: boolean
+  mode: 'single_series' | 'multi_trial'
+  trials?: number
+  n_groups?: number
+  k_test?: number
+  splits?: number
+  purge_bars?: number
+  embargo_bars?: number
+  pbo_pct: number | null
+  mean_logit?: number
+  oos_positive_pct?: number
+  mean_is_sharpe?: number
+  mean_oos_sharpe?: number
+  median_oos_sharpe?: number
+  min_oos_sharpe?: number
+  max_oos_sharpe?: number
+  degradation_ratio?: number
+  status: 'pass' | 'warn' | 'fail'
+  label: string
+  summary_ko: string
+}
+
+export interface DiscreteAllocItem {
+  symbol: string
+  name: string
+  price: number
+  unit_cost: number
+  target_weight_pct: number
+  actual_weight_pct: number
+  weight_diff_pct: number
+  shares: number
+  naive_shares: number
+  amount: number
+}
+
+export interface DiscreteAllocationResult {
+  market: Market
+  currency: 'KRW' | 'USD'
+  total_capital: number
+  invested_amount: number
+  leftover_cash: number
+  naive_leftover_cash: number
+  cash_saved: number
+  cash_utilization_pct: number
+  tracking_error_pct: number
+  items: DiscreteAllocItem[]
+  summary_ko: string
+}
+
 export interface RiskAudit {
   verdict: 'PASS' | 'CAUTION' | 'FAIL'
   verdict_label: string
@@ -251,6 +301,7 @@ export interface RiskAudit {
   warned: number
   failed: number
   gates: RiskAuditGate[]
+  cpcv?: CpcvReport
 }
 
 export interface BacktestResult {
@@ -370,6 +421,7 @@ export interface WalkForwardResult extends RunContext {
   trades: BacktestTrade[]
   efficiency: N
   mean_is_cagr_pct: N
+  cpcv?: CpcvReport
 }
 
 type Pcts = { p5: number; p25: number; p50: number; p75: number; p95: number }
@@ -467,6 +519,8 @@ export interface PortfolioBacktestResult {
   benchmark: Metrics
   rebalances: PortfolioRebalanceEntry[]
   current_weights: Record<string, number>
+  latest_prices?: Record<string, number>
+  discrete_allocation?: DiscreteAllocationResult
   tearsheet?: TearSheet
 }
 
@@ -582,6 +636,8 @@ export interface RotationBacktestResult {
   benchmark: Metrics
   rebalances: PortfolioRebalanceEntry[]
   current_weights: Record<string, number>
+  latest_prices?: Record<string, number>
+  discrete_allocation?: DiscreteAllocationResult
   tearsheet?: TearSheet
 }
 
@@ -758,6 +814,105 @@ export interface FactorValidationResult {
   }
 }
 
+export type CustomOperandKind =
+  | 'close'
+  | 'open'
+  | 'high'
+  | 'low'
+  | 'volume'
+  | 'sma'
+  | 'ema'
+  | 'rsi'
+  | 'bb_upper'
+  | 'bb_lower'
+  | 'highest'
+  | 'lowest'
+  | 'vol_sma'
+  | 'ibs'
+  | 'macd'
+  | 'macd_signal'
+  | 'ret_pct'
+  | 'const'
+
+export type CustomCompareOp = 'gt' | 'gte' | 'lt' | 'lte' | 'cross_above' | 'cross_below'
+export type CustomLogicOp = 'and' | 'or'
+
+export interface CustomOperand {
+  kind: CustomOperandKind
+  period?: number
+  value?: number
+  mult?: number
+}
+
+export interface CustomRuleCondition {
+  left: CustomOperand
+  op: CustomCompareOp
+  right: CustomOperand
+}
+
+export interface CustomStrategyDef {
+  name: string
+  description: string
+  entry_logic: CustomLogicOp
+  entry_rules: CustomRuleCondition[]
+  exit_logic: CustomLogicOp
+  exit_rules: CustomRuleCondition[]
+}
+
+export interface SavedCustomStrategy {
+  id: string
+  strategy_id: string
+  definition: CustomStrategyDef
+  summary_ko: string
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface CustomOperandMeta {
+  kind: CustomOperandKind
+  label: string
+  uses_period: boolean
+  default_period?: number
+  uses_value: boolean
+  default_value?: number
+  uses_mult: boolean
+  default_mult?: number
+  hint: string
+}
+
+export interface CustomOperatorMeta {
+  op: CustomCompareOp
+  label: string
+}
+
+export interface CustomStrategyTemplate {
+  id: string
+  badge: string
+  definition: CustomStrategyDef
+}
+
+export interface CustomStrategiesResponse {
+  items: SavedCustomStrategy[]
+  operands: CustomOperandMeta[]
+  operators: CustomOperatorMeta[]
+  templates: CustomStrategyTemplate[]
+}
+
+export interface CustomBacktestRequest {
+  market: Market
+  symbol: string
+  period: Period
+  definition?: CustomStrategyDef
+  strategy_id?: string
+  capital?: number
+  commission_pct?: number
+  tax_pct?: number
+  slippage_pct?: number
+  risk?: RiskRules
+  market_timing?: MarketTimingRules
+  execution?: ExecutionModelConfig
+}
+
 export const quantApi = {
   strategies: () => api<{ items: StrategyMeta[]; objectives: Record<string, string> }>('/quant/strategies'),
   optimize: (req: GridRequest) => api<OptimizeResult>('/quant/optimize', { method: 'POST', json: req }),
@@ -770,6 +925,17 @@ export const quantApi = {
     api<TearSheet>('/quant/tearsheet', { method: 'POST', json: req }),
   portfolioModels: () => api<{ items: PortfolioModelMeta[]; rebalance_modes: Record<RebalanceMode, string> }>('/quant/portfolio/models'),
   portfolioBacktest: (req: PortfolioBacktestRequest) => api<PortfolioBacktestResult>('/quant/portfolio/backtest', { method: 'POST', json: req }),
+  portfolioAllocate: (req: {
+    market: Market
+    capital: number
+    weights: Record<string, number>
+    prices?: Record<string, number>
+    names?: Record<string, string>
+    commission_pct?: number
+    slippage_pct?: number
+  }) => api<DiscreteAllocationResult>('/quant/portfolio/allocate', { method: 'POST', json: req }),
+  cpcv: (req: GridRequest & { n_groups?: number; k_test?: number; purge_bars?: number; embargo_bars?: number }) =>
+    api<{ cpcv: CpcvReport; elapsed_sec: number }>('/quant/cpcv', { method: 'POST', json: req }),
   screenerPresets: () => api<ScreenerPresetsResponse>('/quant/screener/presets'),
   screenerRun: (req: ScreenerRunRequest) => api<ScreenerResult>('/quant/screener/run', { method: 'POST', json: req }),
   screenerRotationBacktest: (req: {
@@ -784,4 +950,21 @@ export const quantApi = {
   }) => api<RotationBacktestResult>('/quant/screener/rotation-backtest', { method: 'POST', json: req }),
   factorCatalog: () => api<FactorCatalogResponse>('/quant/factors/catalog'),
   factorValidate: (req: FactorValidationRequest) => api<FactorValidationResult>('/quant/factors/validate', { method: 'POST', json: req }),
+  customStrategies: () => api<CustomStrategiesResponse>('/quant/custom-strategies'),
+  createCustomStrategy: (definition: CustomStrategyDef) =>
+    api<SavedCustomStrategy>('/quant/custom-strategies', { method: 'POST', json: { definition } }),
+  updateCustomStrategy: (id: string, definition: CustomStrategyDef) =>
+    api<SavedCustomStrategy>(`/quant/custom-strategies/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      json: { definition },
+    }),
+  deleteCustomStrategy: (id: string) =>
+    api<{ ok: boolean; id: string }>(`/quant/custom-strategies/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  backtestCustomStrategy: (req: CustomBacktestRequest) =>
+    api<BacktestResult & { custom_name?: string; summary_ko?: string }>('/quant/custom-strategies/backtest', {
+      method: 'POST',
+      json: req,
+    }),
 }

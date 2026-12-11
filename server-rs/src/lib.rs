@@ -1,5 +1,6 @@
 pub mod account;
 pub mod admin;
+pub mod ai;
 pub mod auth;
 pub mod autotrade;
 pub mod config;
@@ -40,6 +41,7 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/autotrade", autotrade::routes::router())
         .nest("/api/kiwoom", integrations::kiwoom_routes::router())
         .nest("/api/mcp", mcp::router())
+        .nest("/api/ai", ai::routes::router())
         .with_state(state)
 }
 

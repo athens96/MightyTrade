@@ -31,19 +31,45 @@ export default function RiskAuditCard({ audit }: { audit?: RiskAudit }) {
       </div>
       <p className="risk-audit-summary">{audit.summary}</p>
       {open && (
-        <div className="risk-audit-grid">
-          {audit.gates.map((g) => (
-            <div key={g.id} className={`risk-gate risk-gate-${g.status}`}>
+        <>
+          <div className="risk-audit-grid">
+            {audit.gates.map((g) => (
+              <div key={g.id} className={`risk-gate risk-gate-${g.status}`}>
+                <div className="risk-gate-top">
+                  <span className="risk-gate-name">
+                    {ICON[g.status]} {g.title}
+                  </span>
+                  <strong className="risk-gate-val">{g.value}</strong>
+                </div>
+                <p className="risk-gate-detail">{g.detail}</p>
+              </div>
+            ))}
+          </div>
+          {audit.cpcv?.available && (
+            <div
+              className={`risk-gate risk-gate-${audit.cpcv.status}`}
+              style={{ marginTop: 10 }}
+              title="과거 기간을 여러 조각으로 나누어 퍼지·엠바고(경계 데이터 유출 차단) 조합 교차검증을 돌려 '우연히 과거에만 잘 맞은 전략일 확률(PBO)'을 계산합니다"
+            >
               <div className="risk-gate-top">
                 <span className="risk-gate-name">
-                  {ICON[g.status]} {g.title}
+                  {ICON[audit.cpcv.status]} 🧪 CPCV 조합 퍼지 과적합 검증 (PBO · {audit.cpcv.splits}조합)
                 </span>
-                <strong className="risk-gate-val">{g.value}</strong>
+                <strong className="risk-gate-val">
+                  과적합 위험 {audit.cpcv.pbo_pct != null ? `${audit.cpcv.pbo_pct.toFixed(1)}%` : '-'} · {audit.cpcv.label}
+                </strong>
               </div>
-              <p className="risk-gate-detail">{g.detail}</p>
+              <p className="risk-gate-detail">
+                {audit.cpcv.summary_ko}{' '}
+                <span className="muted">
+                  (OOS 플러스 {audit.cpcv.oos_positive_pct?.toFixed(0) ?? '-'}% · 평균 IS 샤프{' '}
+                  {audit.cpcv.mean_is_sharpe?.toFixed(2) ?? '-'} → OOS {audit.cpcv.mean_oos_sharpe?.toFixed(2) ?? '-'} · 퍼지{' '}
+                  {audit.cpcv.purge_bars}일/엠바고 {audit.cpcv.embargo_bars}일)
+                </span>
+              </p>
             </div>
-          ))}
-        </div>
+          )}
+        </>
       )}
     </div>
   )

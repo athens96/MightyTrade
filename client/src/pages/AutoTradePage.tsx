@@ -5,6 +5,7 @@ import { ApiError } from '../api/client'
 import { marketApi, type MarketRegime } from '../api/market'
 import { quantApi, type PortfolioModelMeta, type StrategyMeta, type TearSheet } from '../api/quant'
 import { priceFormatter } from '../components/chart/format'
+import CommitteePanel from '../components/ai/CommitteePanel'
 import BotForm from '../components/autotrade/BotForm'
 import OverviewPanel from '../components/autotrade/OverviewPanel'
 import { FeatureGuideBox, StrategyGuideBox } from '../components/GuideBox'
@@ -233,6 +234,7 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
   const [otp, setOtp] = useState('')
   const [targetMode, setTargetMode] = useState<BotMode>('semi')
   const [approveOtp, setApproveOtp] = useState('')
+  const [showAiCheck, setShowAiCheck] = useState(false)
   const [whSecret, setWhSecret] = useState('')
   const [whCopied, setWhCopied] = useState('')
   const [confirmLive, setConfirmLive] = useState(false)
@@ -259,6 +261,7 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
     setEvaluation(null)
     setError('')
     setConfirmLive(false)
+    setShowAiCheck(false)
     setWhSecret('')
     setWhCopied('')
     setLedgerTab(isRealMode(bot.mode) ? 'real' : 'virtual')
@@ -450,7 +453,7 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
           </>
         ) : (
           <>
-            {symLabel(bot, bot.symbol)} · <b>{meta?.name ?? bot.strategy}</b>{meta?.theory ? ` (${meta.theory})` : ''} ·{' '}
+            {symLabel(bot, bot.symbol)} · <b>{bot.custom_strategy_name ? `🧩 ${bot.custom_strategy_name}` : (meta?.name ?? bot.strategy)}</b>{meta?.theory ? ` (${meta.theory})` : bot.custom_strategy_name ? ' (노코드 커스텀 전략)' : ''} ·{' '}
             {Object.entries(bot.params).map(([k, v]) => `${k}=${v}`).join(', ')}
             {bot.risk && (bot.risk.stop_loss_pct || bot.risk.take_profit_pct || bot.risk.trailing_stop_pct) ? (
               <>
@@ -682,7 +685,32 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
             >
               오늘 건너뛰기
             </button>
+            {s.pending_approval.orders.length > 0 && (
+              <button
+                type="button"
+                className={showAiCheck ? 'active' : ''}
+                title="실거래 1클릭 승인 전, 4인 전문 분석가 + 강세/약세 찬반 토론으로 이 주문을 최종 점검합니다"
+                onClick={() => setShowAiCheck((v) => !v)}
+              >
+                {showAiCheck ? '🏛️ AI 점검 닫기' : '🏛️ AI 투자위원회 최종 점검'}
+              </button>
+            )}
           </div>
+          {showAiCheck && s.pending_approval.orders[0] && (
+            <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
+              <CommitteePanel
+                market={bot.market}
+                symbol={s.pending_approval.orders[0].symbol}
+                orderContext={{
+                  side: s.pending_approval.orders[0].side,
+                  qty: s.pending_approval.orders[0].qty,
+                  price: s.pending_approval.orders[0].level ?? s.pending_approval.orders[0].signal_price,
+                  reason: s.pending_approval.orders[0].text,
+                }}
+                autoRun
+              />
+            </div>
+          )}
         </div>
       )}
       {s.tripped && (

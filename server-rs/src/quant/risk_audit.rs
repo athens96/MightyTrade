@@ -526,6 +526,29 @@ pub fn audit_portfolio(
     finalize_audit(vec![g1, g2, g3, g4, g5, g6])
 }
 
+/// Attaches a CPCV / PBO overfitting diagnostics block onto a 6-Gate Risk Audit JSON object
+/// (preserving the 6 core gates intact for backwards compatibility while flagging severe PBO).
+pub fn attach_cpcv(audit: &mut Value, cpcv: Value) {
+    if let Some(obj) = audit.as_object_mut() {
+        let pbo_fail = cpcv.get("available").and_then(|v| v.as_bool()).unwrap_or(false)
+            && cpcv.get("status").and_then(|v| v.as_str()) == Some("fail");
+        if pbo_fail && obj.get("verdict").and_then(|v| v.as_str()) == Some("PASS") {
+            obj.insert("verdict".to_string(), json!("CAUTION"));
+            obj.insert(
+                "verdict_label".to_string(),
+                json!("주의 · CPCV 과적합 경보"),
+            );
+            if let Some(sum) = obj.get("summary").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                obj.insert(
+                    "summary".to_string(),
+                    json!(format!("{sum} (단, CPCV 교차검증 과적합 위험이 높아 추가 확인 권장)")),
+                );
+            }
+        }
+        obj.insert("cpcv".to_string(), cpcv);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

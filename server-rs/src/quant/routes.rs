@@ -1,5 +1,5 @@
-use axum::extract::{Query, State};
-use axum::routing::{get, post};
+use axum::extract::{Path, Query, State};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::future::join_all;
@@ -15,9 +15,12 @@ use crate::autotrade::analytics;
 use crate::errors::{ApiError, ApiResult};
 use crate::market::{self, models::{Candle, Interval, Market}};
 use crate::quant::arena;
+use crate::quant::cpcv;
+use crate::quant::custom_strategy::{self, CustomDslStrategy, CustomStrategyDef};
 use crate::quant::data::cost_defaults;
 use crate::quant::engine::{
-    buy_and_hold, run_backtest, run_backtest_with_execution, Bars, Costs, ExecutionModel, RiskRules,
+    buy_and_hold, run_backtest, run_backtest_for_arena, run_backtest_with_execution, Bars, Costs,
+    ExecutionModel, RiskRules,
 };
 use crate::quant::factor_lab;
 use crate::quant::market_timing;
@@ -28,7 +31,9 @@ use crate::quant::portfolio;
 use crate::quant::risk_audit;
 use crate::quant::screener;
 use crate::quant::screener_data;
-use crate::quant::strategies::{all_specs, get_spec, resolve_params, params_to_json, StrategySpec};
+use crate::quant::strategies::{
+    all_specs, get_spec, params_to_json, resolve_params, Strategy, StrategySpec,
+};
 use crate::quant::walkforward;
 use crate::state::AppState;
 
@@ -47,14 +52,25 @@ pub fn router() -> Router<AppState> {
         .route("/tearsheet", post(tearsheet_route))
         .route("/optimize", post(optimize_route))
         .route("/walkforward", post(walkforward_route))
+        .route("/cpcv", post(cpcv_route))
         .route("/montecarlo", post(montecarlo_route))
         .route("/portfolio/models", get(portfolio_models))
         .route("/portfolio/backtest", post(portfolio_backtest))
+        .route("/portfolio/allocate", post(portfolio_allocate))
         .route("/screener/presets", get(screener_presets))
         .route("/screener/run", post(screener_run))
         .route("/screener/rotation-backtest", post(screener_rotation_backtest))
         .route("/factors/catalog", get(factors_catalog))
         .route("/factors/validate", post(factors_validate))
+        .route(
+            "/custom-strategies",
+            get(custom_strategies_list).post(custom_strategies_create),
+        )
+        .route(
+            "/custom-strategies/{id}",
+            put(custom_strategies_update).delete(custom_strategies_delete),
+        )
+        .route("/custom-strategies/backtest", post(custom_strategies_backtest))
 }
 
 #[derive(Deserialize)]
@@ -440,12 +456,23 @@ async fn backtest(
         .and_then(|v| v.as_array())
         .map(|a| a.as_slice())
         .unwrap_or(&[]);
-    let audit = risk_audit::audit_backtest(
+    let mut audit = risk_audit::audit_backtest(
         result.get("metrics").unwrap_or(&Value::Null),
         result.get("benchmark").unwrap_or(&Value::Null),
         trades_slice,
         s.spec.timeframe,
     );
+    let eq_vals: Vec<f64> = result
+        .get("equity")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| p.get("equity").and_then(|x| x.as_f64()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let bt_cpcv = cpcv::evaluate_single_equity_cpcv(&eq_vals, 6, 2, 5, 5);
+    risk_audit::attach_cpcv(&mut audit, bt_cpcv);
 
     let mut out = context_fields(&s, &bars, start);
     out.insert("params".to_string(), strat.params_json());
@@ -581,8 +608,10 @@ async fn walkforward_route(
     let capital = s.capital;
     let costs = s.costs;
 
-    let wf = tokio::task::spawn_blocking(move || {
-        walkforward::walk_forward(
+    let wf_items = items.clone();
+    let wf_bars_c = bars.clone();
+    let (wf, cpcv_rep) = tokio::task::spawn_blocking(move || -> ApiResult<(Value, Value)> {
+        let wf_val = walkforward::walk_forward(
             &bars_c,
             spec,
             &items,
@@ -596,7 +625,9 @@ async fn walkforward_route(
             is_years,
             oos_months,
             &mode_c,
-        )
+        )?;
+        let cpcv_val = run_grid_cpcv(&wf_bars_c, spec, &wf_items, capital, costs, start, 6, 3, 5, 5);
+        Ok((wf_val, cpcv_val))
     })
     .await
     .map_err(|e| ApiError::internal("worker_error", e.to_string()))??;
@@ -609,6 +640,7 @@ async fn walkforward_route(
     out.insert("is_years".to_string(), json!(is_years));
     out.insert("oos_months".to_string(), json!(oos_months));
     out.insert("mode".to_string(), json!(mode));
+    out.insert("cpcv".to_string(), cpcv_rep);
     out.insert(
         "elapsed_sec".to_string(),
         json!((t0.elapsed().as_secs_f64() * 100.0).round() / 100.0),
@@ -829,7 +861,7 @@ async fn portfolio_backtest(
         .filter_map(|v| v.as_str().map(|s| warning_msg(s)))
         .collect();
 
-    let pf_audit = risk_audit::audit_portfolio(
+    let mut pf_audit = risk_audit::audit_portfolio(
         res.get("metrics").unwrap_or(&Value::Null),
         res.get("benchmark").unwrap_or(&Value::Null),
         res.get("rebalances")
@@ -841,6 +873,17 @@ async fn portfolio_backtest(
             .map(|a| a.as_slice())
             .unwrap_or(&[]),
     );
+    let pf_eq_vals: Vec<f64> = res
+        .get("equity")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| p.get("equity").and_then(|x| x.as_f64()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let pf_cpcv = cpcv::evaluate_single_equity_cpcv(&pf_eq_vals, 6, 2, 5, 5);
+    risk_audit::attach_cpcv(&mut pf_audit, pf_cpcv);
 
     let mut out = serde_json::Map::new();
     out.insert("market".to_string(), json!(market.as_str()));
@@ -1361,4 +1404,503 @@ async fn factors_validate(
     let uid = user["id"].as_str().unwrap_or("");
     let res = factor_lab::run_factor_validation(&state, uid, &body).await?;
     Ok(Json(res))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_grid_cpcv(
+    bars: &Bars,
+    spec: &'static StrategySpec,
+    items: &[ComboItem],
+    capital: f64,
+    costs: Costs,
+    start: usize,
+    n_groups: usize,
+    k_test: usize,
+    purge: usize,
+    embargo: usize,
+) -> Value {
+    use rayon::prelude::*;
+
+    // Cap trials to <= 64 evenly sampled valid combinations for fast sub-second PBO calculation
+    let valid_params: Vec<&Value> = items.iter().filter_map(|it| it.params.as_ref()).collect();
+    if valid_params.len() < 2 {
+        return cpcv::evaluate_multi_trial_cpcv(&[], n_groups, k_test, purge, embargo);
+    }
+    let step = (valid_params.len() / 64).max(1);
+    let sampled: Vec<&Value> = valid_params.into_iter().step_by(step).take(64).collect();
+    let bh = buy_and_hold(bars, start, bars.len(), capital, costs, true);
+    let bm = performance(&bars.time[start..], &bh);
+
+    let trial_returns: Vec<Vec<f64>> = sampled
+        .par_iter()
+        .filter_map(|p| {
+            let mut strat = (spec.build)(p).ok()?;
+            let out = run_backtest_for_arena(
+                bars,
+                strat.as_mut(),
+                capital,
+                costs,
+                start,
+                true,
+                RiskRules::default(),
+                None,
+                "off",
+                Some((&bh, &bm)),
+            )
+            .ok()?;
+            Some(cpcv::equity_to_returns(&out.equity))
+        })
+        .collect();
+
+    cpcv::evaluate_multi_trial_cpcv(&trial_returns, n_groups, k_test, purge, embargo)
+}
+
+async fn cpcv_route(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    body: Option<Json<Value>>,
+) -> ApiResult<Json<Value>> {
+    let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let uid = user["id"].as_str().unwrap_or("");
+    let s = parse_setup(&state, uid, &body).await?;
+    let (x, y, objective, min_trades, _base, items) = grid_inputs(&s, &body)?;
+    if items.len() > MAX_GRID {
+        return Err(ApiError::bad_request(
+            "range_too_large",
+            format!("조합이 {}개입니다. 최대 {MAX_GRID}개까지 가능합니다", items.len()),
+        ));
+    }
+    let n_groups = parse_num(&body, "n_groups", 6.0, 4.0, 8.0)? as usize;
+    let k_test = parse_num(&body, "k_test", (n_groups / 2).max(1) as f64, 1.0, (n_groups - 1) as f64)? as usize;
+    let purge = parse_num(&body, "purge_bars", 5.0, 0.0, 30.0)? as usize;
+    let embargo = parse_num(&body, "embargo_bars", 5.0, 0.0, 30.0)? as usize;
+
+    let t0 = Instant::now();
+    let (_, bars, start, warn) = load_bars(&state, uid, &s, optimize::max_warmup(&items)).await?;
+    let bars_c = bars.clone();
+    let spec = s.spec;
+    let capital = s.capital;
+    let costs = s.costs;
+
+    let cpcv_res = tokio::task::spawn_blocking(move || {
+        run_grid_cpcv(&bars_c, spec, &items, capital, costs, start, n_groups, k_test, purge, embargo)
+    })
+    .await
+    .map_err(|e| ApiError::internal("worker_error", e.to_string()))?;
+
+    let mut out = context_fields(&s, &bars, start);
+    out.insert("x".to_string(), x.to_json());
+    out.insert("y".to_string(), y.map(|ya| ya.to_json()).unwrap_or(Value::Null));
+    out.insert("objective".to_string(), json!(objective));
+    out.insert("min_trades".to_string(), json!(min_trades));
+    out.insert(
+        "elapsed_sec".to_string(),
+        json!((t0.elapsed().as_secs_f64() * 100.0).round() / 100.0),
+    );
+    out.insert(
+        "warnings".to_string(),
+        json!(warn.iter().map(|c| warning_msg(c)).collect::<Vec<_>>()),
+    );
+    out.insert("cpcv".to_string(), cpcv_res);
+    Ok(Json(Value::Object(out)))
+}
+
+async fn portfolio_allocate(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    body: Option<Json<Value>>,
+) -> ApiResult<Json<Value>> {
+    let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let uid = user["id"].as_str().unwrap_or("");
+    let market = Market::parse(body.get("market").and_then(|v| v.as_str()).unwrap_or("KR"))?;
+    let def = cost_defaults(&state, uid, market).await;
+    let capital = parse_num(
+        &body,
+        "capital",
+        def.get("capital").and_then(|v| v.as_f64()).unwrap_or(10_000_000.0),
+        1.0,
+        1e13,
+    )?;
+    let commission_pct = parse_num(
+        &body,
+        "commission_pct",
+        def.get("commission_pct").and_then(|v| v.as_f64()).unwrap_or(0.015),
+        0.0,
+        5.0,
+    )?;
+    let slippage_pct = parse_num(
+        &body,
+        "slippage_pct",
+        def.get("slippage_pct").and_then(|v| v.as_f64()).unwrap_or(0.05),
+        0.0,
+        5.0,
+    )?;
+
+    let raw_w = body
+        .get("weights")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| {
+            ApiError::bad_request("invalid_weights", "weights 객체(종목별 목표 비중)가 필요합니다")
+        })?;
+    let mut weights: HashMap<String, f64> = HashMap::new();
+    for (k, v) in raw_w {
+        let sym = k.trim().to_uppercase();
+        if let Some(w) = v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())) {
+            if w > 0.0 && w.is_finite() {
+                weights.insert(sym, w);
+            }
+        }
+    }
+    if weights.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_weights",
+            "0보다 큰 목표 비중 종목이 최소 1개 필요합니다",
+        ));
+    }
+
+    let mut prices: HashMap<String, f64> = HashMap::new();
+    if let Some(raw_p) = body.get("prices").and_then(|v| v.as_object()) {
+        for (k, v) in raw_p {
+            let sym = k.trim().to_uppercase();
+            if let Some(px) = v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())) {
+                if px > 0.0 && px.is_finite() {
+                    prices.insert(sym, px);
+                }
+            }
+        }
+    }
+    let mut names: HashMap<String, String> = HashMap::new();
+    if let Some(raw_n) = body.get("names").and_then(|v| v.as_object()) {
+        for (k, v) in raw_n {
+            if let Some(nm) = v.as_str() {
+                names.insert(k.trim().to_uppercase(), nm.to_string());
+            }
+        }
+    }
+
+    // Fetch live quotes for any symbol missing a supplied price
+    for sym in weights.keys() {
+        if !prices.contains_key(sym) {
+            if let Ok(q) = market::get_quote(&state, uid, market, sym).await {
+                if q.price > 0.0 {
+                    prices.insert(sym.clone(), q.price);
+                }
+                if !names.contains_key(sym) {
+                    if let Some(nm) = q.name.filter(|s| !s.is_empty()) {
+                        names.insert(sym.clone(), nm);
+                    }
+                }
+            }
+        }
+    }
+
+    let alloc = portfolio::discrete_allocation(
+        &weights,
+        &prices,
+        &names,
+        capital,
+        market.as_str(),
+        commission_pct,
+        slippage_pct,
+    );
+    Ok(Json(serde_json::to_value(alloc).unwrap_or_else(|_| json!({}))))
+}
+
+// =========================================================================
+// No-code Custom Strategy DSL CRUD & Backtest (MT-42)
+// =========================================================================
+
+async fn custom_strategies_list(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Json<Value> {
+    let uid = user["id"].as_str().unwrap_or("");
+    let items = custom_strategy::list_for_user(&state, uid);
+    let mut cat = custom_strategy::catalog_and_templates_json();
+    if let Some(obj) = cat.as_object_mut() {
+        obj.insert("items".to_string(), json!(items));
+    }
+    Json(cat)
+}
+
+async fn custom_strategies_create(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    body: Option<Json<Value>>,
+) -> ApiResult<Json<Value>> {
+    let uid = user["id"].as_str().unwrap_or("");
+    let raw = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let def_val = raw.get("definition").cloned().unwrap_or(raw);
+    let def: CustomStrategyDef = serde_json::from_value(def_val)
+        .map_err(|e| ApiError::bad_request("invalid_custom_strategy", format!("전략 JSON 형식이 올바르지 않습니다: {e}")))?;
+    let saved = custom_strategy::create_for_user(&state, uid, def)?;
+    Ok(Json(saved))
+}
+
+async fn custom_strategies_update(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    body: Option<Json<Value>>,
+) -> ApiResult<Json<Value>> {
+    let uid = user["id"].as_str().unwrap_or("");
+    let raw = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let def_val = raw.get("definition").cloned().unwrap_or(raw);
+    let def: CustomStrategyDef = serde_json::from_value(def_val)
+        .map_err(|e| ApiError::bad_request("invalid_custom_strategy", format!("전략 JSON 형식이 올바르지 않습니다: {e}")))?;
+    let saved = custom_strategy::update_for_user(&state, uid, &id, def)?;
+    Ok(Json(saved))
+}
+
+async fn custom_strategies_delete(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let uid = user["id"].as_str().unwrap_or("");
+    custom_strategy::delete_for_user(&state, uid, &id)?;
+    Ok(Json(json!({ "ok": true, "id": custom_strategy::strip_prefix(&id) })))
+}
+
+async fn custom_strategies_backtest(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    body: Option<Json<Value>>,
+) -> ApiResult<Json<Value>> {
+    let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let uid = user["id"].as_str().unwrap_or("");
+
+    let market = Market::parse(body.get("market").and_then(|v| v.as_str()).unwrap_or("KR"))?;
+    let symbol = body
+        .get("symbol")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_uppercase();
+    if !QUANT_SYMBOL_RE.is_match(&symbol) {
+        return Err(ApiError::code_only(400, "invalid_symbol"));
+    }
+    let period = body
+        .get("period")
+        .and_then(|v| v.as_str())
+        .unwrap_or("5y")
+        .to_string();
+    let Some(days_opt) = period_days(&period) else {
+        return Err(ApiError::code_only(400, "invalid_period"));
+    };
+
+    // Accept either inline draft `definition` OR saved `strategy_id`
+    let (def, strategy_label_id) = if let Some(def_val) = body.get("definition").filter(|v| v.is_object()) {
+        let def: CustomStrategyDef = serde_json::from_value(def_val.clone()).map_err(|e| {
+            ApiError::bad_request("invalid_custom_strategy", format!("전략 정의가 올바르지 않습니다: {e}"))
+        })?;
+        let sid = body
+            .get("strategy_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(custom_strategy::to_strategy_id)
+            .unwrap_or_else(|| "custom:draft".to_string());
+        (def, sid)
+    } else if let Some(raw_id) = body.get("strategy_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        let def = custom_strategy::get_def_for_user(&state, uid, raw_id)?;
+        (def, custom_strategy::to_strategy_id(raw_id))
+    } else {
+        return Err(ApiError::bad_request(
+            "invalid_custom_strategy",
+            "definition 또는 strategy_id가 필요합니다",
+        ));
+    };
+
+    let mut strat = CustomDslStrategy::new(def.clone())
+        .map_err(|e| ApiError::bad_request("invalid_custom_strategy", e))?;
+    let summary_ko = strat.definition().summary_ko();
+    let warmup = strat.warmup();
+
+    let risk = RiskRules::from_value(body.get("risk"))
+        .map_err(|e| ApiError::bad_request("invalid_risk", e))?;
+    let mt_cfg = market_timing::validate_market_timing(body.get("market_timing"), market.as_str())?;
+    let def_costs = if body.get("commission_pct").is_none() {
+        cost_defaults(&state, uid, market).await
+    } else {
+        json!({})
+    };
+    let capital = parse_num(
+        &body,
+        "capital",
+        def_costs.get("capital").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        1.0,
+        1e13,
+    )?;
+    let costs = Costs {
+        commission_pct: parse_num(
+            &body,
+            "commission_pct",
+            def_costs.get("commission_pct").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            0.0,
+            5.0,
+        )?,
+        tax_pct: parse_num(
+            &body,
+            "tax_pct",
+            def_costs.get("tax_pct").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            0.0,
+            5.0,
+        )?,
+        slippage_pct: parse_num(
+            &body,
+            "slippage_pct",
+            def_costs.get("slippage_pct").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            0.0,
+            5.0,
+        )?,
+    };
+    let execution = ExecutionModel::from_value(body.get("execution"), market.as_str())
+        .map_err(|e| ApiError::bad_request("invalid_execution", e))?;
+
+    let is_mock = market::provider_name(&state, market) != "toss";
+    let now = Utc::now().timestamp();
+    let start_ts = days_opt.map(|d| now - d * 86400).unwrap_or(0);
+    let fetch_from = days_opt
+        .map(|_| start_ts - ((warmup as f64 * 1.6 + 15.0) * 86400.0) as i64)
+        .unwrap_or(0);
+
+    let mut bars_opt: Option<Bars> = None;
+    let mut candles: Vec<Candle> = Vec::new();
+    if !is_mock {
+        let pub_map = screener_data::fetch_public_history_cached(
+            Some(&state.ohlcv_cache),
+            market.as_str(),
+            &[symbol.clone()],
+            &period,
+        )
+        .await;
+        if let Some(b) = pub_map.get(&symbol) {
+            candles = b.to_candles();
+            bars_opt = Some(b.clone());
+        }
+    }
+    let bars = match bars_opt {
+        Some(b) => b,
+        None => {
+            let cs =
+                market::get_history(&state, uid, market, &symbol, Interval::D1, fetch_from).await?;
+            let b = Bars::from_candles(&cs);
+            candles = cs;
+            b
+        }
+    };
+    let first = bars
+        .time
+        .iter()
+        .position(|&t| t >= start_ts)
+        .unwrap_or(bars.len());
+    let start = first.max(warmup);
+    if bars.len() < 2 || start >= bars.len() - 1 {
+        return Err(ApiError::bad_request(
+            "not_enough_data",
+            "백테스트에 필요한 데이터가 부족합니다",
+        ));
+    }
+    let warn = if start > first && days_opt.is_some() {
+        vec!["start_adjusted".to_string()]
+    } else {
+        vec![]
+    };
+
+    let mt_mode = mt_cfg["mode"].as_str().unwrap_or("off");
+    let regimes = if mt_mode != "off" {
+        let bench = mt_cfg["benchmark"].as_str().unwrap_or("069500");
+        let bench_bars =
+            market_timing::load_benchmark_bars(&state, uid, market.as_str(), bench, bars.time[0])
+                .await;
+        Some(market_timing::align_regimes_to_bars(
+            &bars,
+            &bench_bars,
+            mt_cfg["ma_short"].as_u64().unwrap_or(20) as usize,
+            mt_cfg["ma_long"].as_u64().unwrap_or(60) as usize,
+        ))
+    } else {
+        None
+    };
+
+    let mut result = run_backtest_with_execution(
+        &bars,
+        &mut strat,
+        capital,
+        costs,
+        start,
+        true,
+        risk.clone(),
+        regimes.as_deref(),
+        mt_mode,
+        &execution,
+    )
+    .map_err(|e| ApiError::bad_request("backtest_failed", e))?;
+
+    let mut codes: Vec<String> = result
+        .as_object_mut()
+        .and_then(|o| o.remove("warnings"))
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+        .collect();
+    codes.extend(warn);
+    let warnings: Vec<String> = codes.iter().map(|c| warning_msg(c)).collect();
+
+    let trades_slice = result
+        .get("trades")
+        .and_then(|v| v.as_array())
+        .map(|a| a.as_slice())
+        .unwrap_or(&[]);
+    let mut audit = risk_audit::audit_backtest(
+        result.get("metrics").unwrap_or(&Value::Null),
+        result.get("benchmark").unwrap_or(&Value::Null),
+        trades_slice,
+        "1d",
+    );
+    let eq_vals: Vec<f64> = result
+        .get("equity")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| p.get("equity").and_then(|x| x.as_f64()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let bt_cpcv = cpcv::evaluate_single_equity_cpcv(&eq_vals, 6, 2, 5, 5);
+    risk_audit::attach_cpcv(&mut audit, bt_cpcv);
+
+    let mut out = serde_json::Map::new();
+    out.insert("market".to_string(), json!(market.as_str()));
+    out.insert("symbol".to_string(), json!(symbol));
+    out.insert("strategy".to_string(), json!(strategy_label_id));
+    out.insert("custom_name".to_string(), json!(strat.definition().name));
+    out.insert("summary_ko".to_string(), json!(summary_ko));
+    out.insert("interval".to_string(), json!("1d"));
+    out.insert("costs".to_string(), json!(costs));
+    out.insert("capital".to_string(), json!(capital));
+    out.insert(
+        "currency".to_string(),
+        json!(if market == Market::KR { "KRW" } else { "USD" }),
+    );
+    out.insert(
+        "period".to_string(),
+        json!({ "start": bars.time[start], "end": bars.time[bars.len() - 1] }),
+    );
+    out.insert("params".to_string(), strat.params_json());
+    out.insert("risk".to_string(), risk.to_value());
+    out.insert("market_timing".to_string(), mt_cfg);
+    out.insert("live_slippage_applied".to_string(), json!(false));
+    out.insert("start_index".to_string(), json!(start));
+    out.insert("candles".to_string(), json!(candles));
+    out.insert("chart_indicators".to_string(), json!(strat.chart_indicators()));
+    out.insert("warnings".to_string(), json!(warnings));
+    out.insert("risk_audit".to_string(), audit);
+    if let Some(res_obj) = result.as_object() {
+        for (k, v) in res_obj {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(Json(Value::Object(out)))
 }

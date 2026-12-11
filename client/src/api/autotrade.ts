@@ -188,6 +188,7 @@ export interface Bot {
   market: Market
   symbol: string
   strategy?: string
+  custom_strategy_name?: string
   model?: string
   assets?: PortfolioAsset[]
   preset?: string

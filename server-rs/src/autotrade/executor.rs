@@ -9,6 +9,7 @@ use crate::account::toss_account::{account_client, HIGH_VALUE_KRW};
 use crate::autotrade::{bots, dca, exposure, multi_daytrade, protections, rebalance, rotation, scalp, webhook};
 use crate::errors::{ApiError, ApiResult};
 use crate::market::{self, extras::normalize, models::{Candle, Interval, Market}};
+use crate::quant::custom_strategy;
 use crate::quant::data::cost_defaults;
 use crate::quant::engine::{Bars, Context, Costs, Order, Position, RiskRules};
 use crate::quant::market_timing;
@@ -105,12 +106,16 @@ pub async fn load(
     today: &str,
 ) -> ApiResult<(Vec<Candle>, Bars, Option<Candle>, Box<dyn Strategy>)> {
     let sid = bot["strategy"].as_str().unwrap_or("");
-    let spec = get_spec(sid).ok_or_else(|| ApiError::code_only(400, "unknown_strategy"))?;
-    let empty_obj = json!({});
-    let strat = (spec.build)(bot.get("params").unwrap_or(&empty_obj))
-        .map_err(|e| ApiError::bad_request("invalid_params", e))?;
-    let market = Market::parse(bot["market"].as_str().unwrap_or("KR"))?;
     let uid = bot["user_id"].as_str().unwrap_or("");
+    let strat: Box<dyn Strategy> = if custom_strategy::is_custom_strategy_id(sid) {
+        custom_strategy::build_strategy_for_user(state, uid, sid)?
+    } else {
+        let spec = get_spec(sid).ok_or_else(|| ApiError::code_only(400, "unknown_strategy"))?;
+        let empty_obj = json!({});
+        (spec.build)(bot.get("params").unwrap_or(&empty_obj))
+            .map_err(|e| ApiError::bad_request("invalid_params", e))?
+    };
+    let market = Market::parse(bot["market"].as_str().unwrap_or("KR"))?;
     let sym = bot["symbol"].as_str().unwrap_or("");
     let start = load_start(bot, strat.warmup());
     let candles = market::get_history(state, uid, market, sym, Interval::D1, start).await?;

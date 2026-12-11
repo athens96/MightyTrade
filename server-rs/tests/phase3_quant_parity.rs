@@ -299,16 +299,18 @@ async fn quant_lab_all_endpoints_work_end_to_end() {
     assert_eq!(mc["runs"], 200);
     assert!(mc["final_return_pct"]["p50"].is_number());
 
-    // 7. Portfolio models (13 models incl. cov_max_sharpe) + backtest
+    // 7. Portfolio models (15 models incl. cov_max_sharpe, min_cvar, herc) + backtest
     let (st, pms) = c.req("GET", "/api/quant/portfolio/models", None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(pms["items"].as_array().unwrap().len(), 13);
+    assert_eq!(pms["items"].as_array().unwrap().len(), 15);
 
     for (model_id, buy_only) in [
         ("all_weather", false),
         ("all_weather", true),
         ("hrp", false),
         ("cov_max_sharpe", false),
+        ("min_cvar", false),
+        ("herc", false),
         ("vaa", false),
         ("baa", false),
         ("dual_momentum", false),

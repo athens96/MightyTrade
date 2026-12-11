@@ -5,6 +5,7 @@ import type { StreamState } from '../../hooks/useRealtime'
 import { formatTickTime } from '../../lib/marketRefresh'
 import { earningsDdayBadge, formatRatio, formatSignedPct, macroTone, safeHttpUrl } from '../../lib/researchHub'
 import { compact, priceFormatter } from '../chart/format'
+import CommitteePanel from '../ai/CommitteePanel'
 import OrderTicket from '../trading/OrderTicket'
 
 const STATE_LABEL: Record<StreamState, string> = {
@@ -283,7 +284,7 @@ interface Props {
 
 /** Right column: live orderbook + ticks, and investor flows (KR). */
 export default function SidePanel({ market, symbol, name, lastPrice, book, ticks, state, prevClose }: Props) {
-  const [tab, setTab] = useState<'book' | 'order' | 'flow' | 'research'>('book')
+  const [tab, setTab] = useState<'book' | 'order' | 'flow' | 'research' | 'committee'>('book')
   const [picked, setPicked] = useState<number | null>(null)
   useEffect(() => setPicked(null), [symbol])
   const pick = (p: number) => {
@@ -297,6 +298,7 @@ export default function SidePanel({ market, symbol, name, lastPrice, book, ticks
         <button className={tab === 'order' ? 'active' : ''} title="호가창을 보면서 안전하게 매수·매도 주문을 넣습니다" onClick={() => setTab('order')}>주문</button>
         <button className={tab === 'flow' ? 'active' : ''} title="최근 20일간 개인·외국인·기관이 얼마나 사고팔았는지 확인합니다 (국내 종목 전용)" onClick={() => setTab('flow')}>수급</button>
         <button className={tab === 'research' ? 'active' : ''} title="거시 시장 온도(VIX·환율·금리), 실적발표일, 재무 성장률, 종목 최신 뉴스를 한곳에서 봅니다" onClick={() => setTab('research')}>리서치</button>
+        <button className={tab === 'committee' ? 'active' : ''} title="기술적·재무·뉴스/거시·리스크 4인 분석가와 강세/약세 찬반 토론으로 1클릭 종목 진단을 받습니다" onClick={() => setTab('committee')}>🏛️ AI 위원회</button>
         <div className="spacer" />
         {tab === 'book' && <span className={`stream-state ${state}`}><i className="dot" aria-hidden />{STATE_LABEL[state]}</span>}
       </div>
@@ -314,6 +316,7 @@ export default function SidePanel({ market, symbol, name, lastPrice, book, ticks
       )}
       {tab === 'flow' && (market === 'KR' ? <Flow symbol={symbol} /> : <p className="muted small">투자자별 수급은 국내 종목만 제공됩니다.</p>)}
       {tab === 'research' && <Research market={market} symbol={symbol} />}
+      {tab === 'committee' && <CommitteePanel market={market} symbol={symbol} compact />}
     </aside>
   )
 }

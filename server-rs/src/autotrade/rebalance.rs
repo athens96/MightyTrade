@@ -392,14 +392,26 @@ pub async fn run_paper(state: &AppState, bot: &mut Value, today: &str) -> ApiRes
                 desired.insert(s.clone(), cur_q + add_q);
             }
         } else {
+            let names_map: HashMap<String, String> = syms
+                .iter()
+                .map(|s| (s.clone(), s.clone()))
+                .collect();
+            let disc = portfolio::discrete_allocation(
+                &d.target_weights_raw,
+                &d.open_prices,
+                &names_map,
+                val_open,
+                bot["market"].as_str().unwrap_or("KR"),
+                c.commission_pct,
+                c.slippage_pct,
+            );
             for s in &syms {
-                let w = d.target_weights_raw.get(s).copied().unwrap_or(0.0);
-                let px_buy = d.open_prices[s] * (1.0 + slip) * (1.0 + comm);
-                let q = if w > 0.0 && px_buy > 0.0 {
-                    (val_open * w / px_buy).floor() as i64
-                } else {
-                    0
-                };
+                let q = disc
+                    .items
+                    .iter()
+                    .find(|it| it.symbol == *s)
+                    .map(|it| it.shares)
+                    .unwrap_or(0);
                 desired.insert(s.clone(), q);
             }
         }
@@ -844,13 +856,26 @@ pub async fn run_live(state: &AppState, bot: &mut Value, today: &str) -> ApiResu
                 desired.insert(s.clone(), cur_q + add_q);
             }
         } else {
+            let names_map: HashMap<String, String> = syms
+                .iter()
+                .map(|s| (s.clone(), s.clone()))
+                .collect();
+            let disc = portfolio::discrete_allocation(
+                &d.target_weights_raw,
+                &prices,
+                &names_map,
+                target_cap,
+                &m_str,
+                0.0,
+                headroom * 100.0,
+            );
             for s in &syms {
-                let w = d.target_weights_raw.get(s).copied().unwrap_or(0.0);
-                let q = if w > 0.0 && prices[s] > 0.0 {
-                    (target_cap * w / (prices[s] * (1.0 + headroom))).floor() as i64
-                } else {
-                    0
-                };
+                let q = disc
+                    .items
+                    .iter()
+                    .find(|it| it.symbol == *s)
+                    .map(|it| it.shares)
+                    .unwrap_or(0);
                 desired.insert(s.clone(), q);
             }
         }

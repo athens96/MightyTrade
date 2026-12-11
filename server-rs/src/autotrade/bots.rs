@@ -12,7 +12,8 @@ use crate::errors::{ApiError, ApiResult};
 use crate::market::models::Market;
 use crate::quant::engine::RiskRules;
 use crate::quant::{market_timing, portfolio, screener};
-use crate::quant::strategies::get_spec;
+use crate::quant::custom_strategy;
+use crate::quant::strategies::{get_spec, Strategy};
 use crate::state::AppState;
 use crate::storage::find_where;
 use crate::users::repository::now_iso;
@@ -125,7 +126,12 @@ fn take_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
-pub fn validate(state: &AppState, body: &Value, existing: Option<&Value>) -> ApiResult<Value> {
+pub fn validate(
+    state: &AppState,
+    uid: &str,
+    body: &Value,
+    existing: Option<&Value>,
+) -> ApiResult<Value> {
     let mut merged = existing
         .and_then(|v| v.as_object())
         .cloned()
@@ -982,16 +988,46 @@ pub fn validate(state: &AppState, body: &Value, existing: Option<&Value>) -> Api
         return Err(ApiError::code_only(400, "invalid_symbol"));
     }
     let sid = src.get("strategy").and_then(|v| v.as_str()).unwrap_or("");
-    let spec = get_spec(sid).ok_or_else(|| ApiError::code_only(400, "unknown_strategy"))?;
-    let empty_obj = json!({});
-    let strat = (spec.build)(src.get("params").filter(|v| v.is_object()).unwrap_or(&empty_obj))
-        .map_err(|e| ApiError::bad_request("invalid_params", e))?;
-    let params = strat.params_json();
     let risk = RiskRules::from_value(src.get("risk"))
         .map_err(|e| ApiError::bad_request("invalid_risk", e))?
         .to_value();
     let guard = protections::validate_guard(src.get("guard"))?;
     let mt_cfg = market_timing::validate_market_timing(src.get("market_timing"), m)?;
+
+    if custom_strategy::is_custom_strategy_id(sid) {
+        let def = custom_strategy::get_def_for_user(state, uid, sid)?;
+        let strat = custom_strategy::CustomDslStrategy::new(def.clone())
+            .map_err(|e| ApiError::bad_request("invalid_custom_strategy", e))?;
+        let default_name = format!("{} · {symbol}", def.name);
+        let name = take_chars(
+            src.get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&default_name),
+            60,
+        );
+        return Ok(json!({
+            "kind": "single",
+            "category": "swing",
+            "timeframe": "1d",
+            "name": name,
+            "market": m,
+            "symbol": symbol,
+            "strategy": custom_strategy::to_strategy_id(sid),
+            "custom_strategy_name": def.name,
+            "params": strat.params_json(),
+            "risk": risk,
+            "guard": guard,
+            "market_timing": mt_cfg,
+            "capital": capital,
+        }));
+    }
+
+    let spec = get_spec(sid).ok_or_else(|| ApiError::code_only(400, "unknown_strategy"))?;
+    let empty_obj = json!({});
+    let strat = (spec.build)(src.get("params").filter(|v| v.is_object()).unwrap_or(&empty_obj))
+        .map_err(|e| ApiError::bad_request("invalid_params", e))?;
+    let params = strat.params_json();
     let default_name = format!("{} · {symbol}", spec.name);
     let name = take_chars(
         src.get("name")
@@ -1023,7 +1059,7 @@ pub fn create(state: &AppState, uid: &str, body: &Value) -> ApiResult<Value> {
             format!("봇은 최대 {MAX_BOTS}개까지 만들 수 있습니다"),
         ));
     }
-    let mut fields = validate(state, body, None)?;
+    let mut fields = validate(state, uid, body, None)?;
     let bot_id = Uuid::new_v4().simple().to_string()[..12].to_string();
     let cap = fields["capital"].as_f64().unwrap_or(0.0);
     let kind = fields["kind"].as_str().unwrap_or("single").to_string();
@@ -1645,6 +1681,7 @@ mod tests {
         });
         let updated = validate(
             &state,
+            "test-user",
             &json!({
                 "custom_symbols": "NVDA, PLTR, AMD, NVDA"
             }),

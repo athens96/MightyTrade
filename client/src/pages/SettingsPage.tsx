@@ -10,6 +10,7 @@ import {
 } from '../api/broker'
 import { useAuth } from '../auth/AuthContext'
 import { FeatureGuideBox } from '../components/GuideBox'
+import AiCommitteeKeyPanel from '../components/settings/AiCommitteeKeyPanel'
 import KiwoomGuideModal from '../components/settings/KiwoomGuideModal'
 import McpDeskPanel from '../components/settings/McpDeskPanel'
 import NotificationGuideModal from '../components/settings/NotificationGuideModal'
@@ -1161,6 +1162,8 @@ export default function SettingsPage() {
         </form>
         {nMsg && <p className={nMsg.ok ? 'ok' : 'error'}>{nMsg.text}</p>}
       </section>
+
+      <AiCommitteeKeyPanel />
 
       <McpDeskPanel />
 

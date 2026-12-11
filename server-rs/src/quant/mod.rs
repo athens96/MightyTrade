@@ -1,4 +1,6 @@
 pub mod arena;
+pub mod cpcv;
+pub mod custom_strategy;
 pub mod data;
 pub mod engine;
 pub mod factor_lab;

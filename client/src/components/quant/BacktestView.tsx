@@ -16,7 +16,15 @@ import TradesTable from './TradesTable'
 
 export const day = (t: number | null) => (t ? new Date(t * 1000).toISOString().slice(0, 10) : '-')
 
-export default function BacktestView({ result, title }: { result: BacktestResult; title: string }) {
+export default function BacktestView({
+  result,
+  title,
+  onCreateBot,
+}: {
+  result: BacktestResult
+  title: string
+  onCreateBot?: () => void
+}) {
   const isMobile = useMediaQuery(MOBILE)
   const money = priceFormatter(result.market)
   const markers = useMemo<ChartMarker[]>(() => {
@@ -31,6 +39,10 @@ export default function BacktestView({ result, title }: { result: BacktestResult
   const indicators = useMemo(() => sanitize(result.chart_indicators), [result])
   const navigate = useNavigate()
   const makeBot = () => {
+    if (onCreateBot) {
+      onCreateBot()
+      return
+    }
     sessionStorage.setItem(
       PREFILL_KEY,
       JSON.stringify({
