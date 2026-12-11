@@ -261,12 +261,11 @@ async fn handle_approve(state: &AppState, user: &Value, uid: &str, args: &[Strin
     }
 }
 
-pub async fn handle_webhook(
+pub fn verify_webhook_access(
     state: &AppState,
     user_id: &str,
     secret_header: Option<&str>,
-    update: &Value,
-) -> ApiResult<Value> {
+) -> ApiResult<(Value, credentials::NotificationConfig)> {
     let invalid_secret = || {
         ApiError::unauthorized(
             "invalid_telegram_secret",
@@ -290,6 +289,16 @@ pub async fn handle_webhook(
             "승인되지 않았거나 정지된 계정은 원격 제어를 사용할 수 없습니다",
         ));
     }
+    Ok((user, cfg))
+}
+
+pub async fn handle_webhook(
+    state: &AppState,
+    user_id: &str,
+    secret_header: Option<&str>,
+    update: &Value,
+) -> ApiResult<Value> {
+    let (user, cfg) = verify_webhook_access(state, user_id, secret_header)?;
 
     let Some((chat_id, text)) = extract_chat_and_text(update) else {
         return Ok(json!({ "ok": true, "ignored": "no_text_message" }));

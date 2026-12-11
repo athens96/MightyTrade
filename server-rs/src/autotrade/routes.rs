@@ -1,6 +1,7 @@
 //! Auto-trading API: bots, paper/semi/live mode, kill switch, analytics, webhook receiver.
 
-use axum::extract::{Path, Query, State};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -20,7 +21,15 @@ use crate::state::AppState;
 use crate::trading::orders as trading;
 use crate::users::{credentials, repository as users};
 
+/// Tight body size cap (64 KiB) for unauthenticated inbound webhook endpoints (`MT-54`).
+const WEBHOOK_MAX_BODY_BYTES: usize = 64 * 1024;
+
 pub fn router() -> Router<AppState> {
+    let webhook_routes = Router::new()
+        .route("/webhook/{bot_id}", post(inbound_webhook))
+        .route("/telegram/webhook/{user_id}", post(inbound_telegram_webhook))
+        .layer(DefaultBodyLimit::max(WEBHOOK_MAX_BODY_BYTES));
+
     Router::new()
         .route("/status", get(status))
         .route("/halt", post(halt))
@@ -42,8 +51,7 @@ pub fn router() -> Router<AppState> {
         .route("/bots/{bot_id}/run", post(run_bot_now))
         .route("/bots/{bot_id}/webhook-secret", post(manage_webhook_secret))
         .route("/bots/{bot_id}/reset", post(reset_bot))
-        .route("/webhook/{bot_id}", post(inbound_webhook))
-        .route("/telegram/webhook/{user_id}", post(inbound_telegram_webhook))
+        .merge(webhook_routes)
 }
 
 fn fresh_user(state: &AppState, fallback: &Value) -> Value {
@@ -654,9 +662,8 @@ async fn inbound_webhook(
     State(state): State<AppState>,
     Path(bot_id): Path<String>,
     headers: HeaderMap,
-    body: Option<Json<Value>>,
+    body: Bytes,
 ) -> ApiResult<Json<Value>> {
-    let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
     let hdr_secret = headers
         .get("X-Webhook-Secret")
         .and_then(|v| v.to_str().ok());
@@ -669,7 +676,7 @@ async fn inbound_webhook(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "127.0.0.1".to_string());
     Ok(Json(
-        webhook::receive_webhook(&state, &bot_id, &body, hdr_secret, &ip).await?,
+        webhook::receive_webhook_bytes(&state, &bot_id, &body, hdr_secret, &ip).await?,
     ))
 }
 
@@ -706,12 +713,20 @@ async fn inbound_telegram_webhook(
     State(state): State<AppState>,
     Path(user_id): Path<String>,
     headers: HeaderMap,
-    body: Option<Json<Value>>,
+    body: Bytes,
 ) -> ApiResult<Json<Value>> {
     let secret = headers
         .get("x-telegram-bot-api-secret-token")
         .and_then(|v| v.to_str().ok());
-    let payload = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    // Authenticate secret & user approval BEFORE parsing untrusted JSON (`MT-54`).
+    telegram::verify_webhook_access(&state, &user_id, secret)?;
+    let payload: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body).map_err(|_| {
+            ApiError::bad_request("invalid_json", "올바른 JSON 형식의 텔레그램 요청이 아닙니다")
+        })?
+    };
     let res = telegram::handle_webhook(&state, &user_id, secret, &payload).await?;
     Ok(Json(res))
 }

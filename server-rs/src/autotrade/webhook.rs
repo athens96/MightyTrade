@@ -225,6 +225,37 @@ pub async fn preview(state: &AppState, bot: &Value, today: &str) -> ApiResult<Va
     }))
 }
 
+/// Pre-validates rate limit, bot existence, and (when present) `X-Webhook-Secret` header
+/// BEFORE parsing untrusted JSON bytes on the unauthenticated webhook endpoint (`MT-54`).
+pub async fn receive_webhook_bytes(
+    state: &AppState,
+    bot_id: &str,
+    raw_body: &[u8],
+    header_secret: Option<&str>,
+    remote_ip: &str,
+) -> ApiResult<Value> {
+    check_rate_limit(bot_id, remote_ip)?;
+    let bot = state
+        .store
+        .get(bots::BOTS, bot_id)
+        .filter(|b| bots::bot_kind(b) == "webhook")
+        .ok_or_else(|| ApiError::not_found("bot_not_found", "웹훅 봇을 찾을 수 없습니다"))?;
+
+    if let Some(hdr) = header_secret.filter(|s| !s.trim().is_empty()) {
+        verify_secret(state, &bot, hdr)?;
+    }
+
+    let body: Value = if raw_body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(raw_body).map_err(|_| {
+            ApiError::bad_request("invalid_json", "올바른 JSON 형식의 웹훅 본문이 아닙니다")
+        })?
+    };
+
+    receive_webhook_loaded(state, bot_id, bot, &body, header_secret).await
+}
+
 pub async fn receive_webhook(
     state: &AppState,
     bot_id: &str,
@@ -233,12 +264,21 @@ pub async fn receive_webhook(
     remote_ip: &str,
 ) -> ApiResult<Value> {
     check_rate_limit(bot_id, remote_ip)?;
-    let mut bot = state
+    let bot = state
         .store
         .get(bots::BOTS, bot_id)
         .filter(|b| bots::bot_kind(b) == "webhook")
         .ok_or_else(|| ApiError::not_found("bot_not_found", "웹훅 봇을 찾을 수 없습니다"))?;
+    receive_webhook_loaded(state, bot_id, bot, body, header_secret).await
+}
 
+async fn receive_webhook_loaded(
+    state: &AppState,
+    bot_id: &str,
+    mut bot: Value,
+    body: &Value,
+    header_secret: Option<&str>,
+) -> ApiResult<Value> {
     let provided_secret = header_secret
         .filter(|s| !s.is_empty())
         .or_else(|| body.get("secret").and_then(|v| v.as_str()))

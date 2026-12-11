@@ -2,6 +2,16 @@
 
 이 프로젝트의 주요 변경 사항은 [Semantic Versioning](https://semver.org/lang/ko/) 규칙에 따라 기록됩니다.
 
+## [0.8.2] - 2026-12-11
+
+### Security
+- **긴급 `serde_json` 보안 업그레이드 및 무인증 웹훅 방어 강화 (`MT-54`)**:
+  - **의존성 패치 (`server-rs/Cargo.toml`, `server-rs/Cargo.lock`)**: `serde_json`을 `1.0.154` → **`1.0.157`** 이상으로 업그레이드해 **`RUSTSEC-2026-0650`**(`$serde_json::private::RawValue` 재귀 한도 우회 스택 오버플로 DoS), **`RUSTSEC-2026-0649`**, **`RUSTSEC-2026-0659`** 취약점을 해결하고 `Cargo.toml` 최소 버전을 `1.0.157`로 고정.
+  - **무인증 웹훅 심층 방어 (`autotrade/routes.rs`, `autotrade/telegram.rs`, `autotrade/webhook.rs`)**:
+    - 외부 공개 웹훅 엔드포인트(`POST /api/autotrade/webhook/{bot_id}`, `POST /api/autotrade/telegram/webhook/{user_id}`)에 **64 KiB 요청 본문 크기 상한(`DefaultBodyLimit`)** 적용 (초과 시 즉시 `413 Payload Too Large` 차단).
+    - 텔레그램 웹훅은 JSON 파싱 전에 `X-Telegram-Bot-Api-Secret-Token` 및 사용자 승인 상태를 선검증하고, 외부 신호 웹훅도 JSON 파싱 전에 속도 제한·봇 존재 여부·헤더 비밀 토큰을 선검증하도록 강화.
+  - **회귀 테스트 (`tests/security_hardening_review.rs`)**: 256단계 중첩 `$serde_json::private::RawValue` 페이로드 차단, 무인증 선검증, 64 KiB 초과 본문 `413` 거부 검증 추가.
+
 ## [0.8.1] - 2026-12-11
 
 ### Added

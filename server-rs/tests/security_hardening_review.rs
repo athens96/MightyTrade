@@ -472,3 +472,93 @@ async fn research_url_sanitizer_and_tearsheet_dos_limit_enforce_safety() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(err["error"], "too_many_points");
 }
+
+#[tokio::test]
+async fn serde_json_rawvalue_recursion_dos_and_webhook_body_limits_are_blocked() {
+    // 1. RUSTSEC-2026-0650 regression: deeply nested `$serde_json::private::RawValue` must fail
+    // cleanly at the recursion limit instead of overflowing the stack.
+    let depth = 256;
+    let mut crafted = String::new();
+    for _ in 0..depth {
+        crafted.push_str("{\"$serde_json::private::RawValue\":");
+    }
+    crafted.push('1');
+    for _ in 0..depth {
+        crafted.push('}');
+    }
+    let parsed: Result<Value, _> = serde_json::from_str(&crafted);
+    assert!(
+        parsed.is_err(),
+        "serde_json >= 1.0.157 must reject deeply nested RawValue recursion cleanly"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::test_default(dir.path().to_path_buf());
+    let mut state = AppState::new(cfg).unwrap();
+    state.google_verifier = Arc::new(StaticGoogle);
+    let state_ref = state.clone();
+    let app = build_router(state);
+    let mut c = Client::new(app.clone());
+    let (uid, _) = c.login_admin().await;
+
+    let bot = bots::create(
+        &state_ref,
+        &uid,
+        &json!({
+            "kind": "webhook",
+            "name": "웹훅보안테스트",
+            "market": "KR",
+            "symbol": "005930",
+            "capital": 1_000_000
+        }),
+    )
+    .unwrap();
+    let bot_id = bot["id"].as_str().unwrap().to_string();
+
+    // 2. Unauthenticated Telegram webhook rejects bad secret BEFORE parsing malformed/nested JSON
+    let tg_req = Request::builder()
+        .method("POST")
+        .uri(format!("/api/autotrade/telegram/webhook/{uid}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-telegram-bot-api-secret-token", "wrong-secret")
+        .body(Body::from(crafted.clone()))
+        .unwrap();
+    let tg_resp = app.clone().oneshot(tg_req).await.unwrap();
+    assert_eq!(tg_resp.status(), StatusCode::UNAUTHORIZED);
+    let tg_bytes = tg_resp.into_body().collect().await.unwrap().to_bytes();
+    let tg_json: Value = serde_json::from_slice(&tg_bytes).unwrap();
+    assert_eq!(tg_json["error"], "invalid_telegram_secret");
+
+    // 3. Unauthenticated TradingView webhook rejects deeply nested JSON cleanly (400 invalid_json)
+    let wh_req = Request::builder()
+        .method("POST")
+        .uri(format!("/api/autotrade/webhook/{bot_id}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(crafted))
+        .unwrap();
+    let wh_resp = app.clone().oneshot(wh_req).await.unwrap();
+    assert_eq!(wh_resp.status(), StatusCode::BAD_REQUEST);
+    let wh_bytes = wh_resp.into_body().collect().await.unwrap().to_bytes();
+    let wh_json: Value = serde_json::from_slice(&wh_bytes).unwrap();
+    assert_eq!(wh_json["error"], "invalid_json");
+
+    // 4. Both unauthenticated webhook endpoints enforce tight 64 KiB body limit (413 Payload Too Large)
+    let huge_body = format!("{{\"pad\":\"{}\"}}", "A".repeat(70 * 1024));
+    for uri in [
+        format!("/api/autotrade/webhook/{bot_id}"),
+        format!("/api/autotrade/telegram/webhook/{uid}"),
+    ] {
+        let req = Request::builder()
+            .method("POST")
+            .uri(&uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(huge_body.clone()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "expected 413 Payload Too Large on oversized webhook body for {uri}"
+        );
+    }
+}

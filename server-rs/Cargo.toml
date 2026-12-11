@@ -1,6 +1,6 @@
 [package]
 name = "mighty-trade-server"
-version = "0.8.1"
+version = "0.8.2"
 edition = "2021"
 description = "MightyTrade async Rust backend server (Axum + Tokio + SQLite)"
 
@@ -12,7 +12,7 @@ futures-util = "0.3"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["trace"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "charset", "http2", "cookies"] }
 encoding_rs = "0.8"
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
