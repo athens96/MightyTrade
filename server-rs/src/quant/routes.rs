@@ -11,11 +11,15 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use crate::auth::extractors::AuthUser;
+use crate::autotrade::analytics;
 use crate::errors::{ApiError, ApiResult};
 use crate::market::{self, models::{Candle, Interval, Market}};
 use crate::quant::arena;
 use crate::quant::data::cost_defaults;
-use crate::quant::engine::{buy_and_hold, run_backtest, Bars, Costs, RiskRules};
+use crate::quant::engine::{
+    buy_and_hold, run_backtest, run_backtest_with_execution, Bars, Costs, ExecutionModel, RiskRules,
+};
+use crate::quant::factor_lab;
 use crate::quant::market_timing;
 use crate::quant::metrics::{build_tearsheet, performance};
 use crate::quant::montecarlo;
@@ -49,6 +53,8 @@ pub fn router() -> Router<AppState> {
         .route("/screener/presets", get(screener_presets))
         .route("/screener/run", post(screener_run))
         .route("/screener/rotation-backtest", post(screener_rotation_backtest))
+        .route("/factors/catalog", get(factors_catalog))
+        .route("/factors/validate", post(factors_validate))
 }
 
 #[derive(Deserialize)]
@@ -106,6 +112,8 @@ struct Setup {
     costs: Costs,
     risk: RiskRules,
     market_timing: Value,
+    execution: ExecutionModel,
+    live_slippage_applied: bool,
 }
 
 async fn parse_setup(state: &AppState, uid: &str, body: &Value) -> ApiResult<Setup> {
@@ -145,6 +153,27 @@ async fn parse_setup(state: &AppState, uid: &str, body: &Value) -> ApiResult<Set
         1.0,
         1e13,
     )?;
+    let mut slippage_pct = parse_num(
+        body,
+        "slippage_pct",
+        def.get("slippage_pct").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        0.0,
+        5.0,
+    )?;
+    let use_live_slippage = body
+        .get("use_live_slippage")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut live_slippage_applied = false;
+    if use_live_slippage {
+        let cal = analytics::live_slippage_calibration(state, uid, market.as_str());
+        if cal.get("has_live_data").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if let Some(rec) = cal.get("recommended_slippage_pct").and_then(|v| v.as_f64()) {
+                slippage_pct = rec.clamp(0.0, 5.0);
+                live_slippage_applied = true;
+            }
+        }
+    }
     let costs = Costs {
         commission_pct: parse_num(
             body,
@@ -160,14 +189,10 @@ async fn parse_setup(state: &AppState, uid: &str, body: &Value) -> ApiResult<Set
             0.0,
             5.0,
         )?,
-        slippage_pct: parse_num(
-            body,
-            "slippage_pct",
-            def.get("slippage_pct").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            0.0,
-            5.0,
-        )?,
+        slippage_pct,
     };
+    let execution = ExecutionModel::from_value(body.get("execution"), market.as_str())
+        .map_err(|e| ApiError::bad_request("invalid_execution", e))?;
 
     Ok(Setup {
         market,
@@ -179,6 +204,8 @@ async fn parse_setup(state: &AppState, uid: &str, body: &Value) -> ApiResult<Set
         costs,
         risk,
         market_timing: mt_cfg,
+        execution,
+        live_slippage_applied,
     })
 }
 
@@ -383,7 +410,7 @@ async fn backtest(
         None
     };
 
-    let mut result = run_backtest(
+    let mut result = run_backtest_with_execution(
         &bars,
         strat.as_mut(),
         s.capital,
@@ -393,6 +420,7 @@ async fn backtest(
         s.risk.clone(),
         regimes.as_deref(),
         mt_mode,
+        &s.execution,
     )
     .map_err(|e| ApiError::bad_request("backtest_failed", e))?;
 
@@ -423,6 +451,7 @@ async fn backtest(
     out.insert("params".to_string(), strat.params_json());
     out.insert("risk".to_string(), s.risk.to_value());
     out.insert("market_timing".to_string(), s.market_timing.clone());
+    out.insert("live_slippage_applied".to_string(), json!(s.live_slippage_applied));
     out.insert("start_index".to_string(), json!(start));
     out.insert("candles".to_string(), json!(candles));
     out.insert("chart_indicators".to_string(), json!(strat.chart_indicators()));
@@ -1317,4 +1346,19 @@ async fn arena_route(
         }
     }
     Ok(Json(Value::Object(out)))
+}
+
+async fn factors_catalog(AuthUser(_): AuthUser) -> Json<Value> {
+    Json(factor_lab::catalog_json())
+}
+
+async fn factors_validate(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    body: Option<Json<Value>>,
+) -> ApiResult<Json<Value>> {
+    let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let uid = user["id"].as_str().unwrap_or("");
+    let res = factor_lab::run_factor_validation(&state, uid, &body).await?;
+    Ok(Json(res))
 }

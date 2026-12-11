@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::account::toss_account::account_client;
 use crate::autotrade::extractors::{self, ExtractRequest, ExtractedStock};
-use crate::autotrade::{bots, executor, protections};
+use crate::autotrade::{bots, executor, exposure, protections};
 use crate::errors::{ApiError, ApiResult};
 use crate::market::{self, extras::normalize, models::{Interval, Market}};
 use crate::quant::engine::{Bars, Context, Costs, Position, RiskRules};
@@ -1715,11 +1715,12 @@ pub async fn run_step(
                 if mode == "paper" {
                     let cash = bot["state"]["paper"]["cash"].as_f64().unwrap_or(0.0);
                     let denom = ev.price * (1.0 + c.slippage_pct / 100.0) * (1.0 + c.commission_pct / 100.0);
-                    let qty = if denom > 0.0 {
+                    let raw_qty = if denom > 0.0 {
                         (cash.min(slot_budget) / denom).floor() as i64
                     } else {
                         0
                     };
+                    let qty = exposure::cap_buy_qty_and_log(state, bot, &ev.symbol, raw_qty, denom).await;
                     if qty <= 0 {
                         continue;
                     }
@@ -1764,11 +1765,13 @@ pub async fn run_step(
                     let avail = bp.get("cashBuyingPower").and_then(|v| v.as_f64()).unwrap_or(0.0);
                     let headroom = ((c.slippage_pct + c.commission_pct) / 100.0).max(LIVE_BUY_HEADROOM);
                     let order_budget = avail.min(slot_budget).min(rem_live_cap);
-                    let qty = if order_budget > 0.0 {
-                        (order_budget / (ev.price * (1.0 + headroom))).floor() as i64
+                    let unit_cost = ev.price * (1.0 + headroom);
+                    let raw_qty = if order_budget > 0.0 && unit_cost > 0.0 {
+                        (order_budget / unit_cost).floor() as i64
                     } else {
                         0
                     };
+                    let qty = exposure::cap_buy_qty_and_log(state, bot, &ev.symbol, raw_qty, unit_cost).await;
                     if qty <= 0 {
                         continue;
                     }

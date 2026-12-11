@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
 use crate::account::toss_account::account_client;
-use crate::autotrade::{bots, executor, extractors, protections};
+use crate::autotrade::{bots, executor, exposure, extractors, protections};
 use crate::errors::ApiResult;
 use crate::integrations::kiwoom::{parse_kiwoom_abs, parse_kiwoom_signed, strip_kr_prefix};
 use crate::market::{self, extras::normalize, models::{Interval, Market}};
@@ -854,11 +854,12 @@ pub async fn run_intraday(
                 if mode == "paper" {
                     let cash = bot["state"]["paper"]["cash"].as_f64().unwrap_or(0.0);
                     let denom = cand.price * (1.0 + c.slippage_pct / 100.0) * (1.0 + c.commission_pct / 100.0);
-                    let qty = if denom > 0.0 {
+                    let raw_qty = if denom > 0.0 {
                         (cash.min(slot_budget) / denom).floor() as i64
                     } else {
                         0
                     };
+                    let qty = exposure::cap_buy_qty_and_log(state, bot, &cand.symbol, raw_qty, denom).await;
                     if qty <= 0 {
                         continue;
                     }
@@ -898,11 +899,13 @@ pub async fn run_intraday(
                     let avail = bp.get("cashBuyingPower").and_then(|v| v.as_f64()).unwrap_or(0.0);
                     let headroom = ((c.slippage_pct + c.commission_pct) / 100.0).max(LIVE_BUY_HEADROOM);
                     let order_budget = avail.min(slot_budget).min(rem_live_cap);
-                    let qty = if cand.price > 0.0 && order_budget > 0.0 {
-                        (order_budget / (cand.price * (1.0 + headroom))).floor() as i64
+                    let unit_cost = cand.price * (1.0 + headroom);
+                    let raw_qty = if cand.price > 0.0 && order_budget > 0.0 {
+                        (order_budget / unit_cost).floor() as i64
                     } else {
                         0
                     };
+                    let qty = exposure::cap_buy_qty_and_log(state, bot, &cand.symbol, raw_qty, unit_cost).await;
                     if qty <= 0 {
                         continue;
                     }

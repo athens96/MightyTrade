@@ -16,6 +16,7 @@ import {
   splitByFunding,
   type FundingFilter,
 } from '../../lib/botFunding'
+import ExposureGuardPanel from './ExposureGuardPanel'
 
 const CAT_LABEL: Record<BotCategory, string> = {
   swing: '스윙',
@@ -394,7 +395,7 @@ export default function OverviewPanel({
 }: Props) {
   const isMobile = useMediaQuery(MOBILE)
   const [open, setOpen] = useState(() => typeof window === 'undefined' || !window.matchMedia(MOBILE).matches)
-  const [tab, setTab] = useState<'summary' | 'scorecard' | 'schedule'>('summary')
+  const [tab, setTab] = useState<'summary' | 'scorecard' | 'schedule' | 'exposure'>('summary')
   const [chartMetric, setChartMetric] = useState<ChartMetric>('return')
 
   const { paper, live, execution, duplicate_symbols: dupes } = overview
@@ -560,6 +561,14 @@ export default function OverviewPanel({
             >
               실행 스케줄
             </button>
+            <button
+              type="button"
+              className={tab === 'exposure' ? 'active' : ''}
+              title="여러 봇의 종목·섹터·총 투자금 합산 노출 현황을 보고 계좌 전체 상한 가드를 설정합니다"
+              onClick={() => setTab('exposure')}
+            >
+              🛡️ 노출 가드{overview.exposure_guard?.config.enabled ? ' (ON)' : ''}
+            </button>
           </div>
         )}
         <button
@@ -603,6 +612,13 @@ export default function OverviewPanel({
             onClick={() => setTab('schedule')}
           >
             실행 스케줄
+          </button>
+          <button
+            type="button"
+            className={tab === 'exposure' ? 'active' : ''}
+            onClick={() => setTab('exposure')}
+          >
+            🛡️ 노출 가드{overview.exposure_guard?.config.enabled ? ' (ON)' : ''}
           </button>
         </div>
       )}
@@ -934,6 +950,13 @@ export default function OverviewPanel({
                 </div>
               )}
             </div>
+          )}
+          {tab === 'exposure' && (
+            <ExposureGuardPanel
+              initial={overview.exposure_guard}
+              showReal={showReal}
+              showVirtual={showVirtual}
+            />
           )}
         </>
       )}

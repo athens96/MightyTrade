@@ -167,6 +167,16 @@ pub const EXTRACTORS: &[ExtractorMeta] = &[
     },
 ];
 
+pub const ALGORITHMIC_EXTRACTOR_IDS: &[&str] = &[
+    "larry_low_noise",
+    "volume_surge",
+    "volatility_expansion",
+    "gap_movers",
+    "closing_leaders",
+    "oversold_rebound",
+    "smart_money_surge",
+];
+
 pub fn get_extractor(id: &str) -> Option<&'static ExtractorMeta> {
     EXTRACTORS.iter().find(|e| e.id == id)
 }

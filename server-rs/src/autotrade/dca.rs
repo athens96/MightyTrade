@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 
 use crate::account::toss_account::account_client;
-use crate::autotrade::{bots, executor, protections};
+use crate::autotrade::{bots, executor, exposure, protections};
 use crate::errors::{ApiError, ApiResult};
 use crate::market::{self, extras::normalize, models::{Candle, Interval, Market}};
 use crate::quant::data::cost_defaults;
@@ -388,7 +388,9 @@ pub async fn run_paper(state: &AppState, bot: &mut Value, today: &str) -> ApiRes
             let unit = px * (1.0 + c.commission_pct / 100.0);
             let cash = bot["state"]["paper"]["cash"].as_f64().unwrap_or(0.0);
             let max_q = if unit > 0.0 { (cash / unit).floor() as i64 } else { 0 };
-            let qty = o["qty"].as_i64().unwrap_or(0).min(max_q);
+            let raw_qty = o["qty"].as_i64().unwrap_or(0).min(max_q);
+            let sym_s = bot["symbol"].as_str().unwrap_or("").to_string();
+            let qty = exposure::cap_buy_qty_and_log(state, bot, &sym_s, raw_qty, unit).await;
             if qty > 0 {
                 let cost = (qty as f64) * unit;
                 bot["state"]["paper"]["cash"] = json!(cash - cost);
@@ -551,11 +553,13 @@ pub async fn run_live(state: &AppState, bot: &mut Value, today: &str) -> ApiResu
             let eff_cap = bots::live_effective_capital(bot);
             let rem_cap = (eff_cap - pos_q * pos_ep).max(0.0);
             let spend = (base_amt * d.multiplier).min(rem_cap).min(cash_bp);
-            let qty = if current > 0.0 && spend > 0.0 {
-                (spend / (current * (1.0 + headroom))).floor() as i64
+            let unit_cost = current * (1.0 + headroom);
+            let raw_qty = if current > 0.0 && spend > 0.0 {
+                (spend / unit_cost).floor() as i64
             } else {
                 0
             };
+            let qty = exposure::cap_buy_qty_and_log(state, bot, &symbol, raw_qty, unit_cost).await;
             if qty > 0 {
                 let cid = client_order_id(&bot_id, today);
                 let payload = json!({

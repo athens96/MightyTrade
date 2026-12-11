@@ -1,8 +1,10 @@
 pub mod arena;
 pub mod data;
 pub mod engine;
+pub mod factor_lab;
 pub mod fundamentals;
 pub mod indicators;
+pub mod lookahead_audit;
 pub mod market_timing;
 pub mod metrics;
 pub mod montecarlo;

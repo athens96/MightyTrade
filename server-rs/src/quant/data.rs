@@ -1,6 +1,7 @@
 use chrono::Utc;
 use serde_json::{json, Value};
 
+use crate::autotrade::analytics;
 use crate::market::models::Market;
 use crate::state::AppState;
 use crate::users::credentials;
@@ -57,6 +58,7 @@ pub async fn cost_defaults(state: &AppState, user_id: &str, market: Market) -> V
         }
     }
 
+    let live_slippage = analytics::live_slippage_calibration(state, user_id, market.as_str());
     json!({
         "capital": if kr { 10_000_000.0 } else { 10_000.0 },
         "currency": if kr { "KRW" } else { "USD" },
@@ -64,5 +66,6 @@ pub async fn cost_defaults(state: &AppState, user_id: &str, market: Market) -> V
         "commission_source": commission_source,
         "tax_pct": if kr { 0.20 } else { 0.0 },
         "slippage_pct": 0.05,
+        "live_slippage": live_slippage,
     })
 }

@@ -6,6 +6,7 @@ use crate::quant::metrics::{
     benchmark_relative, build_tearsheet_with_metrics, drawdown_series, performance, trade_stats,
 };
 use crate::quant::strategies::Strategy;
+use crate::trading::ticks;
 
 #[derive(Debug, Clone)]
 pub struct Bars {
@@ -315,13 +316,200 @@ pub fn buy_and_hold(
     (start..end).map(|j| cash + qty * bars.close[j]).collect()
 }
 
+fn default_exec_market() -> String {
+    "KR".to_string()
+}
+
+fn default_vol_impact_coeff() -> f64 {
+    0.08
+}
+
+fn default_vol_spread_factor() -> f64 {
+    0.03
+}
+
+fn default_max_participation_pct() -> f64 {
+    10.0
+}
+
+fn default_limit_buffer_bps() -> f64 {
+    5.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Realistic order execution & slippage simulation model (MT-41).
+/// When `enabled()` is false (default / `legacy()`), the engine runs bit-for-bit identically
+/// to the classic fixed-slippage simulator for full backward parity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionModel {
+    /// Enable dynamic slippage (intraday volatility spread + volume participation impact).
+    #[serde(default)]
+    pub realistic: bool,
+    /// Market code ("KR" or "US") used for tick-size rounding.
+    #[serde(default = "default_exec_market")]
+    pub market: String,
+    /// Square-root market impact coefficient (`coeff * sqrt(order_value / bar_dollar_volume)`).
+    #[serde(default = "default_vol_impact_coeff")]
+    pub vol_impact_coeff: f64,
+    /// Fraction of intraday bar range `(high - low) / open` added as volatility spread slip.
+    #[serde(default = "default_vol_spread_factor")]
+    pub vol_spread_factor: f64,
+    /// Cap single-bar buy quantity to this % of bar volume (0 = disabled).
+    #[serde(default = "default_max_participation_pct")]
+    pub max_participation_pct: f64,
+    /// Round fill prices adversely to exchange tick increments (KRX / US).
+    #[serde(default = "default_true")]
+    pub tick_round: bool,
+    /// Require price penetration past limit price (queue buffer) instead of exact touch fill.
+    #[serde(default = "default_true")]
+    pub strict_limit_fill: bool,
+    /// Extra penetration buffer in bps required for strict limit order fills.
+    #[serde(default = "default_limit_buffer_bps")]
+    pub limit_buffer_bps: f64,
+}
+
+impl Default for ExecutionModel {
+    fn default() -> Self {
+        Self::legacy()
+    }
+}
+
+impl ExecutionModel {
+    pub fn legacy() -> Self {
+        Self {
+            realistic: false,
+            market: "KR".to_string(),
+            vol_impact_coeff: 0.0,
+            vol_spread_factor: 0.0,
+            max_participation_pct: 0.0,
+            tick_round: false,
+            strict_limit_fill: false,
+            limit_buffer_bps: 0.0,
+        }
+    }
+
+    pub fn realistic_for(market: &str) -> Self {
+        Self {
+            realistic: true,
+            market: market.to_uppercase(),
+            vol_impact_coeff: default_vol_impact_coeff(),
+            vol_spread_factor: default_vol_spread_factor(),
+            max_participation_pct: default_max_participation_pct(),
+            tick_round: true,
+            strict_limit_fill: true,
+            limit_buffer_bps: default_limit_buffer_bps(),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.realistic || self.tick_round || self.strict_limit_fill || self.max_participation_pct > 0.0
+    }
+
+    pub fn from_value(v: Option<&Value>, market: &str) -> Result<Self, String> {
+        let Some(val) = v else {
+            return Ok(Self::legacy());
+        };
+        if val.is_null() {
+            return Ok(Self::legacy());
+        }
+        let Some(obj) = val.as_object() else {
+            return Err("execution must be an object".to_string());
+        };
+        let realistic = obj
+            .get("realistic")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let base = if realistic {
+            Self::realistic_for(market)
+        } else {
+            let mut m = Self::legacy();
+            m.market = market.to_uppercase();
+            m
+        };
+        let num = |k: &str, def: f64, lo: f64, hi: f64| -> Result<f64, String> {
+            let Some(raw) = obj.get(k) else {
+                return Ok(def);
+            };
+            if raw.is_null() {
+                return Ok(def);
+            }
+            let x = raw
+                .as_f64()
+                .or_else(|| raw.as_str().and_then(|s| s.parse().ok()))
+                .ok_or_else(|| format!("execution.{k} must be a number"))?;
+            if !x.is_finite() || x < lo || x > hi {
+                return Err(format!("execution.{k} must be between {lo} and {hi}"));
+            }
+            Ok(x)
+        };
+        let tick_round = obj
+            .get("tick_round")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(base.tick_round);
+        let strict_limit_fill = obj
+            .get("strict_limit_fill")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(base.strict_limit_fill);
+        Ok(Self {
+            realistic,
+            market: market.to_uppercase(),
+            vol_impact_coeff: num("vol_impact_coeff", base.vol_impact_coeff, 0.0, 2.0)?,
+            vol_spread_factor: num("vol_spread_factor", base.vol_spread_factor, 0.0, 0.5)?,
+            max_participation_pct: num("max_participation_pct", base.max_participation_pct, 0.0, 100.0)?,
+            tick_round,
+            strict_limit_fill,
+            limit_buffer_bps: num("limit_buffer_bps", base.limit_buffer_bps, 0.0, 200.0)?,
+        })
+    }
+
+    pub fn to_value(&self) -> Value {
+        json!({
+            "realistic": self.realistic,
+            "market": self.market,
+            "vol_impact_coeff": self.vol_impact_coeff,
+            "vol_spread_factor": self.vol_spread_factor,
+            "max_participation_pct": self.max_participation_pct,
+            "tick_round": self.tick_round,
+            "strict_limit_fill": self.strict_limit_fill,
+            "limit_buffer_bps": self.limit_buffer_bps,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ExecutionStats {
+    pub realistic: bool,
+    pub tick_round: bool,
+    pub strict_limit_fill: bool,
+    pub fills_count: usize,
+    pub avg_effective_slippage_bps: f64,
+    pub max_effective_slippage_bps: f64,
+    pub avg_tick_impact_bps: f64,
+    pub unfilled_limit_orders: usize,
+    pub volume_capped_fills: usize,
+    pub max_volume_participation_pct: f64,
+    pub total_slippage_cost: f64,
+    pub summary_ko: String,
+}
+
+impl ExecutionStats {
+    pub fn to_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(|_| json!({}))
+    }
+}
+
 struct SimCore {
     equity: Vec<f64>,
     trades_pub: Vec<Value>,
     warnings: Vec<String>,
     in_market: usize,
+    exec_stats: ExecutionStats,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn simulate_core(
     bars: &Bars,
     strategy: &mut dyn Strategy,
@@ -332,6 +520,7 @@ fn simulate_core(
     risk: RiskRules,
     regimes: Option<&[String]>,
     market_timing_mode: &str,
+    exec: &ExecutionModel,
 ) -> Result<SimCore, String> {
     if bars.len() < 2 || start_index >= bars.len() - 1 {
         return Err("not enough bars for the backtest period".to_string());
@@ -349,8 +538,18 @@ fn simulate_core(
     let slip = costs.slippage_pct / 100.0;
     let comm = costs.commission_pct / 100.0;
     let tax_rate = costs.tax_pct / 100.0;
+    let realistic_active = exec.enabled();
 
-    let fill_price = |o: &Order, j: usize| -> Option<f64> {
+    let mut fills_count = 0usize;
+    let mut slip_bps_sum = 0.0f64;
+    let mut slip_bps_max = 0.0f64;
+    let mut tick_bps_sum = 0.0f64;
+    let mut unfilled_limit_orders = 0usize;
+    let mut volume_capped_fills = 0usize;
+    let mut max_participation_pct = 0.0f64;
+    let mut total_slippage_cost = 0.0f64;
+
+    let mut eval_fill = |o: &Order, j: usize, est_order_val: f64| -> Option<(f64, f64)> {
         let raw = match o.kind.as_str() {
             "market" => bars.open[j],
             "stop" => {
@@ -373,21 +572,84 @@ fn simulate_core(
                     if bars.low[j] > lim {
                         return None;
                     }
+                    if realistic_active && exec.strict_limit_fill {
+                        let req_low = lim * (1.0 - exec.limit_buffer_bps / 10_000.0);
+                        if bars.open[j] > lim && bars.low[j] >= req_low {
+                            unfilled_limit_orders += 1;
+                            return None;
+                        }
+                    }
                     bars.open[j].min(lim)
                 } else {
                     if bars.high[j] < lim {
                         return None;
+                    }
+                    if realistic_active && exec.strict_limit_fill {
+                        let req_high = lim * (1.0 + exec.limit_buffer_bps / 10_000.0);
+                        if bars.open[j] < lim && bars.high[j] <= req_high {
+                            unfilled_limit_orders += 1;
+                            return None;
+                        }
                     }
                     bars.open[j].max(lim)
                 }
             }
             _ => return None,
         };
-        Some(if o.side == "buy" {
-            raw * (1.0 + slip)
+
+        if !realistic_active {
+            let px = if o.side == "buy" {
+                raw * (1.0 + slip)
+            } else {
+                raw * (1.0 - slip)
+            };
+            return Some((px, raw));
+        }
+
+        // Dynamic slippage for market / stop orders; passive limit orders execute at limit price without extra spread impact
+        let is_passive_limit = o.kind == "limit";
+        let mut eff_slip = if is_passive_limit { 0.0 } else { slip };
+
+        if exec.realistic && !is_passive_limit {
+            if exec.vol_spread_factor > 0.0 && bars.open[j] > 0.0 {
+                let bar_range = ((bars.high[j] - bars.low[j]).max(0.0) / bars.open[j]).clamp(0.0, 0.30);
+                eff_slip += (bar_range * exec.vol_spread_factor).min(0.015);
+            }
+            if exec.vol_impact_coeff > 0.0 && est_order_val > 0.0 {
+                let bar_dollar_vol = (bars.volume[j].max(0.0) * bars.close[j].max(raw)).max(0.0);
+                if bar_dollar_vol > 0.0 {
+                    let participation = (est_order_val / bar_dollar_vol).min(1.0);
+                    max_participation_pct = max_participation_pct.max(participation * 100.0);
+                    eff_slip += (exec.vol_impact_coeff * participation.sqrt()).min(0.03);
+                }
+            }
+        }
+
+        let slipped = if o.side == "buy" {
+            raw * (1.0 + eff_slip)
         } else {
-            raw * (1.0 - slip)
-        })
+            raw * (1.0 - eff_slip).max(0.01)
+        };
+
+        let final_px = if exec.tick_round && raw > 0.0 {
+            let mode = if o.side == "buy" { "up" } else { "down" };
+            let rounded = ticks::round_price(&exec.market, slipped, mode);
+            if rounded > 0.0 { rounded } else { slipped }
+        } else {
+            slipped
+        };
+
+        if raw > 0.0 {
+            let total_bps = ((final_px - raw).abs() / raw) * 10_000.0;
+            let tick_bps = ((final_px - slipped).abs() / raw) * 10_000.0;
+            fills_count += 1;
+            slip_bps_sum += total_bps;
+            if total_bps > slip_bps_max {
+                slip_bps_max = total_bps;
+            }
+            tick_bps_sum += tick_bps;
+        }
+        Some((final_px, raw))
     };
 
     for j in start_index..bars.len() {
@@ -431,7 +693,9 @@ fn simulate_core(
             if let Some(st_lv) = eff_stop {
                 if bars.low[j] <= st_lv {
                     let o = Order::stop("sell", st_lv, None, stop_reason);
-                    if let Some(px) = fill_price(&o, j) {
+                    let est_val = pos.qty * st_lv;
+                    if let Some((px, raw_px)) = eval_fill(&o, j, est_val) {
+                        total_slippage_cost += pos.qty * (raw_px - px).abs();
                         let val = pos.qty * px;
                         let fee = val * comm;
                         let tax = val * tax_rate;
@@ -461,7 +725,9 @@ fn simulate_core(
                         None,
                         format!("공통 익절 (+{}%)", risk.take_profit_pct),
                     );
-                    if let Some(px) = fill_price(&o, j) {
+                    let est_val = pos.qty * tp_level;
+                    if let Some((px, raw_px)) = eval_fill(&o, j, est_val) {
+                        total_slippage_cost += pos.qty * (raw_px - px).abs();
                         let val = pos.qty * px;
                         let fee = val * comm;
                         let tax = val * tax_rate;
@@ -494,7 +760,9 @@ fn simulate_core(
                             None,
                             format!("시간별 목표 익절 (ROI {elapsed_mins}분 · {roi_pct:+.1}%)"),
                         );
-                        if let Some(px) = fill_price(&o, j) {
+                        let est_val = pos.qty * roi_level;
+                        if let Some((px, raw_px)) = eval_fill(&o, j, est_val) {
+                            total_slippage_cost += pos.qty * (raw_px - px).abs();
                             let val = pos.qty * px;
                             let fee = val * comm;
                             let tax = val * tax_rate;
@@ -520,7 +788,9 @@ fn simulate_core(
 
         if !exited_by_risk && market_timing_mode == "exit_all" && reg == "bear" && pos.is_open() {
             let o = Order::market("sell", "마켓 타이밍 하락장 현금 대피");
-            if let Some(px) = fill_price(&o, j) {
+            let est_val = pos.qty * bars.open[j];
+            if let Some((px, raw_px)) = eval_fill(&o, j, est_val) {
+                total_slippage_cost += pos.qty * (raw_px - px).abs();
                 let val = pos.qty * px;
                 let fee = val * comm;
                 let tax = val * tax_rate;
@@ -546,7 +816,9 @@ fn simulate_core(
                 if exited_by_risk || !pos.is_open() {
                     continue;
                 }
-                if let Some(px) = fill_price(&o, j) {
+                let est_val = pos.qty * bars.open[j];
+                if let Some((px, raw_px)) = eval_fill(&o, j, est_val) {
+                    total_slippage_cost += pos.qty * (raw_px - px).abs();
                     let val = pos.qty * px;
                     let fee = val * comm;
                     let tax = val * tax_rate;
@@ -568,9 +840,17 @@ fn simulate_core(
                 if pos.is_open() || mt_scale <= 0.0 {
                     continue;
                 }
-                if let Some(px) = fill_price(&o, j) {
-                    let affordable = (cash * mt_scale.min(1.0)) / (px * (1.0 + comm));
+                let est_budget = cash * mt_scale.min(1.0);
+                if let Some((px, raw_px)) = eval_fill(&o, j, est_budget) {
+                    let affordable = est_budget / (px * (1.0 + comm));
                     let mut qty = o.qty.map(|q| (q * mt_scale).min(affordable)).unwrap_or(affordable);
+                    if realistic_active && exec.max_participation_pct > 0.0 && bars.volume[j] > 0.0 {
+                        let vol_cap = bars.volume[j] * (exec.max_participation_pct / 100.0);
+                        if qty > vol_cap {
+                            qty = vol_cap;
+                            volume_capped_fills += 1;
+                        }
+                    }
                     if whole_shares {
                         qty = qty.floor();
                     }
@@ -580,6 +860,7 @@ fn simulate_core(
                         }
                         continue;
                     }
+                    total_slippage_cost += qty * (px - raw_px).abs();
                     let val = qty * px;
                     let fee = val * comm;
                     cash -= val + fee;
@@ -636,12 +917,60 @@ fn simulate_core(
         }
     }
 
+    let r2 = |x: f64| (x * 100.0).round() / 100.0;
+    let avg_slip_bps = if fills_count > 0 {
+        r2(slip_bps_sum / fills_count as f64)
+    } else {
+        r2(costs.slippage_pct * 100.0)
+    };
+    let avg_tick_bps = if fills_count > 0 {
+        r2(tick_bps_sum / fills_count as f64)
+    } else {
+        0.0
+    };
+    let summary_ko = if !realistic_active {
+        format!(
+            "고정 슬리피지 {:.2}% ({:.1}bps) 기준 시뮬레이션",
+            costs.slippage_pct,
+            costs.slippage_pct * 100.0
+        )
+    } else {
+        let mut parts = vec![format!(
+            "현실적 체결 적용 · 체결 {fills_count}건 평균 실효 슬리피지 {avg_slip_bps:.1}bps (최대 {:.1}bps)",
+            r2(slip_bps_max)
+        )];
+        if exec.tick_round {
+            parts.push(format!("호가 단위 보정 평균 {avg_tick_bps:.1}bps"));
+        }
+        if unfilled_limit_orders > 0 {
+            parts.push(format!("지정가 미체결 {unfilled_limit_orders}건"));
+        }
+        if volume_capped_fills > 0 {
+            parts.push(format!("거래량 한도 축소 {volume_capped_fills}건"));
+        }
+        parts.join(" · ")
+    };
+
     let trades_pub: Vec<Value> = trades.iter().map(|t| t.public()).collect();
     Ok(SimCore {
         equity,
         trades_pub,
         warnings,
         in_market,
+        exec_stats: ExecutionStats {
+            realistic: exec.realistic,
+            tick_round: exec.tick_round,
+            strict_limit_fill: exec.strict_limit_fill,
+            fills_count,
+            avg_effective_slippage_bps: avg_slip_bps,
+            max_effective_slippage_bps: r2(slip_bps_max),
+            avg_tick_impact_bps: avg_tick_bps,
+            unfilled_limit_orders,
+            volume_capped_fills,
+            max_volume_participation_pct: r2(max_participation_pct),
+            total_slippage_cost: r2(total_slippage_cost),
+            summary_ko,
+        },
     })
 }
 
@@ -669,6 +998,7 @@ fn merge_strategy_metrics(
     metrics
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_backtest(
     bars: &Bars,
     strategy: &mut dyn Strategy,
@@ -680,6 +1010,33 @@ pub fn run_backtest(
     regimes: Option<&[String]>,
     market_timing_mode: &str,
 ) -> Result<Value, String> {
+    run_backtest_with_execution(
+        bars,
+        strategy,
+        capital,
+        costs,
+        start_index,
+        whole_shares,
+        risk,
+        regimes,
+        market_timing_mode,
+        &ExecutionModel::legacy(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_backtest_with_execution(
+    bars: &Bars,
+    strategy: &mut dyn Strategy,
+    capital: f64,
+    costs: Costs,
+    start_index: usize,
+    whole_shares: bool,
+    risk: RiskRules,
+    regimes: Option<&[String]>,
+    market_timing_mode: &str,
+    exec: &ExecutionModel,
+) -> Result<Value, String> {
     let core = simulate_core(
         bars,
         strategy,
@@ -690,6 +1047,7 @@ pub fn run_backtest(
         risk,
         regimes,
         market_timing_mode,
+        exec,
     )?;
 
     let times = &bars.time[start_index..];
@@ -726,6 +1084,8 @@ pub fn run_backtest(
         "trades": core.trades_pub,
         "warnings": core.warnings,
         "tearsheet": tearsheet,
+        "execution": exec.to_value(),
+        "execution_stats": core.exec_stats.to_value(),
     }))
 }
 
@@ -751,6 +1111,7 @@ pub(crate) fn run_backtest_for_arena(
     market_timing_mode: &str,
     precomputed_bench: Option<(&[f64], &Value)>,
 ) -> Result<ArenaBacktestOutput, String> {
+    let legacy = ExecutionModel::legacy();
     let core = simulate_core(
         bars,
         strategy,
@@ -761,6 +1122,7 @@ pub(crate) fn run_backtest_for_arena(
         risk,
         regimes,
         market_timing_mode,
+        &legacy,
     )?;
     let times = &bars.time[start_index..];
     let owned_bench;

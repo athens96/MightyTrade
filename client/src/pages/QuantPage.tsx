@@ -9,6 +9,8 @@ import {
   type BacktestRequest,
   type BacktestResult,
   type CostDefaults,
+  type FactorMeta,
+  type FactorValidationResult,
   type MarketTimingMode,
   type MonteCarloResult,
   type OptimizeResult,
@@ -35,12 +37,13 @@ import OptimizeView from '../components/quant/OptimizeView'
 import PortfolioView from '../components/quant/PortfolioView'
 import KiwoomConditionsPanel from '../components/quant/KiwoomConditionsPanel'
 import ScreenerView from '../components/quant/ScreenerView'
+import FactorLabView from '../components/quant/FactorLabView'
 import WalkForwardView from '../components/quant/WalkForwardView'
 import { ARENA_SORT_LABELS } from '../lib/arena'
 import { FEATURE_GUIDES } from '../lib/featureGuides'
 import { getParamHint } from '../lib/paramHints'
 
-type Mode = 'backtest' | 'arena' | 'optimize' | 'walkforward' | 'montecarlo' | 'portfolio' | 'screener'
+type Mode = 'backtest' | 'arena' | 'optimize' | 'walkforward' | 'montecarlo' | 'portfolio' | 'screener' | 'factors'
 
 const ROLE_LABELS: Record<PortfolioRole, string> = {
   offensive: '공격',
@@ -57,6 +60,7 @@ const MODES: { id: Mode; label: string; hint: string; tip: string }[] = [
   { id: 'montecarlo', label: '몬테카를로', hint: '매매 순서·구성의 운을 제거', tip: '매매 순서나 구성을 수천 번 무작위로 섞어 백테스트 성적이 단순한 운이었는지 확인합니다' },
   { id: 'portfolio', label: '포트폴리오', hint: '다중 ETF 자산배분·리밸런싱 검증', tip: '여러 주식·채권·금 ETF를 함께 담고 정기적으로 비중을 맞출 때의 장기 성과를 실험합니다' },
   { id: 'screener', label: '종목 발굴', hint: '퀀트 데이터로 유망 종목 자동 추출', tip: '수백 개 국내·미국 종목을 점수화해 지금 조건에 맞는 유망 종목을 자동으로 추려냅니다' },
+  { id: 'factors', label: '팩터 검증', hint: '단타 추출기·알파 점수가 실제 수익으로 이어졌는지 검증', tip: '단타 추출기와 퀀트 팩터의 과거 시점별 점수(IC·RankIC·5분위 수익률·회전율)를 미래 데이터 없이 공정하게 검증합니다' },
 ]
 const PERIODS: { id: Period; label: string }[] = [
   { id: '1y', label: '1년' },
@@ -104,6 +108,13 @@ interface Form {
   mtBenchmark: Record<Market, string>
   arenaCategory: ArenaCategory
   arenaSortBy: ArenaSortKey
+  realisticExecution: boolean
+  execTickRound: boolean
+  execStrictLimit: boolean
+  execMaxParticipationPct: number
+  useLiveSlippage: boolean
+  factorId: string
+  factorPeriod: '1y' | '3y' | '5y'
 }
 
 const DEFAULT_FORM: Form = {
@@ -143,6 +154,13 @@ const DEFAULT_FORM: Form = {
   mtBenchmark: { KR: '069500', US: 'SPY' },
   arenaCategory: 'all',
   arenaSortBy: 'sharpe',
+  realisticExecution: false,
+  execTickRound: true,
+  execStrictLimit: true,
+  execMaxParticipationPct: 10,
+  useLiveSlippage: false,
+  factorId: 'larry_low_noise',
+  factorPeriod: '1y',
 }
 
 const loadForm = (): Form => {
@@ -170,6 +188,8 @@ export default function QuantPage() {
   const [portfolioModels, setPortfolioModels] = useState<PortfolioModelMeta[]>([])
   const [screenerPresets, setScreenerPresets] = useState<ScreenerPresetMeta[]>([])
   const [screenerUniverses, setScreenerUniverses] = useState<Record<Market, ScreenerUniverseMeta[]>>({ KR: [], US: [] })
+  const [factors, setFactors] = useState<FactorMeta[]>([])
+  const [factorPitNote, setFactorPitNote] = useState('')
   const [dailyStrategies, setDailyStrategies] = useState<{ id: string; name: string }[]>([])
   const [rebalModes, setRebalModes] = useState<Record<RebalanceMode, string>>({
     monthly: '매월 초', quarterly: '분기 초', yearly: '매년 초', drift: '비중 편차 이탈 시',
@@ -191,6 +211,7 @@ export default function QuantPage() {
     montecarlo?: MonteCarloResult
     portfolio?: PortfolioBacktestResult
     screener?: ScreenerResult
+    factors?: FactorValidationResult
   }>({})
 
   useEffect(() => {
@@ -214,6 +235,13 @@ export default function QuantPage() {
         setScreenerPresets(presets)
         setScreenerUniverses(universes)
         setDailyStrategies(daily_strategies)
+      })
+      .catch(() => undefined)
+    quantApi
+      .factorCatalog()
+      .then(({ factors: fList, pit_note }) => {
+        setFactors(fList)
+        setFactorPitNote(pit_note)
       })
       .catch(() => undefined)
     marketApi.watchlist().then(({ items }) => setWatchlist(items)).catch(() => undefined)
@@ -255,8 +283,10 @@ export default function QuantPage() {
   const isArena = form.mode === 'arena'
   const isPortfolio = form.mode === 'portfolio'
   const isScreener = form.mode === 'screener'
-  const isIntraday = !isPortfolio && !isScreener && !isArena && !!meta && meta.timeframe !== '1d'
+  const isFactors = form.mode === 'factors'
+  const isIntraday = !isPortfolio && !isScreener && !isArena && !isFactors && !!meta && meta.timeframe !== '1d'
   const wfBlockedByIntraday = form.mode === 'walkforward' && isIntraday
+  const selectedFactor = factors.find((f) => f.id === form.factorId) ?? factors[0]
 
   const scPreset = screenerPresets.find((p) => p.id === form.screenerPreset) ?? screenerPresets[0]
   const scUniverses = screenerUniverses[form.market] ?? []
@@ -308,6 +338,16 @@ export default function QuantPage() {
         ma_short: 20,
         ma_long: 60,
       },
+      execution: form.realisticExecution
+        ? {
+            realistic: true,
+            market: form.market,
+            tick_round: form.execTickRound,
+            strict_limit_fill: form.execStrictLimit,
+            max_participation_pct: form.execMaxParticipationPct,
+          }
+        : undefined,
+      use_live_slippage: form.useLiveSlippage || undefined,
       period: form.period,
       capital: costs.capital,
       commission_pct: costs.commission_pct,
@@ -317,6 +357,26 @@ export default function QuantPage() {
   }
 
   const execute = async (mode: Mode, overrideParams?: Record<string, number>, overrideSymbol?: string, overrideStrategy?: string) => {
+    if (mode === 'factors') {
+      setRunning(true)
+      setError('')
+      try {
+        const r = await quantApi.factorValidate({
+          market: form.market,
+          factor: selectedFactor?.id ?? form.factorId,
+          universe: scUniverse,
+          symbols: scUniverse === 'custom' ? scCustom : undefined,
+          period: form.factorPeriod,
+        })
+        setResults((s) => ({ ...s, factors: r }))
+        if (isMobile) setFormOpen(false)
+      } catch (err) {
+        setError((err as Error).message)
+      } finally {
+        setRunning(false)
+      }
+      return
+    }
     if (mode === 'screener') {
       setRunning(true)
       setError('')
@@ -517,7 +577,7 @@ export default function QuantPage() {
           ))}
         </div>
 
-        {!isPortfolio && !isScreener && (
+        {!isPortfolio && !isScreener && !isFactors && (
           <>
             <label title="실험할 종목 코드(예: 005930, AAPL)를 직접 입력하거나 관심종목 목록에서 선택합니다">
               <span>종목 코드</span>
@@ -782,7 +842,7 @@ export default function QuantPage() {
           </>
         )}
 
-        {meta && !gridMode && !isPortfolio && !isScreener && (
+        {meta && !gridMode && !isPortfolio && !isScreener && !isFactors && (
           <>
             {!isArena && (
               <div className="params">
@@ -936,7 +996,79 @@ export default function QuantPage() {
           </fieldset>
         )}
 
-        {!isScreener && (
+        {isFactors && (
+          <>
+            <label title="실제 과거 수익률과 얼마나 상관이 있었는지 검증할 단타 추출기 또는 퀀트 팩터를 고릅니다">
+              <span>검증 대상 추출기 · 팩터</span>
+              <select
+                value={selectedFactor?.id ?? form.factorId}
+                onChange={(e) => set('factorId', e.target.value)}
+              >
+                <optgroup label="멀티 단타 추출기 (6종 · 가격/거래량)">
+                  {factors.filter((f) => f.group === 'extractor').map((f) => (
+                    <option key={f.id} value={f.id}>{f.badge} {f.name}</option>
+                  ))}
+                </optgroup>
+                <optgroup label="스크리너 · 퀀트 알파 팩터 (4종)">
+                  {factors.filter((f) => f.group === 'alpha').map((f) => (
+                    <option key={f.id} value={f.id}>{f.badge} {f.name}</option>
+                  ))}
+                </optgroup>
+              </select>
+            </label>
+            {selectedFactor && (
+              <p className="muted small strategy-desc">
+                <b>[{selectedFactor.badge}]</b> {selectedFactor.summary}<br />
+                {selectedFactor.description}
+              </p>
+            )}
+            <label title="어느 시장 종목군 전체를 대상으로 5분위 수익률과 IC를 검증할지 선택합니다 (최소 5종목 이상)">
+              <span>검증 종목 묶음</span>
+              <select
+                value={scUniverse}
+                onChange={(e) => setForm((f) => ({ ...f, screenerUniverse: { ...f.screenerUniverse, [f.market]: e.target.value } }))}
+              >
+                {scUniverses.map((u) => (
+                  <option key={u.id} value={u.id}>{u.name}</option>
+                ))}
+              </select>
+              <span className="muted small">{scUniverses.find((u) => u.id === scUniverse)?.description}</span>
+            </label>
+            {scUniverse === 'custom' && (
+              <label title="직접 검증할 종목 코드를 쉼표로 5개 이상 입력합니다">
+                <span>직접 입력 종목 코드 (최소 5개, 쉼표 구분)</span>
+                <textarea
+                  rows={3}
+                  value={scCustom}
+                  placeholder={form.market === 'KR' ? '005930, 000660, 005380, 105560, 035420' : 'AAPL, MSFT, NVDA, GOOGL, AMZN'}
+                  onChange={(e) => setForm((f) => ({ ...f, screenerCustom: { ...f.screenerCustom, [f.market]: e.target.value.toUpperCase() } }))}
+                />
+              </label>
+            )}
+            <label>
+              <span>검증 기간</span>
+              <div className="tabs">
+                {(['1y', '3y', '5y'] as const).map((p) => (
+                  <button
+                    type="button"
+                    key={p}
+                    className={form.factorPeriod === p ? 'active' : ''}
+                    onClick={() => set('factorPeriod', p)}
+                  >
+                    {p === '1y' ? '1년' : p === '3y' ? '3년' : '5년'}
+                  </button>
+                ))}
+              </div>
+            </label>
+            {factorPitNote && (
+              <p className="muted small" style={{ margin: '4px 0 0', lineHeight: 1.45 }}>
+                🛡️ <b>미래 데이터 차단 원칙:</b> {factorPitNote}
+              </p>
+            )}
+          </>
+        )}
+
+        {!isScreener && !isFactors && (
           <>
             {isIntraday ? (
               <p className="muted small">
@@ -1001,7 +1133,75 @@ export default function QuantPage() {
                     onChange={(e) => setCosts({ ...costs, tax_pct: Number(e.target.value) })}
                   />
                 </label>
-                {num('슬리피지 % (체결마다)', costs.slippage_pct, (v) => setCosts({ ...costs, slippage_pct: v }), 0.01, undefined, '주문 순간 호가가 한두 칸 밀려 생각보다 조금 비싸게 사거나 싸게 팔리는 현실적인 체결 오차 비용(%)입니다')}
+                {num('슬리피지 % (체결마다)', costs.slippage_pct, (v) => { setCosts({ ...costs, slippage_pct: v }); set('useLiveSlippage', false) }, 0.01, undefined, '주문 순간 호가가 한두 칸 밀려 생각보다 조금 비싸게 사거나 싸게 팔리는 현실적인 체결 오차 비용(%)입니다')}
+                {costs.live_slippage && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
+                    <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span className="muted small">
+                        {costs.live_slippage.has_live_data
+                          ? `📊 실전 체결 ${costs.live_slippage.sample_count}건 평균 ${(costs.live_slippage.avg_slippage_bps ?? 0).toFixed(1)}bps (${costs.live_slippage.recommended_slippage_pct}%)`
+                          : '📊 실전 봇 체결 기록 없음 (기본 0.05%)'}
+                      </span>
+                      {costs.live_slippage.has_live_data && (
+                        <button
+                          type="button"
+                          className="link small"
+                          title="내 실거래·반자동 봇의 실제 평균 슬리피지(%)를 위 슬리피지 입력칸에 바로 반영합니다"
+                          onClick={() => {
+                            const rec = costs.live_slippage?.recommended_slippage_pct ?? 0.05
+                            setCosts({ ...costs, slippage_pct: rec })
+                            set('useLiveSlippage', true)
+                          }}
+                        >
+                          [실전 평균 적용]
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+                {form.mode === 'backtest' && (
+                  <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <label
+                      className="check small"
+                      title="고정 슬리피지 대신 거래량 대비 주문 비중, 당일 변동폭, 거래소 호가 단위, 지정가 미체결까지 실전처럼 반영합니다"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={!!form.realisticExecution}
+                        onChange={(e) => set('realisticExecution', e.target.checked)}
+                      />
+                      <span>🎯 현실적 체결 시뮬레이션 (동적 슬리피지·호가·미체결)</span>
+                    </label>
+                    {form.realisticExecution && (
+                      <div style={{ paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 5 }}>
+                        <label className="check small" title="국내(KRX)·미국 실제 호가 단위로 매수 올림/매도 내림 보정합니다">
+                          <input
+                            type="checkbox"
+                            checked={form.execTickRound !== false}
+                            onChange={(e) => set('execTickRound', e.target.checked)}
+                          />
+                          <span>거래소 호가 단위 보정 (KRX/US)</span>
+                        </label>
+                        <label className="check small" title="지정가가 저가/고가에 딱 스치기만 하면 미체결 처리해 실제 호가 대기열을 반영합니다">
+                          <input
+                            type="checkbox"
+                            checked={form.execStrictLimit !== false}
+                            onChange={(e) => set('execStrictLimit', e.target.checked)}
+                          />
+                          <span>지정가 미체결 시뮬레이션 (호가 관통 필요)</span>
+                        </label>
+                        {num(
+                          '당일 거래량 최대 참여 비중 %',
+                          form.execMaxParticipationPct ?? 10,
+                          (v) => set('execMaxParticipationPct', v),
+                          1,
+                          '· 0=제한없음',
+                          '내 주문 수량이 하루 전체 거래량의 몇 %를 넘지 못하게 제한할지 정합니다 (기본 10%)',
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
               </fieldset>
             )}
           </>
@@ -1013,18 +1213,24 @@ export default function QuantPage() {
           disabled={
             running ||
             wfBlockedByIntraday ||
-            (isScreener
-              ? !scPreset || (scPreset.kr_only && form.market !== 'KR')
-              : !costs || (isPortfolio ? (!pModel || pAssets.length < 2) : (!meta || !form.symbol.trim())))
+            (isFactors
+              ? !selectedFactor
+              : isScreener
+                ? !scPreset || (scPreset.kr_only && form.market !== 'KR')
+                : !costs || (isPortfolio ? (!pModel || pAssets.length < 2) : (!meta || !form.symbol.trim())))
           }
         >
-          {running ? (isScreener ? '종목 스캔 중…' : '계산 중…') : `${MODES.find((m) => m.id === form.mode)?.label} 실행`}
+          {running
+            ? (isFactors ? '팩터 검증 중…' : isScreener ? '종목 스캔 중…' : '계산 중…')
+            : `${MODES.find((m) => m.id === form.mode)?.label} 실행`}
         </button>
         {error && <p className="error">{error}</p>}
         <p className="muted small">
-          {isScreener
-            ? '추출 결과는 과거 가격·수급·재무 데이터를 바탕으로 한 참고 점수입니다. 최종 매수 전 최신 뉴스와 백테스트를 함께 확인하세요.'
-            : '신호는 그날 종가로 판단하고 다음 날 체결합니다 (시장가는 다음 날 시가, 돌파 주문은 장중 기준가). 과거 성과가 미래 수익을 보장하지 않습니다.'}
+          {isFactors
+            ? '모든 시점 t에서 t 이전 데이터만으로 점수를 계산해 미래 데이터 왜곡(Look-ahead Bias)을 완전히 차단한 횡단면 검증입니다.'
+            : isScreener
+              ? '추출 결과는 과거 가격·수급·재무 데이터를 바탕으로 한 참고 점수입니다. 최종 매수 전 최신 뉴스와 백테스트를 함께 확인하세요.'
+              : '신호는 그날 종가로 판단하고 다음 날 체결합니다 (시장가는 다음 날 시가, 돌파 주문은 장중 기준가). 과거 성과가 미래 수익을 보장하지 않습니다.'}
         </p>
       </form>
 
@@ -1063,6 +1269,12 @@ export default function QuantPage() {
             preset={screenerPresets.find((p) => p.id === results.screener?.preset)}
             onBacktest={backtestFromScreener}
             onPortfolio={portfolioFromScreener}
+          />
+        )}
+        {form.mode === 'factors' && results.factors && (
+          <FactorLabView
+            result={results.factors}
+            onBacktestSymbol={(sym) => backtestFromScreener(sym, form.strategy || 'ma_cross')}
           />
         )}
       </section>

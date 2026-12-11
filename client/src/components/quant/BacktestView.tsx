@@ -70,6 +70,60 @@ export default function BacktestView({ result, title }: { result: BacktestResult
       {result.warnings.map((w) => (
         <p key={w} className="warn">{w}</p>
       ))}
+      {result.execution_stats && (result.execution_stats.realistic || result.execution_stats.tick_round || result.execution_stats.strict_limit_fill || result.live_slippage_applied) && (
+        <div
+          className="card"
+          style={{
+            marginBottom: 12,
+            padding: '10px 14px',
+            borderLeft: '3px solid var(--accent)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
+          }}
+          title="실제 호가 단위, 거래량 대비 주문 비중, 장중 변동폭, 지정가 미체결까지 반영해 계산한 현실적 체결 리포트입니다"
+        >
+          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+            <strong className="small">
+              🎯 현실적 체결 시뮬레이션 리포트
+              {result.live_slippage_applied && (
+                <span className="badge" style={{ marginLeft: 8 }}>실전 봇 슬리피지 자동 보정 적용</span>
+              )}
+            </strong>
+            <span className="muted small">{result.execution_stats.summary_ko}</span>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: 8 }}>
+            <div>
+              <div className="muted small">평균 실효 슬리피지</div>
+              <div className="small">
+                <b>{result.execution_stats.avg_effective_slippage_bps.toFixed(1)} bps</b>{' '}
+                <span className="muted">(최대 {result.execution_stats.max_effective_slippage_bps.toFixed(1)})</span>
+              </div>
+            </div>
+            <div>
+              <div className="muted small">호가 단위 보정 영향</div>
+              <div className="small"><b>{result.execution_stats.avg_tick_impact_bps.toFixed(1)} bps</b></div>
+            </div>
+            <div>
+              <div className="muted small">지정가 미체결 건수</div>
+              <div className="small"><b>{result.execution_stats.unfilled_limit_orders}건</b></div>
+            </div>
+            <div>
+              <div className="muted small">최대 거래량 비중</div>
+              <div className="small">
+                <b>{result.execution_stats.max_volume_participation_pct.toFixed(2)}%</b>
+                {result.execution_stats.volume_capped_fills > 0 && (
+                  <span className="muted"> (축소 {result.execution_stats.volume_capped_fills}건)</span>
+                )}
+              </div>
+            </div>
+            <div>
+              <div className="muted small">누적 체결 마찰 비용</div>
+              <div className="small"><b>{money(result.execution_stats.total_slippage_cost)} {result.currency}</b></div>
+            </div>
+          </div>
+        </div>
+      )}
       <div className="result-grid">
         <MetricsTable strategy={result.metrics} benchmark={result.benchmark} market={result.market} interval={result.interval} />
         <EquityChart points={result.equity} market={result.market} />

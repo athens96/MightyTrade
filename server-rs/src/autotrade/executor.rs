@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::time::Duration as StdDuration;
 
 use crate::account::toss_account::{account_client, HIGH_VALUE_KRW};
-use crate::autotrade::{bots, dca, multi_daytrade, protections, rebalance, rotation, scalp, webhook};
+use crate::autotrade::{bots, dca, exposure, multi_daytrade, protections, rebalance, rotation, scalp, webhook};
 use crate::errors::{ApiError, ApiResult};
 use crate::market::{self, extras::normalize, models::{Candle, Interval, Market}};
 use crate::quant::data::cost_defaults;
@@ -756,9 +756,14 @@ pub async fn run_paper(state: &AppState, bot: &mut Value, today: &str) -> ApiRes
         }
         if o.kind == "market" {
             if o.side == "buy" {
-                let qty = paper_qty(&bot["state"]["paper"], o.qty, o_open, c, d.mt_scale);
+                let raw_qty = paper_qty(&bot["state"]["paper"], o.qty, o_open, c, d.mt_scale);
+                let unit_cost = o_open * (1.0 + c.slippage_pct / 100.0) * (1.0 + c.commission_pct / 100.0);
+                let sym_s = bot["symbol"].as_str().unwrap_or("").to_string();
+                let qty = exposure::cap_buy_qty_and_log(state, bot, &sym_s, raw_qty, unit_cost).await;
                 if qty <= 0 {
-                    bots::log(state, bot, "skip", "[모의] 자금 부족으로 매수하지 못했습니다", "warn", None).await;
+                    if raw_qty <= 0 {
+                        bots::log(state, bot, "skip", "[모의] 자금 부족으로 매수하지 못했습니다", "warn", None).await;
+                    }
                     continue;
                 }
                 paper_buy(&mut bot["state"]["paper"], qty, o_open, c, today, &o.reason, d.entry_atr, None);
@@ -772,7 +777,10 @@ pub async fn run_paper(state: &AppState, bot: &mut Value, today: &str) -> ApiRes
             let gapped = (o.side == "buy" && o_open <= level) || (o.side == "sell" && o_open >= level);
             if gapped {
                 if o.side == "buy" {
-                    let qty = paper_qty(&bot["state"]["paper"], o.qty, o_open, c, 1.0);
+                    let raw_qty = paper_qty(&bot["state"]["paper"], o.qty, o_open, c, 1.0);
+                    let unit_cost = o_open * (1.0 + c.slippage_pct / 100.0) * (1.0 + c.commission_pct / 100.0);
+                    let sym_s = bot["symbol"].as_str().unwrap_or("").to_string();
+                    let qty = exposure::cap_buy_qty_and_log(state, bot, &sym_s, raw_qty, unit_cost).await;
                     if qty > 0 {
                         paper_buy(&mut bot["state"]["paper"], qty, o_open, c, today, &o.reason, d.entry_atr, None);
                         bots::log(state, bot, "fill", &format!("[모의] 시가가 지정가 이하라 시가 {o_open:.2}에 매수 {qty}주 — {}", o.reason), "info", None).await;
@@ -803,7 +811,10 @@ pub async fn run_paper(state: &AppState, bot: &mut Value, today: &str) -> ApiRes
             let gapped = (o.side == "buy" && o_open >= level) || (o.side == "sell" && o_open <= level);
             if gapped {
                 if o.side == "buy" {
-                    let qty = paper_qty(&bot["state"]["paper"], o.qty, o_open, c, 1.0);
+                    let raw_qty = paper_qty(&bot["state"]["paper"], o.qty, o_open, c, 1.0);
+                    let unit_cost = o_open * (1.0 + c.slippage_pct / 100.0) * (1.0 + c.commission_pct / 100.0);
+                    let sym_s = bot["symbol"].as_str().unwrap_or("").to_string();
+                    let qty = exposure::cap_buy_qty_and_log(state, bot, &sym_s, raw_qty, unit_cost).await;
                     if qty > 0 {
                         paper_buy(&mut bot["state"]["paper"], qty, o_open, c, today, &o.reason, d.entry_atr, None);
                         bots::log(state, bot, "fill", &format!("[모의] 시가가 기준가를 넘어 시가 {o_open:.2}에 매수 {qty}주 — {}", o.reason), "info", None).await;
@@ -1683,6 +1694,7 @@ pub async fn run_live(state: &AppState, bot: &mut Value, today: &str) -> ApiResu
                 if let Some(oq) = o.qty {
                     q = q.min(oq as i64);
                 }
+                q = exposure::cap_buy_qty_and_log(state, bot, &sym, q, est * (1.0 + headroom)).await;
                 q
             } else {
                 if bot["state"]["live"]["pending"]
@@ -2256,7 +2268,9 @@ pub async fn run_intraday(
             }
             if o.kind == "market" {
                 if o.side == "buy" {
-                    let qty = paper_qty(&bot["state"]["paper"], o.qty, px, c, 1.0);
+                    let raw_qty = paper_qty(&bot["state"]["paper"], o.qty, px, c, 1.0);
+                    let unit_cost = px * (1.0 + c.slippage_pct / 100.0) * (1.0 + c.commission_pct / 100.0);
+                    let qty = exposure::cap_buy_qty_and_log(state, bot, &sym, raw_qty, unit_cost).await;
                     if qty > 0 {
                         paper_buy(&mut bot["state"]["paper"], qty, px, c, today, &o.reason, None, None);
                         bot["state"]["paper"]["entry_bar_time"] = json!(bar_time);
@@ -2395,6 +2409,7 @@ pub async fn run_intraday(
                 if let Some(oq) = o.qty {
                     q = q.min(oq as i64);
                 }
+                q = exposure::cap_buy_qty_and_log(state, bot, &sym, q, est * (1.0 + headroom)).await;
                 q
             } else {
                 if bot["state"]["live"]["pending"]

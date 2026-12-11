@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 use crate::auth::extractors::AuthUser;
 use crate::auth::otp;
 use crate::autotrade::{
-    analytics, bots, executor, extractors, multi_daytrade, protections, scalp, scheduler, semi,
-    telegram, webhook,
+    analytics, bots, executor, exposure, extractors, multi_daytrade, protections, scalp, scheduler,
+    semi, telegram, webhook,
 };
 use crate::errors::{ApiError, ApiResult};
 use crate::market::models::Market;
@@ -26,6 +26,7 @@ pub fn router() -> Router<AppState> {
         .route("/halt", post(halt))
         .route("/resume", post(resume))
         .route("/overview", get(overview))
+        .route("/exposure-guard", get(get_exposure_guard).put(update_exposure_guard))
         .route("/extractors", get(list_extractors))
         .route("/extractors/preview", post(preview_extractor))
         .route("/bots", get(list_bots).post(create_bot))
@@ -123,6 +124,28 @@ async fn resume(
 async fn overview(State(state): State<AppState>, AuthUser(user): AuthUser) -> Json<Value> {
     let uid = user["id"].as_str().unwrap_or("");
     Json(analytics::build_overview_async(&state, uid).await)
+}
+
+async fn get_exposure_guard(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Json<Value> {
+    let uid = user["id"].as_str().unwrap_or("");
+    let user_bots = bots::list_for(&state, uid);
+    Json(exposure::build_exposure_overview(&state, uid, &user_bots))
+}
+
+async fn update_exposure_guard(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    body: Option<Json<Value>>,
+) -> ApiResult<Json<Value>> {
+    let uid = user["id"].as_str().unwrap_or("");
+    let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let cfg = exposure::ExposureGuardConfig::from_value(&body)?;
+    exposure::save_config(&state, uid, &cfg)?;
+    let user_bots = bots::list_for(&state, uid);
+    Ok(Json(exposure::build_exposure_overview(&state, uid, &user_bots)))
 }
 
 async fn list_extractors(AuthUser(_user): AuthUser) -> Json<Value> {

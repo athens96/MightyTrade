@@ -2,6 +2,7 @@ pub mod analytics;
 pub mod bots;
 pub mod dca;
 pub mod executor;
+pub mod exposure;
 pub mod extractors;
 pub mod multi_daytrade;
 pub mod notifier;

@@ -3,7 +3,7 @@
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::autotrade::{bots, semi};
+use crate::autotrade::{bots, exposure, semi};
 use crate::state::AppState;
 
 pub const USD_KRW_REF: f64 = 1380.0;
@@ -944,12 +944,26 @@ pub fn enrich_public_bot_names(
 pub async fn build_overview_async(state: &AppState, uid: &str) -> Value {
     let user_bots = bots::list_for(state, uid);
     let resolved = resolve_names_for_bots(state, uid, &user_bots).await;
-    build_overview_inner(&user_bots, Some(&resolved))
+    let mut ov = build_overview_inner(&user_bots, Some(&resolved));
+    if let Some(obj) = ov.as_object_mut() {
+        obj.insert(
+            "exposure_guard".to_string(),
+            exposure::build_exposure_overview(state, uid, &user_bots),
+        );
+    }
+    ov
 }
 
 pub fn build_overview(state: &AppState, uid: &str) -> Value {
     let user_bots = bots::list_for(state, uid);
-    build_overview_inner(&user_bots, None)
+    let mut ov = build_overview_inner(&user_bots, None);
+    if let Some(obj) = ov.as_object_mut() {
+        obj.insert(
+            "exposure_guard".to_string(),
+            exposure::build_exposure_overview(state, uid, &user_bots),
+        );
+    }
+    ov
 }
 
 fn build_overview_inner(
@@ -1135,6 +1149,115 @@ fn build_overview_inner(
             "items": scorecard,
         },
     })
+}
+
+/// Aggregates real/semi-auto bot fill slippage records for a given market ("KR" or "US")
+/// so the Quant Lab backtester can automatically calibrate its slippage assumption from real fills.
+pub fn compute_slippage_calibration(user_bots: &[Value], market: &str) -> Value {
+    let m_up = market.trim().to_uppercase();
+    let mut market_bps: Vec<f64> = Vec::new();
+    let mut all_bps: Vec<f64> = Vec::new();
+    let mut bot_count = 0usize;
+
+    for b in user_bots {
+        let bm = b
+            .get("market")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_uppercase();
+        let fills = b["state"]["live"]
+            .get("fills")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut had_fill = false;
+        for f in &fills {
+            if let Some(bps) = f.get("slippage_bps").and_then(|v| v.as_f64()) {
+                if bps.is_finite() {
+                    all_bps.push(bps);
+                    if bm == m_up {
+                        market_bps.push(bps);
+                        had_fill = true;
+                    }
+                }
+            }
+        }
+        if had_fill {
+            bot_count += 1;
+        }
+    }
+
+    let (mut samples, scope) = if !market_bps.is_empty() {
+        (market_bps, m_up.as_str())
+    } else if !all_bps.is_empty() {
+        (all_bps, "ALL")
+    } else {
+        (Vec::new(), m_up.as_str())
+    };
+
+    if samples.is_empty() {
+        return json!({
+            "market": m_up,
+            "scope": scope,
+            "has_live_data": false,
+            "sample_count": 0,
+            "bot_count": 0,
+            "avg_slippage_bps": Value::Null,
+            "median_slippage_bps": Value::Null,
+            "p75_slippage_bps": Value::Null,
+            "recommended_slippage_pct": 0.05,
+            "conservative_slippage_pct": 0.08,
+            "note": "아직 실전 체결 기록이 없어 기본값 0.05% (5.0bps)를 안내합니다. 실거래·반자동 체결이 쌓이면 자동으로 실전 평균을 제안합니다.",
+        });
+    }
+
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let n = samples.len();
+    let avg_bps = samples.iter().sum::<f64>() / n as f64;
+    let median_bps = if n % 2 == 1 {
+        samples[n / 2]
+    } else {
+        (samples[n / 2 - 1] + samples[n / 2]) / 2.0
+    };
+    let p75_idx = ((n as f64 - 1.0) * 0.75).round() as usize;
+    let p75_bps = samples[p75_idx.min(n - 1)];
+
+    // Clamp recommended pct safely: even if fills were favorable (negative bps), keep >= 0.01% floor
+    let rec_pct = round_n((avg_bps.max(1.0) / 100.0).clamp(0.01, 2.0), 4);
+    let cons_pct = round_n((p75_bps.max(avg_bps).max(1.0) / 100.0).clamp(0.01, 2.5), 4);
+    let scope_lbl = if scope == "ALL" {
+        "전체 시장 실전 체결"
+    } else if scope == "KR" {
+        "국내 실전 체결"
+    } else {
+        "미국 실전 체결"
+    };
+    let note = format!(
+        "{scope_lbl} {n}건 기준 평균 슬리피지 {:.1}bps ({:.3}%) · 보수적 75% 구간 {:.1}bps ({:.3}%)",
+        round_n(avg_bps, 2),
+        rec_pct,
+        round_n(p75_bps, 2),
+        cons_pct
+    );
+
+    json!({
+        "market": m_up,
+        "scope": scope,
+        "has_live_data": true,
+        "sample_count": n,
+        "bot_count": bot_count,
+        "avg_slippage_bps": round_n(avg_bps, 2),
+        "median_slippage_bps": round_n(median_bps, 2),
+        "p75_slippage_bps": round_n(p75_bps, 2),
+        "recommended_slippage_pct": rec_pct,
+        "conservative_slippage_pct": cons_pct,
+        "note": note,
+    })
+}
+
+pub fn live_slippage_calibration(state: &AppState, uid: &str, market: &str) -> Value {
+    let user_bots = bots::list_for(state, uid);
+    compute_slippage_calibration(&user_bots, market)
 }
 
 #[cfg(test)]

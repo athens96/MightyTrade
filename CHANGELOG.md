@@ -2,6 +2,19 @@
 
 이 프로젝트의 주요 변경 사항은 [Semantic Versioning](https://semver.org/lang/ko/) 규칙에 따라 기록됩니다.
 
+## [0.8.0] - 2026-12-11
+
+### Added
+- **현실적 체결·슬리피지 시뮬레이터 및 실전 슬리피지 자동 보정 (`MT-41`)**:
+  - **동적 체결 시뮬레이션 (`quant/engine.rs`, `QuantPage.tsx`, `BacktestView.tsx`)**: 고정 슬리피지 외에 당일 거래량 참여율 기반 제곱근 시장 충격(`vol_impact_coeff`), 일중 변동폭 스프레드(`vol_spread_factor`), KRX/미국 거래소 호가 단위 불리 보정(`ticks::round_price`), 지정가 미체결 시뮬레이션(`strict_limit_fill`), 당일 거래량 최대 참여 비중 상한(`max_participation_pct`) 및 체결 품질 리포트 제공 (기본 레거시 모드 100% 패리티 유지).
+  - **실전 봇 슬리피지 자동 보정 (`autotrade/analytics.rs`, `quant/data.rs`, `quant/routes.rs`)**: 실거래·반자동 봇 체결 기록(`fills`)의 시장별 평균·중앙값·75% 구간 슬리피지를 `/api/quant/defaults`에 자동 집계하고, 퀀트 랩 원클릭 `[실전 평균 적용]` 및 백테스트 `use_live_slippage` 역반영 지원.
+- **미래 데이터 참조(Look-ahead Bias) 및 시점 정합성 자동 감사 스위트 (`MT-41`)**:
+  - `quant/lookahead_audit.rs`: 내장 18종 전략 전체(스윙 7 + 퀀트151 3 + 단타 8), 7종 알고리즘 단타 추출기, 스크리너 지표 및 백테스트 체결 인과성에 대해 미래 봉 급등/급락 변조 및 일봉 강제 절단 불변성 자동 감사 테스트 구축.
+- **알파·추출기 팩터 검증 랩 (`IC · RankIC · 5분위 수익률 · 회전율`, `MT-41`)**:
+  - `quant/factor_lab.rs`, `FactorLabView.tsx`: `GET /api/quant/factors/catalog` 및 `POST /api/quant/factors/validate` 신설. 단타 추출기 6종과 스크리너·퀀트 알파 4종(총 10종 순수 가격·거래량 Point-in-Time 팩터)의 선행 수익률 상관도(IC·RankIC·ICIR), 5분위(Q1~Q5) 수익률 격차, 단조성, 상위 20% 회전율 및 쉬운 한글 판정 제공.
+- **다중 봇 계좌 통합 노출 가드 (`Cross-Bot Exposure Guard`, `MT-41`)**:
+  - `autotrade/exposure.rs`, `ExposureGuardPanel.tsx`: `GET/PUT /api/autotrade/exposure-guard` 및 통합 관제 `🛡️ 노출 가드` 탭 신설. 실제(실거래·반자동) vs 가상(모의), 국내(KR) vs 미국(US)을 분리 집계(보유 포지션 + 미체결 매수 주문 합산)해 단일 종목 금액·비중, 계좌 총 투자금, 동시 보유 종목 수, 동일 섹터 비중 상한을 초과하는 전 봇(스윙·단타·멀티단타·스캘핑·리밸런싱·순환매·적립식)의 신규 매수를 자동 축소·차단.
+
 ## [0.7.7] - 2026-12-11
 
 ### Fixed & Improved

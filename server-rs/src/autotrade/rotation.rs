@@ -5,7 +5,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
 use crate::account::toss_account::account_client;
-use crate::autotrade::{bots, protections, rebalance as rebal};
+use crate::autotrade::{bots, exposure, protections, rebalance as rebal};
 use crate::errors::{ApiError, ApiResult};
 use crate::market::{self, extras::normalize, models::{Interval, Market}};
 use crate::quant::data::cost_defaults;
@@ -535,11 +535,12 @@ pub async fn run_paper(state: &AppState, bot: &mut Value, today: &str) -> ApiRes
                     let px = d.open_prices.get(s).copied().unwrap_or(0.0) * (1.0 + slip);
                     let unit = px * (1.0 + comm);
                     let cash_now = bot["state"]["paper"]["cash"].as_f64().unwrap_or(0.0);
-                    let qty = if unit > 0.0 {
+                    let raw_qty = if unit > 0.0 {
                         diff.min((cash_now / unit).floor() as i64)
                     } else {
                         0
                     };
+                    let qty = exposure::cap_buy_qty_and_log(state, bot, s, raw_qty, unit).await;
                     if qty > 0 {
                         bot["state"]["paper"]["cash"] = json!(cash_now - (qty as f64) * unit);
                         let old_ep = bot["state"]["paper"]["positions"]
@@ -848,11 +849,12 @@ pub async fn run_live(state: &AppState, bot: &mut Value, today: &str) -> ApiResu
                 }
                 let px = prices.get(s).copied().unwrap_or(0.0);
                 let unit = px * (1.0 + headroom);
-                let qty = if unit > 0.0 {
+                let raw_qty = if unit > 0.0 {
                     diff.min((budget / unit).floor() as i64)
                 } else {
                     0
                 };
+                let qty = exposure::cap_buy_qty_and_log(state, bot, s, raw_qty, unit).await;
                 if qty <= 0 {
                     continue;
                 }

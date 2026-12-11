@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use crate::account::toss_account::account_client;
-use crate::autotrade::{bots, protections};
+use crate::autotrade::{bots, exposure, protections};
 use crate::errors::{ApiError, ApiResult};
 use crate::market::{self, extras::normalize, models::{Candle, Interval, Market}};
 use crate::quant::data::cost_defaults;
@@ -446,7 +446,8 @@ pub async fn run_paper(state: &AppState, bot: &mut Value, today: &str) -> ApiRes
                 } else {
                     0
                 };
-                let qty = diff.min(max_q);
+                let raw_qty = diff.min(max_q);
+                let qty = exposure::cap_buy_qty_and_log(state, bot, s, raw_qty, unit_cost).await;
                 if qty > 0 {
                     bot["state"]["paper"]["cash"] = json!(cash_now - (qty as f64) * unit_cost);
                     let old_ep = bot["state"]["paper"]["positions"]
@@ -946,11 +947,12 @@ pub async fn run_live(state: &AppState, bot: &mut Value, today: &str) -> ApiResu
                     continue;
                 }
                 let unit = prices[s] * (1.0 + headroom);
-                let qty = if unit > 0.0 {
+                let raw_qty = if unit > 0.0 {
                     diff.min((budget / unit).floor() as i64)
                 } else {
                     0
                 };
+                let qty = exposure::cap_buy_qty_and_log(state, bot, s, raw_qty, unit).await;
                 if qty <= 0 {
                     bots::log(
                         state,

@@ -33,6 +33,46 @@ export interface StrategyMeta {
   params: StrategyParam[]
 }
 
+export interface LiveSlippageCalibration {
+  market: Market
+  scope: string
+  has_live_data: boolean
+  sample_count: number
+  bot_count: number
+  avg_slippage_bps: number | null
+  median_slippage_bps: number | null
+  p75_slippage_bps: number | null
+  recommended_slippage_pct: number
+  conservative_slippage_pct: number
+  note: string
+}
+
+export interface ExecutionModelConfig {
+  realistic: boolean
+  market?: Market
+  vol_impact_coeff?: number
+  vol_spread_factor?: number
+  max_participation_pct?: number
+  tick_round?: boolean
+  strict_limit_fill?: boolean
+  limit_buffer_bps?: number
+}
+
+export interface ExecutionStats {
+  realistic: boolean
+  tick_round: boolean
+  strict_limit_fill: boolean
+  fills_count: number
+  avg_effective_slippage_bps: number
+  max_effective_slippage_bps: number
+  avg_tick_impact_bps: number
+  unfilled_limit_orders: number
+  volume_capped_fills: number
+  max_volume_participation_pct: number
+  total_slippage_cost: number
+  summary_ko: string
+}
+
 export interface CostDefaults {
   capital: number
   currency: string
@@ -40,6 +80,7 @@ export interface CostDefaults {
   commission_source: 'toss' | 'default'
   tax_pct: number
   slippage_pct: number
+  live_slippage?: LiveSlippageCalibration
 }
 
 type N = number | null
@@ -185,6 +226,8 @@ export interface BacktestRequest {
   params: Record<string, number>
   risk?: RiskRules
   market_timing?: MarketTimingRules
+  execution?: ExecutionModelConfig
+  use_live_slippage?: boolean
   period: Period
   capital: number
   commission_pct: number
@@ -226,6 +269,9 @@ export interface BacktestResult {
   chart_indicators: IndicatorConfig[]
   warnings: string[]
   risk_audit?: RiskAudit
+  execution?: ExecutionModelConfig
+  execution_stats?: ExecutionStats
+  live_slippage_applied?: boolean
   equity: EquityPoint[]
   metrics: Metrics
   benchmark: Metrics
@@ -413,6 +459,9 @@ export interface PortfolioBacktestResult {
   period: { start: number; end: number }
   warnings: string[]
   risk_audit?: RiskAudit
+  execution?: ExecutionModelConfig
+  execution_stats?: ExecutionStats
+  live_slippage_applied?: boolean
   equity: EquityPoint[]
   metrics: Metrics & { rebalances: number }
   benchmark: Metrics
@@ -612,6 +661,103 @@ export interface ArenaResult {
   items: ArenaRow[]
 }
 
+export interface FactorMeta {
+  id: string
+  group: 'extractor' | 'alpha'
+  name: string
+  badge: string
+  summary: string
+  description: string
+  default_horizons: number[]
+  warmup_bars: number
+}
+
+export interface FactorCatalogResponse {
+  factors: FactorMeta[]
+  universes: Record<Market, ScreenerUniverseMeta[]>
+  default_horizons: number[]
+  pit_note: string
+}
+
+export interface FactorQuintileRow {
+  quintile: number
+  label: string
+  avg_return_pct: number
+  cum_return_pct: number
+  win_rate_pct: number
+  samples: number
+}
+
+export interface FactorIcPoint {
+  date: string
+  ic: number | null
+  rank_ic: number | null
+  cum_rank_ic: number
+  spread_pct: number
+  n: number
+}
+
+export interface FactorHorizonReport {
+  horizon_days: number
+  eval_dates: number
+  mean_ic: number
+  std_ic: number
+  icir: number
+  ic_positive_pct: number
+  mean_rank_ic: number
+  std_rank_ic: number
+  rank_icir: number
+  rank_ic_tstat: number
+  rank_ic_positive_pct: number
+  long_short_spread_pct: number
+  monotonicity: number
+  top_quintile_turnover_pct: number
+  quintiles: FactorQuintileRow[]
+  ic_series: FactorIcPoint[]
+}
+
+export interface FactorValidationRequest {
+  market: Market
+  factor: string
+  universe: string
+  symbols?: string | string[]
+  period?: '1y' | '3y' | '5y'
+  horizons?: number[]
+  rebalance_step?: number
+}
+
+export interface FactorValidationResult {
+  market: Market
+  universe: string
+  period: string
+  data_source: string
+  elapsed_sec: number
+  rebalance_step_days: number
+  symbols_used: number
+  date_range: { start: string | null; end: string | null }
+  eval_dates: number
+  primary_horizon_days: number
+  factor: {
+    id: string
+    group: 'extractor' | 'alpha'
+    name: string
+    badge: string
+    summary: string
+    description: string
+  }
+  verdict: {
+    grade: 'STRONG' | 'MODERATE' | 'WEAK' | 'INVERSE'
+    label: string
+    summary_ko: string
+  }
+  horizons: FactorHorizonReport[]
+  latest_snapshot: {
+    date: string
+    top5: { symbol: string; name: string; score: number; price: number }[]
+    bottom5: { symbol: string; name: string; score: number; price: number }[]
+  }
+}
+
 export const quantApi = {
   strategies: () => api<{ items: StrategyMeta[]; objectives: Record<string, string> }>('/quant/strategies'),
   optimize: (req: GridRequest) => api<OptimizeResult>('/quant/optimize', { method: 'POST', json: req }),
@@ -636,4 +782,6 @@ export const quantApi = {
     cadence?: 'weekly' | 'biweekly' | 'monthly'
     period?: '1y' | '3y' | '5y'
   }) => api<RotationBacktestResult>('/quant/screener/rotation-backtest', { method: 'POST', json: req }),
+  factorCatalog: () => api<FactorCatalogResponse>('/quant/factors/catalog'),
+  factorValidate: (req: FactorValidationRequest) => api<FactorValidationResult>('/quant/factors/validate', { method: 'POST', json: req }),
 }

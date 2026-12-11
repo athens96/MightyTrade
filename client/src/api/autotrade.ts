@@ -469,6 +469,55 @@ export interface OverviewSheetRow {
   tripped: boolean
 }
 
+export interface ExposureGuardConfig {
+  enabled: boolean
+  enforce_paper: boolean
+  max_symbol_krw: number
+  max_symbol_usd: number
+  max_symbol_weight_pct: number
+  max_total_invested_krw: number
+  max_total_invested_usd: number
+  max_concurrent_symbols: number
+  max_sector_weight_pct: number
+}
+
+export interface ExposureSymbolRow {
+  symbol: string
+  sector: string
+  exposure: number
+  weight_pct: number
+  bots: string[]
+  bot_count: number
+  at_limit: boolean
+}
+
+export interface ExposureSectorRow {
+  sector: string
+  exposure: number
+  weight_pct: number
+  at_limit: boolean
+}
+
+export interface ExposureScopeSnapshot {
+  market: Market
+  currency: 'KRW' | 'USD'
+  funding: BotFunding
+  bots_count: number
+  total_capital: number
+  total_invested: number
+  held_symbols_count: number
+  max_total_invested: number
+  total_utilization_pct: number | null
+  symbols: ExposureSymbolRow[]
+  sectors: ExposureSectorRow[]
+}
+
+export interface ExposureGuardOverview {
+  config: ExposureGuardConfig
+  real: { KR: ExposureScopeSnapshot; US: ExposureScopeSnapshot }
+  virtual: { KR: ExposureScopeSnapshot; US: ExposureScopeSnapshot }
+}
+
 export interface AutotradeOverview {
   total_bots: number
   enabled_bots: number
@@ -491,11 +540,15 @@ export interface AutotradeOverview {
     avg_slippage_bps: number | null
     items: OverviewScorecardItem[]
   }
+  exposure_guard?: ExposureGuardOverview
 }
 
 export const autotradeApi = {
   status: () => api<{ halted: boolean; scheduler: { running: boolean; last_tick: string | null; error: string | null } }>('/autotrade/status'),
   overview: () => api<AutotradeOverview>('/autotrade/overview'),
+  exposureGuard: () => api<ExposureGuardOverview>('/autotrade/exposure-guard'),
+  updateExposureGuard: (cfg: ExposureGuardConfig) =>
+    api<ExposureGuardOverview>('/autotrade/exposure-guard', { method: 'PUT', json: cfg }),
   extractors: () => api<{ extractors: ExtractorMeta[]; universes: Record<Market, ScreenerUniverseMeta[]> }>('/autotrade/extractors'),
   previewExtractor: (body: {
     market: Market
