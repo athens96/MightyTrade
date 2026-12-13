@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
-import { marketApi, type FlowRecord, type OrderBook, type StockResearch, type Tick } from '../../api/market'
+import { useCallback, useEffect, useState } from 'react'
+import { marketApi, type OrderBook, type Tick } from '../../api/market'
 import type { Market } from '../../api/types'
 import type { StreamState } from '../../hooks/useRealtime'
 import { formatTickTime } from '../../lib/marketRefresh'
-import { earningsDdayBadge, formatRatio, formatSignedPct, macroTone, safeHttpUrl } from '../../lib/researchHub'
+import { flowSum } from '../../lib/researchHub'
+import Research from '../research/ResearchPanels'
+import { useMarketResource } from '../../hooks/useMarketResource'
 import { compact, priceFormatter } from '../chart/format'
 import CommitteePanel from '../ai/CommitteePanel'
 import OrderTicket from '../trading/OrderTicket'
@@ -77,21 +79,17 @@ function Ticks({ ticks, market }: { ticks: Tick[]; market: Market }) {
 }
 
 function Flow({ symbol }: { symbol: string }) {
-  const [rows, setRows] = useState<FlowRecord[] | null>(null)
-  const [error, setError] = useState('')
-  useEffect(() => {
-    setRows(null)
-    setError('')
-    marketApi.investorFlow(symbol, 20).then((r) => setRows(r.records)).catch((e) => setError(e.message))
-  }, [symbol])
+  const load = useCallback((signal: AbortSignal) =>
+    marketApi.investorFlow(symbol, 20, signal).then(r => r.records), [symbol])
+  const { data: rows, error } = useMarketResource(symbol, load)
   if (error) return <p className="muted small">{error}</p>
   if (!rows) return <p className="muted small">불러오는 중…</p>
   const v = (n: number | null) => (n === null ? '-' : `${n > 0 ? '+' : ''}${compact(n)}`)
   const c = (n: number | null) => (!n ? '' : n > 0 ? 'up' : 'down')
-  const sum = (k: 'individual' | 'foreigner' | 'institution', days: number) => rows.slice(0, days).reduce((a, r) => a + (r[k] ?? 0), 0)
+  const sum = (k: 'individual' | 'foreigner' | 'institution', days: number) => flowSum(rows, k, days)
   return (
     <>
-      <p className="muted small">순매수 수량 (주). 빨강 = 순매수, 파랑 = 순매도</p>
+      <p className="muted small">순매수 수량(주) · 빨강은 순매수, 파랑은 순매도입니다. 일부 날짜의 자료가 없으면 합계를 비워 둡니다.</p>
       <table className="ticks flow">
         <thead>
           <tr><th>날짜</th><th>개인</th><th>외국인</th><th>기관</th></tr>
@@ -117,157 +115,6 @@ function Flow({ symbol }: { symbol: string }) {
         <p className="small">외국인 보유율 <b>{rows[0].foreign_holding_pct.toFixed(2)}%</b></p>
       )}
     </>
-  )
-}
-
-function Research({ market, symbol }: { market: Market; symbol: string }) {
-  const [data, setData] = useState<StockResearch | null>(null)
-  const [error, setError] = useState('')
-  const [loading, setLoading] = useState(true)
-  const [reloadKey, setReloadKey] = useState(0)
-  const prevKey = useRef(`${market}:${symbol}`)
-
-  useEffect(() => {
-    let alive = true
-    const curKey = `${market}:${symbol}`
-    if (prevKey.current !== curKey) {
-      prevKey.current = curKey
-      setData(null)
-    }
-    setLoading(true)
-    setError('')
-    marketApi
-      .research(market, symbol)
-      .then((r) => {
-        if (!alive) return
-        setData(r)
-        setLoading(false)
-      })
-      .catch((e) => {
-        if (!alive) return
-        setError((e as Error).message || '리서치 데이터를 불러오지 못했습니다.')
-        setLoading(false)
-      })
-    return () => {
-      alive = false
-    }
-  }, [market, symbol, reloadKey])
-
-  if (error && !data) {
-    return (
-      <div className="research-card">
-        <p className="error small" style={{ margin: '0 0 8px' }}>{error}</p>
-        <button type="button" className="small" onClick={() => setReloadKey((k) => k + 1)}>
-          ↻ 다시 시도
-        </button>
-      </div>
-    )
-  }
-  if (!data) return <p className="muted small">리서치 데이터 불러오는 중…</p>
-
-  const e = data.earnings
-  const edBadge = earningsDdayBadge(e.days_until_earnings, e.next_earnings_date)
-  return (
-    <div className="research-hub">
-      <div className="account-head" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
-        <span className="muted small">
-          {error ? `⚠️ 갱신 실패 (${error})` : loading ? '최신 데이터 갱신 중…' : '종목·거시 통합 리서치'}
-        </span>
-        <button
-          type="button"
-          className="small"
-          disabled={loading}
-          title="거시 지표, 실적 일정, 최신 뉴스를 다시 불러옵니다"
-          onClick={() => setReloadKey((k) => k + 1)}
-        >
-          {loading ? '갱신 중…' : '↻ 새로고침'}
-        </button>
-      </div>
-      <div className="research-card" title={data.macro.summary}>
-        <div className="research-card-head">
-          <span className="small"><b>🌡️ 거시 시장 온도</b></span>
-          <span className={`risk-audit-badge ${macroTone(data.macro.temperature)}`}>{data.macro.temperature_label}</span>
-        </div>
-        <div className="research-macro-grid">
-          {data.macro.indicators.map((ind) => (
-            <div key={ind.id} className="research-kv" title={ind.help}>
-              <span className="muted small">{ind.name}</span>
-              <b>
-                {ind.value !== null ? `${ind.value.toLocaleString()}${ind.unit}` : '-'}{' '}
-                {ind.change_pct !== null && (
-                  <small className={ind.change_pct > 0 ? 'up' : ind.change_pct < 0 ? 'down' : 'muted'}>
-                    {ind.change_pct > 0 ? '+' : ''}{ind.change_pct.toFixed(1)}%
-                  </small>
-                )}
-              </b>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      <div className="research-card">
-        <div className="research-card-head">
-          <span className="small"><b>📅 실적 · 배당 · 핵심 재무</b></span>
-          <span className={`research-badge ${edBadge.tone}`} title={edBadge.help}>{edBadge.text}</span>
-        </div>
-        <div className="research-macro-grid">
-          <div className="research-kv" title="배당을 받기 위해 주식을 들고 있어야 하는 기준 직전일입니다">
-            <span className="muted small">배당락일</span>
-            <b>{e.ex_dividend_date ?? '-'}</b>
-          </div>
-          <div className="research-kv" title="최근 매출 성장률(전년 동기 대비)">
-            <span className="muted small">매출 성장률</span>
-            <b className={(e.revenue_growth_pct ?? 0) > 0 ? 'up' : (e.revenue_growth_pct ?? 0) < 0 ? 'down' : ''}>
-              {formatSignedPct(e.revenue_growth_pct)}
-            </b>
-          </div>
-          <div className="research-kv" title="주당순이익(EPS) 성장률(전년 동기 대비)">
-            <span className="muted small">EPS 성장률</span>
-            <b className={(e.eps_growth_pct ?? 0) > 0 ? 'up' : (e.eps_growth_pct ?? 0) < 0 ? 'down' : ''}>
-              {formatSignedPct(e.eps_growth_pct)}
-            </b>
-          </div>
-          <div className="research-kv" title="주가수익비율(PER) · 낮을수록 이익 대비 저평가">
-            <span className="muted small">PER / PBR</span>
-            <b>{formatRatio(e.per, '배')} / {formatRatio(e.pbr, '배')}</b>
-          </div>
-          <div className="research-kv" title="자기자본이익률(ROE) · 자본으로 얼마나 돈을 잘 버는지">
-            <span className="muted small">ROE / 배당률</span>
-            <b>{formatRatio(e.roe, '%')} / {formatRatio(e.dividend_yield_pct, '%')}</b>
-          </div>
-          <div className="research-kv" title="로컬 SQLite 영구 캐시에 누적 저장된 일봉 데이터 수입니다 (429 API 제한 절감)">
-            <span className="muted small">로컬 시계열 캐시</span>
-            <b>{data.cache.cached_bars_1d.toLocaleString()}일봉</b>
-          </div>
-        </div>
-      </div>
-
-      <div className="research-card">
-        <div className="research-card-head">
-          <span className="small"><b>📰 종목 최근 뉴스</b></span>
-          <span className="muted small">{data.news.length}건</span>
-        </div>
-        {data.news.length === 0 ? (
-          <p className="muted small" style={{ margin: '4px 0 0' }}>최근 수집된 뉴스 헤드라인이 없습니다.</p>
-        ) : (
-          <ul className="research-news-list">
-            {data.news.map((n, i) => {
-              const safeHref = safeHttpUrl(n.link)
-              return (
-                <li key={i}>
-                  {safeHref ? (
-                    <a href={safeHref} target="_blank" rel="noopener noreferrer">{n.title}</a>
-                  ) : (
-                    <span>{n.title}</span>
-                  )}
-                  <small className="muted">{n.publisher}</small>
-                </li>
-              )
-            })}
-          </ul>
-        )}
-      </div>
-    </div>
   )
 }
 

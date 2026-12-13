@@ -180,6 +180,7 @@ async fn gather_stock_facts(
     let vix = mac["indicators"]
         .as_array()
         .and_then(|arr| arr.iter().find(|i| i["id"].as_str() == Some("vix")))
+        .filter(|i| i["stale"] != true)
         .and_then(|i| i["value"].as_f64());
     let headlines: Vec<String> = res_val["news"]
         .as_array()
@@ -216,10 +217,12 @@ async fn gather_stock_facts(
         div_yield: earn.get("dividend_yield_pct").and_then(|v| v.as_f64()),
         rev_growth: earn.get("revenue_growth_pct").and_then(|v| v.as_f64()),
         eps_growth: earn.get("eps_growth_pct").and_then(|v| v.as_f64()),
-        days_until_earnings: earn.get("days_until_earnings").and_then(|v| v.as_i64()),
-        next_earnings_date: earn.get("next_earnings_date").and_then(|v| v.as_str()).map(|s| s.to_string()),
-        macro_temp: mac.get("temperature").and_then(|v| v.as_str()).unwrap_or("neutral").to_string(),
-        macro_label: mac.get("temperature_label").and_then(|v| v.as_str()).unwrap_or("보통").to_string(),
+        days_until_earnings: earn.get("days_until_earnings").and_then(|v| v.as_i64()).filter(|d| *d >= 0 && earn["date_stale"] != true),
+        next_earnings_date: earn.get("next_earnings_date").and_then(|v| v.as_str())
+            .filter(|_| earn["date_stale"] != true && earn["days_until_earnings"].as_i64().is_some_and(|d| d >= 0))
+            .map(str::to_owned),
+        macro_temp: mac.get("temperature").and_then(|v| v.as_str()).unwrap_or("unknown").to_string(),
+        macro_label: mac.get("temperature_label").and_then(|v| v.as_str()).unwrap_or("판단 보류").to_string(),
         vix,
         headlines,
         order_context,
@@ -313,10 +316,10 @@ pub fn build_quant_committee(f: &StockFacts, fallback_note: Option<String>) -> V
     if let Some(eg) = f.eps_growth {
         if eg >= 15.0 {
             fund_score += 10;
-            fund_pts.push(format!("EPS 성장률 {eg:+.1}% 실적 탄력"));
+            fund_pts.push(format!("이익 성장률 {eg:+.1}%"));
         } else if eg < -10.0 {
             fund_score -= 10;
-            fund_pts.push(format!("EPS 성장률 {eg:+.1}% 이익 역성장"));
+            fund_pts.push(format!("이익 성장률 {eg:+.1}%"));
         }
     }
     if let Some(dy) = f.div_yield {
@@ -348,9 +351,10 @@ pub fn build_quant_committee(f: &StockFacts, fallback_note: Option<String>) -> V
             news_score -= 22;
             news_pts.push(format!("거시 공포 구간(VIX {:.1}) — 시장 전체 급변동 주의", f.vix.unwrap_or(34.0)));
         }
-        _ => {
+        "neutral" => {
             news_pts.push(format!("거시 환경 '{}' 정상 범위", f.macro_label));
         }
+        _ => news_pts.push("최근 VIX를 확인하지 못해 시장 변동성 판단을 보류합니다.".to_owned()),
     }
     if let Some(r20) = f.ret_20d_pct {
         if r20 >= 8.0 {
@@ -400,8 +404,11 @@ pub fn build_quant_committee(f: &StockFacts, fallback_note: Option<String>) -> V
         risk_score -= 15;
     }
     risk_score = risk_score.clamp(10, 95);
+    if f.days_until_earnings.is_none() {
+        risk_pts.push("다음 실적 발표일을 확인하지 못했습니다.".to_owned());
+    }
     if risk_pts.is_empty() {
-        risk_pts.push("특이 급변동·임박 실적 이벤트 없이 관리 가능한 위험 구간".to_string());
+        risk_pts.push("현재 확인한 자료에서 추가 경고가 없습니다.".to_owned());
     }
 
     // Bull vs Bear Adversarial Debate
@@ -418,10 +425,10 @@ pub fn build_quant_committee(f: &StockFacts, fallback_note: Option<String>) -> V
     if f.roe.is_some_and(|r| r >= 12.0) || f.eps_growth.is_some_and(|g| g >= 10.0) || f.per.is_some_and(|p| p > 0.0 && p <= 18.0) {
         bull_args.push(format!("재무 펀더멘털({fund_summary})이 중장기 하방을 뒷받침합니다."));
     } else {
-        bull_args.push(format!("거시 환경({})이 극단적 침체는 아니므로 선별적 접근이 가능합니다.", f.macro_label));
+        bull_args.push("매출과 이익이 함께 개선되는지 다음 공시에서 확인할 필요가 있습니다.".to_owned());
     }
     if let Some(h) = f.headlines.first() {
-        bull_args.push(format!("최신 이슈(\"{h}\") 등 시장 주목도가 살아 있습니다."));
+        bull_args.push(format!("관련 기사 ‘{h}’의 내용과 공시 원문을 함께 확인해 보세요."));
     } else {
         bull_args.push("명확한 손절선(ATR 기반)과 분할 매수를 지키면 손익비를 통제할 수 있습니다.".to_string());
     }
@@ -498,7 +505,7 @@ pub fn build_quant_committee(f: &StockFacts, fallback_note: Option<String>) -> V
         format!("리스크 기준: 일평균 변동폭 ATR {} · 거시 온도 {}", f.atr_pct.map(|v| format!("{v:.1}%")).unwrap_or_else(|| "-".into()), f.macro_label),
     ];
     if let Some(ref ed) = f.next_earnings_date {
-        watch_points.push(format!("다음 실적 예정일: {ed} (D-{})", f.days_until_earnings.unwrap_or(0)));
+        watch_points.push(format!("다음 실적 예정일 {ed}"));
     } else {
         watch_points.push("분할 매수·손절 보호막·계좌 통합 노출 한도를 함께 적용하세요.".to_string());
     }
@@ -565,7 +572,7 @@ async fn run_llm_committee(creds: &LlmRuntimeCreds, f: &StockFacts) -> Result<Va
 - 수익률: 5일 {:?}%, 20일 {:?}%, 60일 {:?}%\n\
 - 이동평균: 20일 {:?}, 60일 {:?}, 200일 {:?}\n\
 - 지표: RSI(14) {:?}, RSI(2) {:?}, ATR% {:?}, 거래량비율 {:?}x, 52주고점대비 {:?}%\n\
-- 재무: PER {:?}, PBR {:?}, ROE {:?}%, 배당률 {:?}%, 매출성장 {:?}%, EPS성장 {:?}%\n\
+- 재무: PER {:?}, PBR {:?}, ROE {:?}%, 배당률 {:?}%, 매출성장 {:?}%, 이익성장 {:?}%\n\
 - 실적일정: 다음 실적일 {:?} (D-{:?})\n\
 - 거시환경: {} (VIX {:?})\n\
 - {order_line}\n\

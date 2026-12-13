@@ -207,6 +207,9 @@ async fn stock_research(
 ) -> ApiResult<impl IntoResponse> {
     let market = Market::parse(q.market.as_deref().unwrap_or(""))?;
     let symbol = parse_symbol(q.symbol.as_deref())?;
+    if !market.validate_symbol(&symbol) || symbol.contains("..") {
+        return Err(ApiError::bad_request("invalid_symbol", "시장을 확인하고 종목 코드를 다시 입력하세요."));
+    }
     Ok(no_store(research::get_stock_research(&state, market, &symbol).await))
 }
 

@@ -266,8 +266,12 @@ impl OhlcvCache {
         let now = Utc::now().timestamp();
         let conn = self.conn.lock();
         let _ = conn.execute(
-            "INSERT OR REPLACE INTO earnings_events (market, symbol, earnings_date, source, updated_ts)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO earnings_events (market, symbol, earnings_date, source, updated_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(market, symbol) DO UPDATE SET
+                 earnings_date = excluded.earnings_date, source = excluded.source,
+                 updated_ts = excluded.updated_ts
+             WHERE earnings_events.source <> 'manual' OR excluded.source = 'manual'",
             params![&mkt, &sym, earnings_date, source, now],
         );
     }

@@ -3,6 +3,7 @@ pub mod extras;
 pub mod mock;
 pub mod models;
 pub mod ohlcv_cache;
+mod public_http;
 pub mod research;
 pub mod routes;
 pub mod toss;

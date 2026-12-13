@@ -1,7 +1,7 @@
 //! Toss-only extras (KOSPI/KOSDAQ overview, session calendar, warnings, investor flow, orderbook)
 //! and Toss numeric JSON normalization shared with Account & Trading.
 
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -244,19 +244,9 @@ pub fn session_status(market: &str, cal: &Value, now: DateTime<Utc>) -> Value {
     })
 }
 
-fn market_local_date(market: &str, now: DateTime<Utc>) -> String {
-    if market == "KR" {
-        let kst = FixedOffset::east_opt(9 * 3600).unwrap();
-        now.with_timezone(&kst).date_naive().to_string()
-    } else {
-        let et = crate::integrations::kiwoom::us_eastern_offset_utc(now);
-        now.with_timezone(&et).date_naive().to_string()
-    }
-}
-
 pub async fn calendar(state: &AppState, user_id: &str, market: &str) -> ApiResult<Value> {
     let broker = crate::users::credentials::active_broker(state, user_id).as_str();
-    let today = market_local_date(market, Utc::now());
+    let today = Market::parse(market)?.local_date(Utc::now());
     let key = format!("{user_id}:{broker}:calendar:{market}:{today}");
     if let Some(hit) = state.market_extras.get(&key) {
         return Ok(hit);
@@ -519,7 +509,7 @@ pub async fn orderbook(state: &AppState, user_id: &str, market: Market, symbol: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use chrono::{FixedOffset, TimeZone};
 
     #[test]
     fn supports_overnight_alias_and_kst_midnight_regular_session() {

@@ -168,6 +168,25 @@ fn sqlite_ohlcv_cache_persists_and_merges_incrementally() {
 }
 
 #[test]
+fn manual_earnings_are_not_overwritten_by_automatic_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = OhlcvCache::open(dir.path()).unwrap();
+    cache.set_earnings_date("KR", "005930", "2026-12-15", "manual");
+    let original = cache.get_earnings_date("KR", "005930");
+    cache.set_earnings_date("KR", "005930", "2026-12-23", "yahoo");
+    assert_eq!(cache.get_earnings_date("KR", "005930"), original);
+    cache.set_earnings_date("KR", "005930", "2026-12-16", "manual");
+    assert_eq!(cache.get_earnings_date("KR", "005930").unwrap().0, "2026-12-16");
+}
+
+#[test]
+fn missing_vix_is_not_a_normal_market_signal() {
+    for vix in [None, Some(f64::NAN), Some(0.0), Some(-2.0)] {
+        assert_eq!(classify_macro_temperature(vix).0, "unknown");
+    }
+}
+
+#[test]
 fn earnings_avoidance_guard_and_macro_temperature_work() {
     assert_eq!(classify_macro_temperature(Some(14.2)).0, "calm");
     assert_eq!(classify_macro_temperature(Some(19.5)).0, "neutral");
@@ -214,6 +233,13 @@ async fn research_hub_and_bot_earnings_guard_endpoints_work() {
     assert_eq!(st, StatusCode::OK, "research failed: {res}");
     assert_eq!(res["symbol"], "NVDA");
     assert_eq!(res["earnings"]["next_earnings_date"], "2026-12-10");
+    assert_eq!(res["earnings"]["date_source"], "manual");
+    assert_eq!(res["sources"]["news"], "mock");
+    assert_eq!(res["sources"]["fundamentals"], "mock");
+    let (bad, _) = c
+        .req("GET", "/api/market/research?market=US&symbol=..", None)
+        .await;
+    assert_eq!(bad, StatusCode::BAD_REQUEST);
     assert!(!res["news"].as_array().unwrap().is_empty());
     assert!(res["macro"]["temperature"].is_string());
 

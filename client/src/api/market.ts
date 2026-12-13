@@ -34,6 +34,9 @@ export interface MacroIndicator {
   symbol: string
   value: number | null
   change_pct: number | null
+  change_bp?: number | null
+  as_of?: string | null
+  stale?: boolean
   unit: string
   help: string
 }
@@ -41,7 +44,7 @@ export interface MacroIndicator {
 export interface MacroSnapshot {
   source: string
   updated_at: string
-  temperature: 'calm' | 'neutral' | 'caution' | 'fear'
+  temperature: 'calm' | 'neutral' | 'caution' | 'fear' | 'unknown'
   temperature_label: string
   summary: string
   indicators: MacroIndicator[]
@@ -51,8 +54,14 @@ export interface StockResearch {
   market: Market
   symbol: string
   source: string
+  sources?: { news: string; fundamentals: string; calendar: string }
+  market_date?: string
+  fundamentals_at?: string | null
   updated_at: string
   earnings: {
+    date_source?: string
+    date_updated_at?: string | null
+    date_stale?: boolean
     next_earnings_date: string | null
     days_until_earnings: number | null
     ex_dividend_date: string | null
@@ -63,6 +72,12 @@ export interface StockResearch {
     roe: number | null
     dividend_yield_pct: number | null
     market_cap: number | null
+    roe_estimated?: boolean
+    year_high?: number | null
+    year_low?: number | null
+    target_mean?: number | null
+    target_date?: string | null
+    analyst_count?: number | null
   }
   news: {
     title: string
@@ -86,14 +101,14 @@ export interface OhlcvCacheStats {
 export const marketApi = {
   overview: () => api<{ indices: IndexQuote[]; status: Record<'KR' | 'US', SessionStatus> }>('/market/overview', { cache: 'no-store' }),
   regimes: () => api<{ KR: MarketRegime; US: MarketRegime }>('/market/regimes', { cache: 'no-store' }),
-  macro: () => api<MacroSnapshot>('/market/macro', { cache: 'no-store' }),
-  research: (market: Market, symbol: string) =>
-    api<StockResearch>(`/market/research?${new URLSearchParams({ market, symbol })}`, { cache: 'no-store' }),
+  macro: (signal?: AbortSignal) => api<MacroSnapshot>('/market/macro', { cache: 'no-store', signal }),
+  research: (market: Market, symbol: string, signal?: AbortSignal) =>
+    api<StockResearch>(`/market/research?${new URLSearchParams({ market, symbol })}`, { cache: 'no-store', signal }),
   cacheStats: () => api<OhlcvCacheStats>('/market/cache/stats', { cache: 'no-store' }),
   warnings: (market: Market, symbol: string) =>
     api<{ items: StockWarning[] }>(`/market/warnings?${new URLSearchParams({ market, symbol })}`),
-  investorFlow: (symbol: string, count = 20) =>
-    api<{ records: FlowRecord[] }>(`/market/investor-flow?${new URLSearchParams({ symbol, count: String(count) })}`),
+  investorFlow: (symbol: string, count = 20, signal?: AbortSignal) =>
+    api<{ records: FlowRecord[] }>(`/market/investor-flow?${new URLSearchParams({ symbol, count: String(count) })}`, { signal }),
   orderbook: (market: Market, symbol: string) =>
     api<{ orderbook: OrderBook; trades: Tick[] }>(`/market/orderbook?${new URLSearchParams({ market, symbol })}`, { cache: 'no-store' }),
   candles: (market: Market, symbol: string, interval: Interval, limit = 200) =>

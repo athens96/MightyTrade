@@ -15,6 +15,14 @@ pub enum Market {
 }
 
 impl Market {
+    pub fn local_date(self, now: chrono::DateTime<chrono::Utc>) -> chrono::NaiveDate {
+        let offset = match self {
+            Market::KR => chrono::FixedOffset::east_opt(9 * 3600).unwrap(),
+            Market::US => crate::integrations::kiwoom::us_eastern_offset_utc(now),
+        };
+        now.with_timezone(&offset).date_naive()
+    }
+
     pub fn parse(raw: &str) -> ApiResult<Self> {
         match raw.trim().to_uppercase().as_str() {
             "KR" => Ok(Market::KR),

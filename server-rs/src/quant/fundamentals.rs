@@ -103,7 +103,7 @@ fn mock_fundamental(market: &str, symbol: &str) -> Value {
     })
 }
 
-async fn yahoo_session(force: bool) -> Result<(Client, String), String> {
+pub(crate) async fn yahoo_session(force: bool) -> Result<(Client, String), String> {
     let mut g = YAHOO_STATE.lock().await;
     let now = now_secs();
     if !force {
@@ -191,7 +191,7 @@ async fn fetch_us_yahoo(symbols: &[String]) -> HashMap<String, Value> {
             .unwrap_or_default();
         for q in rows {
             let raw_sym = q.get("symbol").and_then(|v| v.as_str()).unwrap_or("").to_uppercase();
-            let sym = y_to_orig.get(&raw_sym).cloned().unwrap_or(raw_sym);
+            let Some(sym) = y_to_orig.get(&raw_sym).cloned() else { continue; };
             let per = parse_float(q.get("trailingPE")).filter(|&v| v > 0.0).map(r2);
             let pbr = parse_float(q.get("priceToBook")).filter(|&v| v > 0.0).map(r2);
             let eps = parse_float(q.get("epsTrailingTwelveMonths"));
@@ -200,12 +200,7 @@ async fn fetch_us_yahoo(symbols: &[String]) -> HashMap<String, Value> {
                 (Some(e), Some(b)) if b > 0.0 => Some(r2(e / b * 100.0)),
                 _ => None,
             };
-            let div = if let Some(rd) = parse_float(q.get("trailingAnnualDividendYield")) {
-                Some(r2(rd * 100.0))
-            } else {
-                parse_float(q.get("dividendYield")).map(|a| r2(if a > 0.5 { a } else { a * 100.0 }))
-            }
-            .filter(|&v| v >= 0.0);
+            let div = dividend_yield_pct(&q);
             let mcap = parse_float(q.get("marketCap"));
             out.insert(
                 sym,
@@ -215,6 +210,8 @@ async fn fetch_us_yahoo(symbols: &[String]) -> HashMap<String, Value> {
                     "roe": roe,
                     "dividend_yield": div,
                     "market_cap": mcap,
+                    "year_high": parse_float(q.get("fiftyTwoWeekHigh")),
+                    "year_low": parse_float(q.get("fiftyTwoWeekLow")),
                     "source": "yahoo",
                 }),
             );
@@ -226,7 +223,23 @@ async fn fetch_us_yahoo(symbols: &[String]) -> HashMap<String, Value> {
     out
 }
 
+fn dividend_yield_pct(quote: &Value) -> Option<f64> {
+    // Avoid guessing the unit of dividendYield from its magnitude.
+    parse_float(quote.get("trailingAnnualDividendYield"))
+        .map(|fraction| fraction * 100.0)
+        .or_else(|| {
+            let annual = parse_float(quote.get("trailingAnnualDividendRate"))?;
+            let price = parse_float(quote.get("regularMarketPrice")).filter(|&p| p > 0.0)?;
+            Some(annual / price * 100.0)
+        })
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| (v * 100.0).round() / 100.0)
+}
+
 async fn fetch_kr_one(symbol: String) -> (String, Value) {
+    if !crate::market::models::Market::KR.validate_symbol(&symbol) {
+        return (symbol, empty("unavailable"));
+    }
     let url = format!("https://m.stock.naver.com/api/stock/{symbol}/integration");
     let Ok(resp) = NAVER_HTTP.get(&url).send().await else {
         return (symbol, empty("unavailable"));
@@ -237,6 +250,9 @@ async fn fetch_kr_one(symbol: String) -> (String, Value) {
     let Ok(data) = resp.json::<Value>().await else {
         return (symbol, empty("unavailable"));
     };
+    if data["itemCode"].as_str().is_some_and(|s| s != symbol) || !data["totalInfos"].is_array() {
+        return (symbol, empty("unavailable"));
+    }
     let mut infos: HashMap<String, Value> = HashMap::new();
     if let Some(arr) = data.get("totalInfos").and_then(|v| v.as_array()) {
         for it in arr {
@@ -264,6 +280,11 @@ async fn fetch_kr_one(symbol: String) -> (String, Value) {
             "roe": roe,
             "dividend_yield": div,
             "market_cap": mcap,
+            "year_high": parse_float(infos.get("highPriceOf52WeeksAdjusted").or_else(|| infos.get("highPriceOf52Weeks"))),
+            "year_low": parse_float(infos.get("lowPriceOf52WeeksAdjusted").or_else(|| infos.get("lowPriceOf52Weeks"))),
+            "target_mean": parse_float(data.pointer("/consensusInfo/priceTargetMean")).filter(|v| *v > 0.0),
+            "target_date": data.pointer("/consensusInfo/createDate").and_then(Value::as_str)
+                .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()),
             "source": "naver",
         }),
     )
@@ -316,7 +337,10 @@ pub async fn get_fundamentals(
         } else {
             fetch_us_yahoo(&missing).await
         };
-        for (s, row) in fetched {
+        for (s, mut row) in fetched {
+            if row["source"] != "unavailable" {
+                row["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
+            }
             let ttl = if row.get("source").and_then(|v| v.as_str()) != Some("unavailable") {
                 FUNDAMENTALS_TTL
             } else {
@@ -325,6 +349,24 @@ pub async fn get_fundamentals(
             CACHE.insert((market.to_string(), s.clone()), (now + ttl, row.clone()));
             out.insert(s, row);
         }
+        if CACHE.len() > 4096 {
+            CACHE.retain(|_, (expiry, _)| *expiry > now);
+            let excess = CACHE.len().saturating_sub(4096);
+            let victims: Vec<_> = CACHE.iter().take(excess).map(|entry| entry.key().clone()).collect();
+            for key in victims { CACHE.remove(&key); }
+        }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dividends_have_a_consistent_unit_even_below_one_percent() {
+        assert_eq!(dividend_yield_pct(&json!({"trailingAnnualDividendYield":0.004})), Some(0.4));
+        assert_eq!(dividend_yield_pct(&json!({"dividendYield":0.4,"trailingAnnualDividendRate":0.8,"regularMarketPrice":200.0})), Some(0.4));
+        assert_eq!(dividend_yield_pct(&json!({"dividendYield":0.4})), None);
+    }
 }

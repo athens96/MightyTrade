@@ -1054,3 +1054,10 @@ main { min-width: 0; }
 .research-news-list li:last-child { border-bottom: none; padding-bottom: 0; }
 .research-news-list a { color: #c9d1d9; text-decoration: none; line-height: 1.35; }
 .research-news-list a:hover { color: #58a6ff; text-decoration: underline; }
+.research-origin, .research-late { display: block; color: #9ba9ba; line-height: 1.5; font-size: 11px; margin: 5px 0; }
+.research-late { color: #e3b341; }
+.research-card { min-width: 0; overflow-wrap: anywhere; }
+.research-kv { min-width: 0; }
+.research-card .research-kv small { font-size: 11px; }
+.research-card .research-card-head { flex-wrap: wrap; }
+.research-card .risk-audit-badge.muted { background: #232c36; color: #b4bfce; }
