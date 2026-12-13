@@ -686,6 +686,7 @@ export default function DashboardPage() {
         <MarketBar />
         <div className="chart-header">
           <h2>{selected ? (selectedDisplayName !== selected.symbol ? `${selectedDisplayName} (${selected.symbol})` : selected.symbol) : '종목을 선택하세요'}</h2>
+          {selected && <Link to="/desk" className="ext-link" title="이 종목의 뉴스, 공시, 재무제표, 수익률 비교를 엽니다.">마켓 데스크</Link>}
           {selected && (
             <a className="ext-link" href={investingUrl(selected.market, selected.symbol)} target="_blank" rel="noopener noreferrer" title="Investing.com에서 종목 정보 보기">
               Investing ↗

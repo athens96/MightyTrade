@@ -4,6 +4,7 @@ import { autotradeApi, type Bot } from '../api/autotrade'
 import { marketApi, type IndexQuote, type MarketRegime, type SessionStatus } from '../api/market'
 import type { Candle, Interval, Market, Quote, WatchItem, WatchQuote } from '../api/types'
 import { collectMarketBotSymbols } from '../lib/botFunding'
+import { AUTO_QUOTE_LIMIT } from '../lib/marketDesk'
 import {
   computeListQuotesIntervalMs,
   computeOverviewIntervalMs,
@@ -35,7 +36,7 @@ const QUOTE_RETRY_DELAY_MS = 4_000
 const MAX_QUOTE_RETRIES = 3
 const MAX_CANDLE_CACHE_ENTRIES = 24
 
-function buildSymbolsKey(watchlist: WatchItem[], bots: Bot[], market: Market): string {
+function buildSymbolsKey(watchlist: WatchItem[], bots: Bot[], market: Market, extra?: string): string {
   const seen = new Set<string>()
   const list: string[] = []
   const botStocks = collectMarketBotSymbols(bots, market)
@@ -48,9 +49,10 @@ function buildSymbolsKey(watchlist: WatchItem[], bots: Bot[], market: Market): s
     if (up && !seen.has(up)) {
       seen.add(up)
       list.push(up)
-      if (list.length >= 40) break
+      if (list.length >= AUTO_QUOTE_LIMIT) break
     }
   }
+  if (extra && !seen.has(extra)) list.push(extra)
   return list.join(',')
 }
 
@@ -60,6 +62,8 @@ interface MarketDataContextValue {
   regimes: { KR: MarketRegime; US: MarketRegime } | null
   watchlist: WatchItem[]
   watchlistError: string
+  watchlistReady: boolean
+  brokerRevision: number
   bots: Bot[]
   activeMarket: Market
   setActiveMarket: (m: Market) => void
@@ -86,13 +90,20 @@ const MarketDataContext = createContext<MarketDataContextValue | null>(null)
 
 export function MarketDataProvider({ children }: { children: ReactNode }) {
   const location = useLocation()
-  const onDashboard = location.pathname === '/'
+  const onDashboard = location.pathname === '/' || location.pathname === '/desk'
 
   const [overview, setOverview] = useState<MarketOverview | null>(null)
   const [overviewAt, setOverviewAt] = useState<number | null>(null)
   const [regimes, setRegimes] = useState<{ KR: MarketRegime; US: MarketRegime } | null>(null)
   const [watchlist, setWatchlist] = useState<WatchItem[]>([])
   const [watchlistError, setWatchlistError] = useState('')
+  const [watchlistReady, setWatchlistReady] = useState(false)
+  const [brokerRevision, setBrokerRevision] = useState(0)
+  const brokerRevisionRef = useRef(0)
+  const savedWatchlist = useRef<WatchItem[]>([])
+  const watchSaveQueue = useRef(Promise.resolve())
+  const watchRevision = useRef(0)
+  const mounted = useRef(true)
   const [bots, setBots] = useState<Bot[]>([])
   const [activeMarket, setActiveMarket] = useState<Market>('KR')
   const [chartInterval, setChartInterval] = useState<Interval>('1d')
@@ -113,7 +124,7 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
   const quotesRetryCountRef = useRef<Record<Market, number>>({ KR: 0, US: 0 })
   const quotesRetryTimerRef = useRef<Record<Market, number | undefined>>({ KR: undefined, US: undefined })
   const lastQuoteFetchRef = useRef<Record<Market, number>>({ KR: 0, US: 0 })
-  const quotesPausedRef = useRef(false)
+  const quotesPausedRef = useRef<Record<Market, boolean>>({ KR: false, US: false })
   const candlesCacheRef = useRef<Map<string, CachedCandles>>(new Map())
 
   const activeMarketRef = useRef<Market>(activeMarket)
@@ -126,12 +137,13 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
   quotesByMarketRef.current = quotesByMarket
   const prevSymbolsKeyRef = useRef<Record<Market, string>>({ KR: '', US: '' })
 
+  const deskSymbol = location.pathname === '/desk' ? selectedByMarket[activeMarket]?.symbol : undefined
   const symbolsKeyByMarket = useMemo<Record<Market, string>>(
     () => ({
-      KR: buildSymbolsKey(watchlist, bots, 'KR'),
-      US: buildSymbolsKey(watchlist, bots, 'US'),
+      KR: buildSymbolsKey(watchlist, bots, 'KR', activeMarket === 'KR' ? deskSymbol : undefined),
+      US: buildSymbolsKey(watchlist, bots, 'US', activeMarket === 'US' ? deskSymbol : undefined),
     }),
-    [watchlist, bots],
+    [watchlist, bots, activeMarket, deskSymbol],
   )
   const symbolsKeyRef = useRef(symbolsKeyByMarket)
   symbolsKeyRef.current = symbolsKeyByMarket
@@ -157,14 +169,16 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const upsertQuote = useCallback((market: Market, q: Quote, touchTimestamp = false) => {
+    if (q.market !== market || !Number.isFinite(q.price) || q.price <= 0) return
     const now = Date.now()
     setQuotesByMarket((prev) => ({
       ...prev,
       [market]: {
         ...prev[market],
         [q.symbol]: {
-          ...prev[market][q.symbol],
           ...q,
+          receivedAt: now,
+          provider: q.provider ?? prev[market][q.symbol]?.provider,
           error: undefined,
         },
       },
@@ -201,6 +215,7 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
 
   const refreshOverview = useCallback(async (force = false) => {
     if (overviewBusyRef.current) return
+    const revision = brokerRevisionRef.current
     if (!force && overviewPausedRef.current) return
     if (!force && Date.now() - lastOverviewFetchRef.current < OVERVIEW_COOLDOWN_MS) return
     if (force) overviewPausedRef.current = false
@@ -208,21 +223,23 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
     lastOverviewFetchRef.current = Date.now()
     try {
       const d = await marketApi.overview()
+      if (revision !== brokerRevisionRef.current) return
       setOverview(d)
       setOverviewAt(Date.now())
       overviewPausedRef.current = false
     } catch (e) {
-      if (shouldPauseBackgroundOnError(e)) overviewPausedRef.current = true
+      if (revision === brokerRevisionRef.current && shouldPauseBackgroundOnError(e)) overviewPausedRef.current = true
     } finally {
-      overviewBusyRef.current = false
+      if (revision === brokerRevisionRef.current) overviewBusyRef.current = false
     }
   }, [])
 
   const refreshRegimes = useCallback(async (force = false) => {
     if (!force && overviewPausedRef.current) return
+    const revision = brokerRevisionRef.current
     try {
       const r = await marketApi.regimes()
-      setRegimes(r)
+      if (revision === brokerRevisionRef.current) setRegimes(r)
     } catch {
       // regimes are optional header pills
     }
@@ -240,6 +257,8 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const refreshMarketQuotes = useCallback(async (market: Market, force = false) => {
+    if (!mounted.current) return
+    const revision = brokerRevisionRef.current
     const key = symbolsKeyRef.current[market]
     if (!key) return
     const missing = findMissingQuoteSymbols(key, quotesByMarketRef.current[market]).length > 0
@@ -248,9 +267,9 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
       if (force || missing) quotesPendingRef.current[market] = true
       return
     }
-    if (!force && quotesPausedRef.current) return
+    if (!force && quotesPausedRef.current[market]) return
     if (!force && !missing && Date.now() - lastQuoteFetchRef.current[market] < FOCUS_COOLDOWN_MS) return
-    if (force) quotesPausedRef.current = false
+    if (force) quotesPausedRef.current[market] = false
     if (quotesRetryTimerRef.current[market] !== undefined) {
       window.clearTimeout(quotesRetryTimerRef.current[market])
       quotesRetryTimerRef.current[market] = undefined
@@ -259,24 +278,29 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
     lastQuoteFetchRef.current[market] = Date.now()
     setRefreshingQuotesByMarket((prev) => ({ ...prev, [market]: true }))
     try {
-      const { items: rows } = await marketApi.quotes(market, key.split(','))
+      const { items: rows, provider } = await marketApi.quotes(market, key.split(','))
+      if (revision !== brokerRevisionRef.current) return
       const now = Date.now()
       setQuotesByMarket((prev) => {
         const merged = { ...prev[market] }
-        for (const q of rows) merged[q.symbol] = q
+        for (const q of rows) {
+          if (q.market && q.market !== market) continue
+          merged[q.symbol] = { ...q, provider, receivedAt: now }
+        }
         quotesByMarketRef.current = { ...quotesByMarketRef.current, [market]: merged }
         return { ...prev, [market]: merged }
       })
       setLastQuoteAtByMarket((prev) => ({ ...prev, [market]: now }))
       setQuotesErrorByMarket((prev) => (prev[market] ? { ...prev, [market]: '' } : prev))
-      quotesPausedRef.current = false
+      quotesPausedRef.current[market] = false
       quotesRetryCountRef.current[market] = 0
     } catch (e) {
+      if (revision !== brokerRevisionRef.current) return
+      const msg = e instanceof Error ? e.message : '시세 불러오기 지연'
+      setQuotesErrorByMarket((prev) => ({ ...prev, [market]: msg }))
       if (shouldPauseBackgroundOnError(e)) {
-        quotesPausedRef.current = true
+        quotesPausedRef.current[market] = true
       } else {
-        const msg = e instanceof Error ? e.message : '시세 불러오기 지연'
-        setQuotesErrorByMarket((prev) => ({ ...prev, [market]: msg }))
         // Auto-retry a few times on transient mobile/network failures while list rows are still blank (`…`)
         const stillMissing = findMissingQuoteSymbols(symbolsKeyRef.current[market], quotesByMarketRef.current[market]).length > 0
         if (stillMissing && quotesRetryCountRef.current[market] < MAX_QUOTE_RETRIES) {
@@ -300,24 +324,44 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const saveWatchlist = useCallback(async (next: WatchItem[]) => {
-    setWatchlist(next)
-    try {
-      await marketApi.saveWatchlist(next)
-      setWatchlistError('')
-    } catch (e) {
-      setWatchlistError(e instanceof Error ? e.message : '관심종목 저장 실패')
+    if (!watchlistReady) {
+      setWatchlistError('기존 관심종목을 불러온 뒤에 저장할 수 있습니다.')
+      return
     }
-  }, [])
+    const revision = ++watchRevision.current
+    setWatchlist(next)
+    // Save in edit order. Only the newest edit may update the visible list.
+    watchSaveQueue.current = watchSaveQueue.current.then(async () => {
+      if (!mounted.current || revision !== watchRevision.current) return
+      try {
+        const { items } = await marketApi.saveWatchlist(next)
+        savedWatchlist.current = items
+        if (revision !== watchRevision.current) return
+        setWatchlist(items)
+        setWatchlistError('')
+      } catch (e) {
+        if (revision !== watchRevision.current) return
+        setWatchlist(savedWatchlist.current)
+        setWatchlistError(e instanceof Error ? e.message : '관심종목 저장 실패')
+      }
+    })
+    await watchSaveQueue.current
+  }, [watchlistReady])
 
   // Initial load right after authentication so header & watchlist are already warm before opening 시세/차트.
   useEffect(() => {
+    let alive = true
+    mounted.current = true
     marketApi
       .watchlist()
       .then(({ items }) => {
+        if (!alive) return
+        savedWatchlist.current = items
+        setWatchlistReady(true)
         setWatchlist(items)
         setWatchlistError('')
       })
-      .catch((e) => setWatchlistError(e instanceof Error ? e.message : '관심종목 불러오기 실패'))
+      .catch((e) => { if (alive) setWatchlistError(e instanceof Error ? e.message : '관심종목 불러오기 실패') })
     refreshBots(true)
     refreshOverview(true)
     refreshRegimes(true)
@@ -330,12 +374,23 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
     }, 300_000)
 
     const onBrokerChanged = () => {
+      setBrokerRevision(++brokerRevisionRef.current)
+      overviewBusyRef.current = false
       overviewPausedRef.current = false
-      quotesPausedRef.current = false
+      quotesPausedRef.current = { KR: false, US: false }
+      lastQuoteAtRef.current = { KR: null, US: null }
+      quotesByMarketRef.current = { KR: {}, US: {} }
+      setQuotesByMarket(quotesByMarketRef.current)
+      setLastQuoteAtByMarket(lastQuoteAtRef.current)
+      setQuotesErrorByMarket({ KR: '', US: '' })
+      setRegimes(null)
+      setOverview(null)
+      setOverviewAt(null)
       candlesCacheRef.current.clear()
       refreshOverview(true)
       refreshRegimes(true)
       refreshMarketQuotes(activeMarketRef.current, true)
+      refreshMarketQuotes(activeMarketRef.current === 'KR' ? 'US' : 'KR', true)
     }
     const onBotsChanged = () => {
       refreshBots(true)
@@ -343,6 +398,8 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
     window.addEventListener('mt:broker-changed', onBrokerChanged)
     window.addEventListener('mt:bots-changed', onBotsChanged)
     return () => {
+      alive = false
+      mounted.current = false
       window.clearInterval(botsTimer)
       window.clearInterval(regimesTimer)
       for (const m of ['KR', 'US'] as Market[]) {
@@ -403,7 +460,7 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
       prevSymbolsKeyRef.current[m] = symKey
       const missing = findMissingQuoteSymbols(symKey, quotesByMarketRef.current[m]).length > 0
       // Initial warm-up or newly added symbols (runs even if auto-refresh is off; stagger opposite market)
-      if ((lastQuoteAtRef.current[m] === null || keyChanged || missing) && !quotesPausedRef.current) {
+      if ((lastQuoteAtRef.current[m] === null || keyChanged || missing) && !quotesPausedRef.current[m]) {
         if (isActive) {
           refreshMarketQuotes(m, missing || keyChanged)
         } else {
@@ -483,6 +540,8 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
       regimes,
       watchlist,
       watchlistError,
+      watchlistReady,
+      brokerRevision,
       bots,
       activeMarket,
       setActiveMarket,
@@ -510,6 +569,8 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
       regimes,
       watchlist,
       watchlistError,
+      watchlistReady,
+      brokerRevision,
       bots,
       activeMarket,
       chartInterval,

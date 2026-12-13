@@ -1,4 +1,4 @@
-import { lazy, Suspense } from 'react'
+import { lazy, Suspense, type ReactNode } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
 import HoverTooltip from './components/HoverTooltip'
 import Layout from './components/Layout'
@@ -6,14 +6,18 @@ import ProtectedRoute from './components/ProtectedRoute'
 import VersionUpdateModal from './components/VersionUpdateModal'
 import LoginPage from './pages/LoginPage'
 import OtpPage from './pages/OtpPage'
-import DashboardPage from './pages/DashboardPage'
-import AccountPage from './pages/AccountPage'
-import AdminPage from './pages/AdminPage'
-import AutoTradePage from './pages/AutoTradePage'
-import SettingsPage from './pages/SettingsPage'
 
-// Loaded on demand to keep the main bundle small.
+const DashboardPage = lazy(() => import('./pages/DashboardPage'))
+const MarketDeskPage = lazy(() => import('./pages/MarketDeskPage'))
+const AccountPage = lazy(() => import('./pages/AccountPage'))
+const AdminPage = lazy(() => import('./pages/AdminPage'))
+const AutoTradePage = lazy(() => import('./pages/AutoTradePage'))
+const SettingsPage = lazy(() => import('./pages/SettingsPage'))
 const QuantPage = lazy(() => import('./pages/QuantPage'))
+
+function page(content: ReactNode) {
+  return <Suspense fallback={<div className="placeholder muted" role="status">화면을 불러오는 중…</div>}>{content}</Suspense>
+}
 
 export default function App() {
   return (
@@ -25,13 +29,14 @@ export default function App() {
         <Route path="/otp" element={<OtpPage />} />
         <Route element={<ProtectedRoute />}>
           <Route element={<Layout />}>
-            <Route path="/" element={<DashboardPage />} />
-            <Route path="/quant" element={<Suspense fallback={<div className="placeholder muted">불러오는 중…</div>}><QuantPage /></Suspense>} />
-            <Route path="/account" element={<AccountPage />} />
-            <Route path="/admin" element={<AdminPage />} />
+            <Route path="/" element={page(<DashboardPage />)} />
+            <Route path="/desk" element={page(<MarketDeskPage />)} />
+            <Route path="/quant" element={page(<QuantPage />)} />
+            <Route path="/account" element={page(<AccountPage />)} />
+            <Route path="/admin" element={page(<AdminPage />)} />
             <Route path="/orders" element={<Navigate to="/account" replace />} />
-            <Route path="/auto" element={<AutoTradePage />} />
-            <Route path="/settings" element={<SettingsPage />} />
+            <Route path="/auto" element={page(<AutoTradePage />)} />
+            <Route path="/settings" element={page(<SettingsPage />)} />
           </Route>
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />

@@ -119,7 +119,7 @@ function StatementTable({ data }: { data: Statement | null }) {
         </table>
       </div>
       <p className="official-note">
-        결산일을 누르면 해당 수치가 실린 보고서가 열립니다. 전년 대비는 최근 두 해의 차이입니다.
+        {data.periods.some(p => p.url) && '링크가 있는 결산일을 누르면 보고서가 열립니다. '}전년 대비는 최근 두 해의 차이입니다.
         비율은 %p로 표시하며, 전년 금액이 0 이하이거나 기간이 맞지 않으면 증감률을 비워 둡니다.
       </p>
     </>

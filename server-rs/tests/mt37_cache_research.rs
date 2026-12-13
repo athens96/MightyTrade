@@ -103,6 +103,21 @@ impl Client {
 }
 
 #[test]
+fn changing_chart_length_keeps_mock_quotes_and_recent_closes_consistent() {
+    use mighty_trade_server::market::{mock, models::{Interval, Market}};
+    for (m, s) in [(Market::US, "MSFT"), (Market::KR, "005930")] {
+        let quote = mock::get_quote(m, s);
+        let daily = mock::get_candles(m, s, Interval::D1, 500);
+        let short = mock::get_candles(m, s, Interval::D1, 70);
+        assert_eq!(quote.price, daily.last().unwrap().close);
+        assert_eq!(quote.prev_close, Some(daily[daily.len()-2].close));
+        for (a, b) in daily.iter().rev().zip(short.iter().rev()) {
+            assert_eq!((a.time, a.open, a.close, a.volume), (b.time, b.open, b.close, b.volume));
+        }
+    }
+}
+
+#[test]
 fn sqlite_ohlcv_cache_persists_and_merges_incrementally() {
     let dir = tempfile::tempdir().unwrap();
     let base_ts = 1_704_153_600i64; // 2024-01-02 UTC

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import { adminApi } from '../api/admin'
 import { useAuth } from '../auth/AuthContext'
@@ -8,8 +8,11 @@ import { APP_VERSION } from '../lib/version'
 import RequestModal from './RequestModal'
 import { OPEN_UPDATE_MODAL_EVENT, UPDATE_AVAILABLE_EVENT } from './VersionUpdateModal'
 
+const CommandMenu = lazy(() => import('./desk/CommandMenu'))
+
 const MAIN_TABS = [
   { to: '/', label: '시세', long: '시세/차트', icon: '📈', end: true, tip: '국내·미국 실시간 차트와 호가를 보고 직접 매수·매도 주문을 넣는 화면입니다.' },
+  { to: '/desk', label: '데스크', long: '마켓 데스크', icon: '▦', tip: '관심종목 등락과 기업 공시, 재무제표, 뉴스, 금리, 종목별 수익률을 한곳에서 비교합니다.' },
   { to: '/quant', label: '퀀트', long: '퀀트 랩', icon: '🧪', tip: '유망 종목 발굴부터 백테스트·최적화·포트폴리오 실험까지 내 전략을 검증하는 실험실입니다.' },
   { to: '/account', label: '계좌', long: '계좌', icon: '💼', tip: '보유 종목 수익률, 매수 가능 현금, 미체결 주문, 익절·손절(OCO) 예약을 관리합니다.' },
   { to: '/auto', label: '자동매매', long: '자동매매', icon: '🤖', tip: '스윙봇·단타봇·자산배분 리밸런싱 봇을 모의 또는 실거래로 자동 운용합니다.' },
@@ -21,10 +24,27 @@ export default function Layout() {
   const isAdmin = user?.role === 'admin'
   const [adminCounts, setAdminCounts] = useState({ pending: 0, openRequests: 0 })
   const [more, setMore] = useState(false)
+  const [commands, setCommands] = useState(false)
   const [requestOpen, setRequestOpen] = useState(false)
   const [newerVer, setNewerVer] = useState<string | null>(null)
   const location = useLocation()
   const mainRef = useRef<HTMLElement | null>(null)
+
+  useEffect(() => {
+    const open = () => { setMore(false); setCommands(true) }
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.repeat || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'k') return
+      if (document.querySelector('dialog[open], [aria-modal="true"], .modal-backdrop, .sheet-backdrop')) return
+      e.preventDefault()
+      open()
+    }
+    window.addEventListener('mt:search', open)
+    window.addEventListener('keydown', handleKey)
+    return () => {
+      window.removeEventListener('mt:search', open)
+      window.removeEventListener('keydown', handleKey)
+    }
+  }, [])
 
   useEffect(() => {
     setMore(false)
@@ -66,7 +86,7 @@ export default function Layout() {
   const moreActive = ['/settings', '/admin'].some((p) => location.pathname.startsWith(p))
 
   return (
-    <MarketDataProvider>
+    <MarketDataProvider key={user?.id}>
       <div className="app">
       {/* three columns: menu | centered title | user — the title stays centred whatever the menu width */}
       <header className="topbar">
@@ -92,6 +112,13 @@ export default function Layout() {
           )}
         </strong>
         <div className="topbar-right">
+          <button type="button" className="command-toggle" aria-label="종목과 메뉴 검색" aria-haspopup="dialog"
+            title="종목명과 메뉴를 검색합니다. Ctrl+K 또는 ⌘K로 열 수 있습니다." onClick={() => setCommands(true)}>
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+              <circle cx="10" cy="10" r="7" /><path d="M15 15l6 6" />
+            </svg>
+            <span>검색</span><kbd>⌘ / Ctrl K</kbd>
+          </button>
           <button
             type="button"
             className="desktop-only"
@@ -100,7 +127,7 @@ export default function Layout() {
           >
             💬 요청사항
           </button>
-          <span className="muted desktop-only" title="현재 로그인된 Google 계정 이메일입니다.">{user?.email}</span>
+          <span className="muted desktop-only topbar-email" title={user?.email}>{user?.email}</span>
           <button className="desktop-only" onClick={logout} title="현재 기기에서 안전하게 로그아웃합니다.">로그아웃</button>
         </div>
       </header>
@@ -152,6 +179,7 @@ export default function Layout() {
       )}
 
       {requestOpen && <RequestModal currentPage={location.pathname} onClose={() => setRequestOpen(false)} />}
+      {commands && <Suspense fallback={null}><CommandMenu onClose={() => setCommands(false)} /></Suspense>}
 
       <div className="toasts" aria-live="polite">
         {toasts.map((t) => <div key={t.id} className={`toast ${t.tone}`}>{t.text}</div>)}

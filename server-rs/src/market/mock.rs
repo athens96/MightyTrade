@@ -62,14 +62,23 @@ fn gauss(rng: &mut ChaCha8Rng, sigma: f64) -> f64 {
 pub fn get_candles(market: Market, symbol: &str, interval: Interval, limit: usize) -> Vec<Candle> {
     let mut rng = seeded_rng(market, symbol, interval);
     let step = interval.seconds();
-    let end = Utc::now().timestamp().div_euclid(step) * step;
+    let now = Utc::now();
+    let end = now.timestamp().div_euclid(step) * step;
+    let daily = interval == Interval::D1;
     let mut price = if market == Market::KR { 70_000.0 } else { 150.0 };
+    // Anchor the daily series at the latest close so both 2-bar quotes and
+    // longer comparison windows share exactly the same trailing observations.
+    if daily {
+        price *= 1.0 + gauss(&mut rng, 0.03);
+    }
     let mut out = Vec::with_capacity(limit);
 
     for i in 0..limit {
-        let t = end - ((limit - 1 - i) as i64) * step;
-        let o = price;
-        let c = (o * (1.0 + gauss(&mut rng, 0.015))).max(0.01);
+        // Mock sessions advance on every UTC day, including weekends, for paper bots.
+        let offset = if daily { i } else { limit - 1 - i };
+        let t = end - offset as i64 * step;
+        let factor = (1.0 + gauss(&mut rng, 0.015)).max(0.01);
+        let (o, c) = if daily { (price / factor, price) } else { (price, (price * factor).max(0.01)) };
         let h = o.max(c) * (1.0 + gauss(&mut rng, 0.006).abs());
         let l = o.min(c) * (1.0 - gauss(&mut rng, 0.006).abs());
         let v = rng.gen_range(10_000..=1_000_000) as f64;
@@ -91,8 +100,9 @@ pub fn get_candles(market: Market, symbol: &str, interval: Interval, limit: usiz
             close: c,
             volume: v,
         });
-        price = c;
+        price = if daily { o } else { c };
     }
+    if daily { out.reverse(); }
     out
 }
 

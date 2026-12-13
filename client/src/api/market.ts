@@ -98,12 +98,26 @@ export interface OhlcvCacheStats {
   by_interval: Record<string, { symbols: number; bars: number }>
 }
 
+function matches(row: { market?: Market; symbol: string } | null, market: Market, symbol: string) {
+  return row?.market === market && row.symbol === symbol.trim().toUpperCase()
+}
+
+function usableQuote(q: WatchQuote, market: Market, symbol: string): boolean {
+  return matches(q, market, symbol) && !q.error && q.currency === (market === 'KR' ? 'KRW' : 'USD')
+    && q.price != null && Number.isFinite(q.price) && q.price > 0
+}
+
 export const marketApi = {
   overview: () => api<{ indices: IndexQuote[]; status: Record<'KR' | 'US', SessionStatus> }>('/market/overview', { cache: 'no-store' }),
   regimes: () => api<{ KR: MarketRegime; US: MarketRegime }>('/market/regimes', { cache: 'no-store' }),
   macro: (signal?: AbortSignal) => api<MacroSnapshot>('/market/macro', { cache: 'no-store', signal }),
-  research: (market: Market, symbol: string, signal?: AbortSignal) =>
-    api<StockResearch>(`/market/research?${new URLSearchParams({ market, symbol })}`, { cache: 'no-store', signal }),
+  research: async (market: Market, symbol: string, signal?: AbortSignal) => {
+    const data = await api<StockResearch>(`/market/research?${new URLSearchParams({ market, symbol })}`, { cache: 'no-store', signal })
+    if (!matches(data, market, symbol) || !data.earnings || !Array.isArray(data.news)) {
+      throw new Error('종목과 기업 정보가 일치하지 않아 표시를 보류했습니다.')
+    }
+    return data
+  },
   cacheStats: () => api<OhlcvCacheStats>('/market/cache/stats', { cache: 'no-store' }),
   warnings: (market: Market, symbol: string) =>
     api<{ items: StockWarning[] }>(`/market/warnings?${new URLSearchParams({ market, symbol })}`),
@@ -111,18 +125,40 @@ export const marketApi = {
     api<{ records: FlowRecord[] }>(`/market/investor-flow?${new URLSearchParams({ symbol, count: String(count) })}`, { signal }),
   orderbook: (market: Market, symbol: string) =>
     api<{ orderbook: OrderBook; trades: Tick[] }>(`/market/orderbook?${new URLSearchParams({ market, symbol })}`, { cache: 'no-store' }),
-  candles: (market: Market, symbol: string, interval: Interval, limit = 200) =>
-    api<{ candles: Candle[]; provider: string }>(
+  candles: async (market: Market, symbol: string, interval: Interval, limit = 200, signal?: AbortSignal) => {
+    const data = await api<{ market: Market; symbol: string; interval: Interval; candles: Candle[]; provider: string }>(
       `/market/candles?${new URLSearchParams({ market, symbol, interval, limit: String(limit) })}`,
-      { cache: 'no-store' },
-    ),
+      { cache: 'no-store', signal },
+    )
+    if (!matches(data, market, symbol) || data.interval !== interval || !Array.isArray(data.candles)) {
+      throw new Error('차트의 종목이나 조회 주기가 일치하지 않습니다.')
+    }
+    return data
+  },
   /** Batch quotes for the watchlist; failed symbols come back with `error` instead of a price. */
-  quotes: (market: Market, symbols: string[]) =>
-    api<{ items: WatchQuote[] }>(`/market/quotes?${new URLSearchParams({ market, symbols: symbols.join(',') })}`, { cache: 'no-store' }),
-  quote: (market: Market, symbol: string) =>
-    api<{ quote: Quote }>(`/market/quote?${new URLSearchParams({ market, symbol })}`, { cache: 'no-store' }),
-  search: (market: Market, q: string) =>
-    api<{ items: Instrument[] }>(`/market/search?${new URLSearchParams({ market, q })}`),
+  quotes: async (market: Market, symbols: string[]) => {
+    const { items, provider } = await api<{ items: WatchQuote[]; provider: string }>(
+      `/market/quotes?${new URLSearchParams({ market, symbols: symbols.join(',') })}`, { cache: 'no-store' },
+    )
+    const received = new Map<string, WatchQuote | null>()
+    for (const q of items) {
+      if (q?.symbol) received.set(q.symbol, received.has(q.symbol) ? null : q)
+    }
+    return {
+      provider,
+      items: symbols.map((symbol): WatchQuote => {
+        const q = received.get(symbol)
+        return q && usableQuote(q, market, symbol) ? q : { symbol, error: q?.error || 'invalid_quote' }
+      }),
+    }
+  },
+  quote: async (market: Market, symbol: string, signal?: AbortSignal) => {
+    const result = await api<{ quote: Quote; provider: string }>(`/market/quote?${new URLSearchParams({ market, symbol })}`, { cache: 'no-store', signal })
+    if (!usableQuote(result.quote, market, symbol)) throw new Error('현재가의 종목, 통화 또는 가격을 확인할 수 없습니다.')
+    return { quote: { ...result.quote, provider: result.provider, receivedAt: Date.now() } }
+  },
+  search: (market: Market, q: string, signal?: AbortSignal) =>
+    api<{ items: Instrument[] }>(`/market/search?${new URLSearchParams({ market, q })}`, { signal }),
   watchlist: () => api<{ items: WatchItem[] }>('/users/me/watchlist'),
   saveWatchlist: (items: WatchItem[]) =>
     api<{ items: WatchItem[] }>('/users/me/watchlist', { method: 'PUT', json: { items } }),

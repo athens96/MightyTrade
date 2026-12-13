@@ -94,8 +94,17 @@ async fn quote(
     let market = Market::parse(q.market.as_deref().unwrap_or(""))?;
     let symbol = parse_symbol(q.symbol.as_deref())?;
     let uid = user["id"].as_str().unwrap_or("");
+    let provider = quote_provider(&state, uid, market);
     let res = super::get_quote(&state, uid, market, &symbol).await?;
-    Ok(no_store(json!({ "quote": res })))
+    Ok(no_store(json!({ "quote": res, "provider": provider })))
+}
+
+fn quote_provider(state: &AppState, uid: &str, market: Market) -> &'static str {
+    if super::is_live_provider(&super::provider_name(state, market)) {
+        crate::users::credentials::active_broker(state, uid).as_str()
+    } else {
+        "mock"
+    }
 }
 
 async fn quotes(
@@ -118,6 +127,7 @@ async fn quotes(
         ));
     }
     let uid = user["id"].as_str().unwrap_or("");
+    let provider = quote_provider(&state, uid, market);
     let map = super::get_quotes(&state, uid, market, &symbols).await?;
     let mut items = Vec::with_capacity(symbols.len());
     for sym in symbols {
@@ -127,7 +137,7 @@ async fn quotes(
             Some(Ok(qt)) => items.push(serde_json::to_value(qt).unwrap_or(Value::Null)),
         }
     }
-    Ok(no_store(json!({ "items": items })))
+    Ok(no_store(json!({ "items": items, "provider": provider })))
 }
 
 async fn search(

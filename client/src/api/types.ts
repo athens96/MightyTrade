@@ -21,6 +21,9 @@ export interface Candle {
 }
 
 export interface Quote {
+  /** Source and local receipt time, populated by the market cache. */
+  provider?: string
+  receivedAt?: number
   market: Market
   symbol: string
   name?: string

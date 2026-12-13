@@ -469,6 +469,7 @@ impl TossMarketProvider {
         let price = p
             .get("lastPrice")
             .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .filter(|v| v.is_finite() && *v > 0.0)
             .ok_or_else(|| ApiError::not_found("stock_not_found", symbol))?;
         let pos_f = |k: &str| -> Option<f64> {
             p.get(k)
@@ -624,7 +625,7 @@ impl TossMarketProvider {
             open,
             high,
             low,
-            prev_close: if prev > 0.0 { Some(prev) } else { None },
+            prev_close: prev_opt,
         };
         self.quote_cache
             .insert(cache_key, (now + QUOTE_CACHE_TTL, quote.clone()));
@@ -1072,6 +1073,20 @@ mod tests {
                 return Ok(Some(json!([])));
             }
             Ok(Some(json!({ "candles": [] })))
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_prices_and_preserves_an_absent_previous_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(Config::test_default(dir.path().to_owned())).unwrap();
+        state.toss_override = Some(Arc::new(PartialFailToss));
+        credentials::save_toss(&state, "u1", "cid", "csec", Some(1));
+        let provider = TossMarketProvider::new();
+        let no_previous = provider.build_quote(&state, "u1", "toss", Market::US, "XYZ", &json!({"lastPrice": 35.0})).await.unwrap();
+        assert_eq!(no_previous.prev_close, None);
+        for price in [json!(0), json!(-1.0), json!("NaN"), json!("inf")] {
+            assert!(provider.build_quote(&state, "u1", "toss", Market::US, "ZZZ", &json!({"lastPrice": price})).await.is_err());
         }
     }
 
