@@ -1,6 +1,13 @@
+mod cache;
+mod rss;
+
 use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone, Utc};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::future::Future;
+use std::time::Duration;
+
+pub(super) use cache::latest;
 
 use super::{is_safe_symbol_segment, public_http, sanitize_http_url, HTTP};
 use crate::market::models::Market;
@@ -47,7 +54,7 @@ fn flag(value: &Value) -> Option<bool> {
     }
 }
 
-// Both feeds expose public headlines. An absent access flag says nothing about the
+// The feeds expose public headlines. An absent access flag says nothing about the
 // full article. Never follow publisher links to test a subscription or fetch a body.
 #[derive(PartialEq)]
 enum Access {
@@ -56,19 +63,20 @@ enum Access {
     Public,
 }
 
+const RESTRICTED_FLAGS: &[&str] = &[
+    "isPremium",
+    "premium",
+    "isPaid",
+    "paid",
+    "paidYn",
+    "isPaywalled",
+    "paywall",
+    "isSubscriberOnly",
+    "subscriptionRequired",
+    "requiresSubscription",
+];
+
 fn article_access(item: &Value, title: &str, publisher: &str, url: &str) -> Access {
-    let restricted = [
-        "isPremium",
-        "premium",
-        "isPaid",
-        "paid",
-        "paidYn",
-        "isPaywalled",
-        "paywall",
-        "isSubscriberOnly",
-        "subscriptionRequired",
-        "requiresSubscription",
-    ];
     let free = [flag(&item["isAccessibleForFree"]), flag(&item["isFree"])];
     let access = item["access"]
         .as_str()
@@ -77,7 +85,9 @@ fn article_access(item: &Value, title: &str, publisher: &str, url: &str) -> Acce
         .to_ascii_lowercase();
     let publisher = publisher.trim().to_ascii_lowercase();
     let headline = title.trim_start().to_ascii_lowercase();
-    if restricted.iter().any(|key| flag(&item[*key]) == Some(true))
+    if RESTRICTED_FLAGS
+        .iter()
+        .any(|key| flag(&item[*key]) == Some(true))
         || free.contains(&Some(false))
         || matches!(
             access.as_str(),
@@ -157,11 +167,14 @@ fn yahoo_news(data: &Value) -> Option<Vec<Value>> {
 }
 
 fn naver_news(data: &Value) -> Option<Vec<Value>> {
+    let groups = data.as_array()?;
+    let mut parsed = groups.is_empty();
     let mut items = Vec::new();
-    for group in data.as_array()? {
+    for group in groups {
         let Some(rows) = group.get("items").and_then(Value::as_array) else {
             continue;
         };
+        parsed = true;
         for item in rows {
             if items.len() == 12 {
                 break;
@@ -191,7 +204,7 @@ fn naver_news(data: &Value) -> Option<Vec<Value>> {
             items.push(json!({ "title": title, "publisher": publisher, "link": link, "published_at": published_at }));
         }
     }
-    Some(items)
+    parsed.then_some(items)
 }
 
 fn deduplicate(mut items: Vec<Value>) -> Vec<Value> {
@@ -217,42 +230,194 @@ fn deduplicate(mut items: Vec<Value>) -> Vec<Value> {
     items
 }
 
-pub(super) async fn fetch(market: Market, symbol: &str) -> (&'static str, Vec<Value>) {
-    if !market.validate_symbol(symbol) || !is_safe_symbol_segment(symbol) {
-        return ("unavailable", Vec::new());
-    }
-    if market == Market::KR {
-        let url = format!("https://m.stock.naver.com/api/news/stock/{symbol}");
-        let payload =
-            public_http::json(HTTP.get(url).query(&[("pageSize", "10"), ("page", "1")])).await;
-        if let Some(items) = payload.as_ref().and_then(naver_news) {
-            return ("naver", deduplicate(items));
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Provider {
+    Naver,
+    Yahoo,
+    YahooRss,
+    Yonhap,
+    Google,
+}
+
+impl Provider {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Naver => "naver",
+            Self::Yahoo => "yahoo",
+            Self::YahooRss => "yahoo_rss",
+            Self::Google => "google_news",
+            Self::Yonhap => "yonhap",
         }
     }
-    let query = if market == Market::KR {
-        symbol.to_owned()
-    } else {
-        symbol.replace('.', "-")
-    };
-    let payload = public_http::json(
-        HTTP.get("https://query1.finance.yahoo.com/v1/finance/search")
-            .query(&[
-                ("q", query.as_str()),
-                ("quotesCount", "0"),
-                ("newsCount", "10"),
-                ("enableFuzzyQuery", "false"),
-            ]),
-    )
-    .await;
-    match payload.as_ref().and_then(yahoo_news) {
-        Some(items) => ("yahoo", deduplicate(items)),
-        None => ("unavailable", Vec::new()),
+
+    async fn request(self, market: Market, symbol: Option<&str>) -> Option<Vec<Value>> {
+        match self {
+            Self::Naver => {
+                let url = format!("https://m.stock.naver.com/api/news/stock/{}", symbol?);
+                let payload =
+                    public_http::json(HTTP.get(url).query(&[("pageSize", "10"), ("page", "1")]))
+                        .await?;
+                naver_news(&payload)
+            }
+            Self::Yahoo => {
+                let ticker = symbol?.replace('.', "-");
+                let payload = public_http::json(
+                    HTTP.get("https://query1.finance.yahoo.com/v1/finance/search")
+                        .query(&[
+                            ("q", ticker.as_str()),
+                            ("quotesCount", "0"),
+                            ("newsCount", "10"),
+                            ("enableFuzzyQuery", "false"),
+                        ]),
+                )
+                .await?;
+                yahoo_news(&payload)
+            }
+            Self::YahooRss | Self::Google | Self::Yonhap => rss::fetch(self, market, symbol).await,
+        }
     }
+}
+
+async fn load_with<F, Fut>(
+    market: Market,
+    symbol: Option<&str>,
+    mut get: F,
+) -> (&'static str, Vec<Value>)
+where
+    F: FnMut(Provider) -> Fut,
+    Fut: Future<Output = Option<Vec<Value>>>,
+{
+    if symbol.is_some_and(|s| !market.validate_symbol(s) || !is_safe_symbol_segment(s)) {
+        return ("unavailable", vec![]);
+    }
+    let sources: &[Provider] = match (market, symbol) {
+        (Market::KR, None) => &[Provider::Google, Provider::Yonhap],
+        (Market::US, None) => &[Provider::Google, Provider::YahooRss],
+        (Market::KR, _) => &[Provider::Naver, Provider::Google],
+        (Market::US, _) => &[Provider::Yahoo, Provider::YahooRss, Provider::Google],
+    };
+    let mut empty = None;
+    for &source in sources {
+        if let Ok(Some(rows)) = tokio::time::timeout(Duration::from_secs(3), get(source)).await {
+            let stories = deduplicate(rows);
+            if !stories.is_empty() {
+                return (source.name(), stories);
+            }
+            // A valid empty response (including one left empty by the subscription filter)
+            // must not prevent another public source from providing headlines.
+            empty.get_or_insert(source);
+        }
+    }
+    (empty.map_or("unavailable", Provider::name), Vec::new())
+}
+
+async fn fetch(market: Market, symbol: Option<&str>) -> (&'static str, Vec<Value>) {
+    load_with(market, symbol, |source| source.request(market, symbol)).await
+}
+
+/// Deployment smoke check. Use only fixed public queries, without loading app or user state.
+pub async fn check_public_news() -> bool {
+    async fn check(market: Market, symbol: Option<&str>) -> bool {
+        let (source, rows) = fetch(market, symbol).await;
+        println!(
+            "news-check {} {} source={} count={}",
+            market.as_str(),
+            symbol.unwrap_or("market"),
+            source,
+            rows.len()
+        );
+        !rows.is_empty()
+    }
+    let (kr, us, kr_market, us_market) = tokio::join!(
+        check(Market::KR, Some("005930")),
+        check(Market::US, Some("AAPL")),
+        check(Market::KR, None),
+        check(Market::US, None),
+    );
+    kr && us && kr_market && us_market
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "optional live check for public RSS feeds"]
+    async fn public_rss_headlines_are_available() {
+        for (provider, market, symbol) in [
+            (Provider::YahooRss, Market::US, Some("AAPL")),
+            (Provider::YahooRss, Market::US, None),
+            (Provider::Yonhap, Market::KR, None),
+            (Provider::Google, Market::KR, Some("005930")),
+            (Provider::Google, Market::US, Some("AAPL")),
+            (Provider::Google, Market::KR, None),
+            (Provider::Google, Market::US, None),
+        ] {
+            let rows = provider.request(market, symbol).await.expect("valid RSS");
+            let rows = deduplicate(rows);
+            println!("{provider:?} {market:?} {symbol:?} count={}", rows.len());
+            assert!(!rows.is_empty());
+            assert!(rows.iter().all(|item| item["link"] == ""));
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_filtered_and_failed_feeds_try_the_next_public_source() {
+        let mut attempted = vec![];
+        let (source, stories) = load_with(Market::US, Some("AAPL"), |provider| {
+            attempted.push(provider);
+            std::future::ready(match provider {
+                Provider::Yahoo => yahoo_news(&json!({"news":[{"title":"hidden","isPaid":true}]})),
+                Provider::YahooRss => None,
+                Provider::Google => Some(vec![json!({"title":"AAPL public"})]),
+                _ => unreachable!(),
+            })
+        })
+        .await;
+        assert_eq!(
+            attempted,
+            [Provider::Yahoo, Provider::YahooRss, Provider::Google]
+        );
+        assert_eq!(source, "google_news");
+        assert_eq!(stories[0]["title"], "AAPL public");
+        assert!(naver_news(&json!([{"error":"unexpected"}])).is_none());
+        let (source, _) = load_with(Market::KR, Some("005930"), |_| async { Some(vec![]) }).await;
+        assert_eq!(source, "naver");
+        let (source, _) = load_with(Market::KR, Some("005930"), |_| async { None }).await;
+        assert_eq!(source, "unavailable");
+    }
+
+    #[tokio::test]
+    async fn market_fallbacks_are_separate_from_company_feeds() {
+        for (market, expected) in [
+            (Market::KR, Provider::Yonhap),
+            (Market::US, Provider::YahooRss),
+        ] {
+            let (source, items) = load_with(market, None, |provider| async move {
+                match provider {
+                    Provider::Google => None,
+                    p if p == expected => Some(vec![json!({"title":"시장 기사"})]),
+                    _ => unreachable!(),
+                }
+            })
+            .await;
+            assert_eq!(source, expected.name());
+            assert_eq!(items.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn no_extra_requests_for_a_primary_result_or_a_bad_symbol() {
+        let mut attempted = vec![];
+        for symbol in ["005930", "../.."] {
+            load_with(Market::KR, Some(symbol), |provider| {
+                attempted.push(provider);
+                async { Some(vec![json!({"title":"국내 공개 기사"})]) }
+            })
+            .await;
+        }
+        assert_eq!(attempted, [Provider::Naver]);
+    }
 
     #[test]
     fn korean_news_uses_local_time_and_unique_safe_links() {

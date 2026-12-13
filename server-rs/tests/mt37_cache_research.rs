@@ -298,6 +298,39 @@ async fn official_sources_are_private_validated_and_explicitly_simulated() {
 }
 
 #[tokio::test]
+async fn public_headlines_are_independent_of_slow_research_and_require_a_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::new(Config::test_default(dir.path().to_path_buf())).unwrap();
+    state.google_verifier = Arc::new(StaticGoogle);
+    let mut c = Client::new(build_router(state));
+    let url = "/api/market/news?market=US&symbol=aapl";
+    assert_eq!(c.req("GET", url, None).await.0, StatusCode::UNAUTHORIZED);
+    c.login_admin().await;
+    let (status, data) = c.req("GET", url, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(data["symbol"], "AAPL");
+    assert_eq!(data["market"], "US");
+    assert_eq!(data["source"], "mock");
+    assert_eq!(data["stale"], false);
+    assert!(data["updated_at"].is_string());
+    assert!(!data["news"].as_array().unwrap().is_empty());
+    assert!(data.get("earnings").is_none() && data.get("macro").is_none());
+    let (status, market) = c.req("GET", "/api/market/news?market=KR", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(market["symbol"].is_null());
+    assert_eq!(market["source"], "mock");
+    assert!(!market["news"].as_array().unwrap().is_empty());
+    for path in [
+        "/api/market/news?market=US&symbol=..",
+        "/api/market/news?market=KR&symbol=AAPL",
+        "/api/market/news?market=US&symbol=",
+        "/api/market/news?market=JP",
+    ] {
+        assert_eq!(c.req("GET", path, None).await.0, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
 async fn research_hub_and_bot_earnings_guard_endpoints_work() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config::test_default(dir.path().to_path_buf());

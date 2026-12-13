@@ -6,6 +6,15 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "--check-news")
+    {
+        if !mighty_trade_server::market::research::check_public_news().await {
+            return Err("some public news sources are empty or unavailable".into());
+        }
+        return Ok(());
+    }
     let _ = dotenvy::dotenv();
     tracing_subscriber::fmt()
         .with_env_filter(

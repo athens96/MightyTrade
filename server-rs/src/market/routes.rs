@@ -29,6 +29,7 @@ pub fn router() -> Router<AppState> {
         .route("/orderbook", get(orderbook))
         .route("/regimes", get(regimes))
         .route("/macro", get(macro_snapshot))
+        .route("/news", get(headlines))
         .route("/research", get(stock_research))
         .route("/filings", get(filings))
         .route("/financials", get(financials))
@@ -212,6 +213,20 @@ async fn macro_snapshot(
     AuthUser(_): AuthUser,
 ) -> ApiResult<impl IntoResponse> {
     Ok(no_store(research::get_macro_snapshot(&state).await))
+}
+
+async fn headlines(
+    State(state): State<AppState>,
+    AuthUser(_): AuthUser,
+    Query(q): Query<MarketSymbolQuery>,
+) -> ApiResult<impl IntoResponse> {
+    let (market, symbol) = if q.symbol.is_some() {
+        let (market, symbol) = research_symbol(&q)?;
+        (market, Some(symbol))
+    } else {
+        (Market::parse(q.market.as_deref().unwrap_or(""))?, None)
+    };
+    Ok(no_store(research::get_news(&state, market, symbol.as_deref()).await))
 }
 
 async fn stock_research(

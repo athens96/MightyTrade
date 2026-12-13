@@ -9,6 +9,7 @@ use super::{is_live_provider, provider_name, public_http};
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use dashmap::DashMap;
 pub use macro_data::{classify_macro_temperature, get_macro_snapshot};
+pub use news::check_public_news;
 use once_cell::sync::Lazy;
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -181,13 +182,12 @@ async fn public_research(state: &AppState, market: Market, sym: &str) -> Value {
     }
 
     let symbols = [sym.to_owned()];
-    let (cal, fund_map, (news_source, news)) = tokio::join!(
+    let (cal, fund_map) = tokio::join!(
         calendar::fetch(market, sym),
         tokio::time::timeout(
             Duration::from_secs(8),
             fundamentals::get_fundamentals(market.as_str(), &symbols, false)
         ),
-        news::fetch(market, sym),
     );
     if let Some(date) = &cal.earnings {
         // A failed fetch must not make an old date appear freshly confirmed.
@@ -205,14 +205,14 @@ async fn public_research(state: &AppState, market: Market, sym: &str) -> Value {
     } else {
         "unavailable"
     };
-    let available = [fundamentals_source, calendar_source, news_source]
+    let available = [fundamentals_source, calendar_source]
         .iter()
         .filter(|&&s| s != "unavailable")
         .count();
     let out = json!({
         "market": market, "symbol": sym,
         "source": if available == 0 { "unavailable" } else if market == Market::KR { "naver+yahoo" } else { "yahoo" },
-        "sources": { "fundamentals": fundamentals_source, "calendar": calendar_source, "news": news_source },
+        "sources": { "fundamentals": fundamentals_source, "calendar": calendar_source },
         "updated_at": Utc::now().to_rfc3339(),
         "fundamentals_at": f["updated_at"],
         "earnings": {
@@ -226,15 +226,35 @@ async fn public_research(state: &AppState, market: Market, sym: &str) -> Value {
             "analyst_count": cal.analysts,
             "target_date": if cal.target.is_some() { Value::Null } else { f["target_date"].clone() },
         },
-        "news": news,
     });
     let ttl = match available {
         0 => 90.0,
-        1 | 2 => 300.0,
+        1 => 300.0,
         _ => RESEARCH_TTL_SECS,
     };
     cache_research_entry(key, now + ttl, now, out.clone());
     out
+}
+
+pub async fn get_news(state: &AppState, market: Market, symbol: Option<&str>) -> Value {
+    if !is_live_provider(&provider_name(state, market)) {
+        let now = Utc::now();
+        let subject = symbol.unwrap_or(if market == Market::KR { "국내 시장" } else { "미국 시장" });
+        return json!({
+            "market": market, "symbol": symbol, "source": "mock", "stale": false, "updated_at": now.to_rfc3339(),
+            "news": [
+                { "title": format!("[예시] {subject} 분기 실적과 업황 점검"), "publisher": "모의 뉴스",
+                    "link": "", "published_at": now.to_rfc3339() },
+                { "title": format!("[예시] {subject} 최근 매매 동향 요약"), "publisher": "모의 뉴스",
+                    "link": "", "published_at": (now - ChronoDuration::hours(1)).to_rfc3339() }
+            ]
+        });
+    }
+    let feed = news::latest(market, symbol).await;
+    json!({
+        "market": market, "symbol": symbol, "source": feed.source, "updated_at": feed.updated_at,
+        "news": feed.news, "stale": feed.stale,
+    })
 }
 
 pub async fn get_stock_research(state: &AppState, market: Market, symbol: &str) -> Value {
@@ -250,20 +270,23 @@ pub async fn get_stock_research(state: &AppState, market: Market, symbol: &str) 
                 "pbr": 1.65, "roe": 12.4, "roe_estimated": false, "dividend_yield_pct": 2.1,
                 "market_cap": if market == Market::KR { 420_000_000_000_000.0 } else { 2_800_000_000_000.0 },
             },
-            "news": [
-                { "title": format!("[예시] {symbol} 분기 실적과 업황 점검"), "publisher": "모의 뉴스",
-                    "link": "", "published_at": now.to_rfc3339() },
-                { "title": format!("[예시] {symbol} 최근 매매 동향 요약"), "publisher": "모의 뉴스",
-                    "link": "", "published_at": (now - ChronoDuration::hours(1)).to_rfc3339() }
-            ],
+            "news": get_news(state, market, Some(&symbol)).await["news"],
             "macro": macro_data::mock_macro_snapshot(),
         });
         return with_dates(state, market, &symbol, sample, true);
     }
-    let (mut data, macro_data) = tokio::join!(
+    let (mut data, macro_data, headlines) = tokio::join!(
         public_research(state, market, &symbol),
-        get_macro_snapshot(state)
+        get_macro_snapshot(state),
+        news::latest(market, Some(&symbol)),
     );
+    if data["source"] == "unavailable" && headlines.source != "unavailable" {
+        data["source"] = json!(headlines.source);
+    }
+    data["sources"]["news"] = json!(headlines.source);
+    data["news_updated_at"] = json!(headlines.updated_at);
+    data["news_stale"] = json!(headlines.stale);
+    data["news"] = Value::Array(headlines.news);
     data["macro"] = macro_data;
     with_dates(state, market, &symbol, data, false)
 }
