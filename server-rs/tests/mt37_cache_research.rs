@@ -212,6 +212,46 @@ fn earnings_avoidance_guard_and_macro_temperature_work() {
 }
 
 #[tokio::test]
+async fn official_sources_are_private_validated_and_explicitly_simulated() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::new(Config::test_default(dir.path().to_path_buf())).unwrap();
+    state.google_verifier = Arc::new(StaticGoogle);
+    let mut c = Client::new(build_router(state));
+    let paths = [
+        "/api/market/filings?market=US&symbol=brk.b",
+        "/api/market/financials?market=KR&symbol=005930",
+        "/api/market/treasury",
+    ];
+    for path in paths {
+        assert_eq!(c.req("GET", path, None).await.0, StatusCode::UNAUTHORIZED);
+    }
+    c.login_admin().await;
+    for path in paths {
+        let (status, value) = c.req("GET", path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["source"], "mock");
+        assert_eq!(value["status"], "mock");
+        if path.contains("filings") {
+            assert_eq!(value["symbol"], "BRK.B");
+            assert!(value["data"][0]["url"].is_null());
+        } else if path.contains("financials") {
+            assert_eq!(value["data"]["periods"].as_array().unwrap().len(), 3);
+            assert_eq!(value["data"]["currency"], "KRW");
+        } else {
+            assert_eq!(value["data"]["points"].as_array().unwrap().len(), 14);
+        }
+    }
+    for path in [
+        "/api/market/filings?market=KR&symbol=MSFT",
+        "/api/market/financials?market=US&symbol=AA..B",
+        "/api/market/financials?market=US&symbol=XYZ%2Fetc",
+        "/api/market/filings?market=JP&symbol=000012",
+    ] {
+        assert_eq!(c.req("GET", path, None).await.0, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
 async fn research_hub_and_bot_earnings_guard_endpoints_work() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config::test_default(dir.path().to_path_buf());

@@ -30,6 +30,9 @@ pub fn router() -> Router<AppState> {
         .route("/regimes", get(regimes))
         .route("/macro", get(macro_snapshot))
         .route("/research", get(stock_research))
+        .route("/filings", get(filings))
+        .route("/financials", get(financials))
+        .route("/treasury", get(treasury))
         .route("/cache/stats", get(cache_stats))
 }
 
@@ -205,12 +208,42 @@ async fn stock_research(
     AuthUser(_): AuthUser,
     Query(q): Query<MarketSymbolQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    let market = Market::parse(q.market.as_deref().unwrap_or(""))?;
-    let symbol = parse_symbol(q.symbol.as_deref())?;
+    let (market, symbol) = research_symbol(&q)?;
+    Ok(no_store(research::get_stock_research(&state, market, &symbol).await))
+}
+
+fn research_symbol(query: &MarketSymbolQuery) -> ApiResult<(Market, String)> {
+    let market = Market::parse(query.market.as_deref().unwrap_or(""))?;
+    let symbol = parse_symbol(query.symbol.as_deref())?;
     if !market.validate_symbol(&symbol) || symbol.contains("..") {
         return Err(ApiError::bad_request("invalid_symbol", "시장을 확인하고 종목 코드를 다시 입력하세요."));
     }
-    Ok(no_store(research::get_stock_research(&state, market, &symbol).await))
+    Ok((market, symbol))
+}
+
+async fn filings(
+    State(state): State<AppState>,
+    AuthUser(_): AuthUser,
+    Query(q): Query<MarketSymbolQuery>,
+) -> ApiResult<impl IntoResponse> {
+    let (market, symbol) = research_symbol(&q)?;
+    Ok(no_store(super::official::company(&state, market, &symbol, false).await))
+}
+
+async fn financials(
+    State(state): State<AppState>,
+    AuthUser(_): AuthUser,
+    Query(q): Query<MarketSymbolQuery>,
+) -> ApiResult<impl IntoResponse> {
+    let (market, symbol) = research_symbol(&q)?;
+    Ok(no_store(super::official::company(&state, market, &symbol, true).await))
+}
+
+async fn treasury(
+    State(state): State<AppState>,
+    AuthUser(_): AuthUser,
+) -> impl IntoResponse {
+    no_store(super::official::rates(&state).await)
 }
 
 async fn cache_stats(

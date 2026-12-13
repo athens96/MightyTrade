@@ -1,0 +1,67 @@
+.official-panel {
+  min-width: 0;
+  padding: 14px;
+  background: #10151d;
+  border: 1px solid #253140;
+  border-radius: 10px;
+  color: #d9e3ef;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  container-type: inline-size;
+}
+.official-heading, .official-source, .filing-filters, .filing-title, .yield-controls {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.official-heading { margin-bottom: 6px; }
+.official-heading h3 { font-size: 15px; line-height: 1.4; margin: 0 auto 0 0; }
+.official-panel a { color: #8fbfff; text-decoration: none; }
+.official-panel a:hover { text-decoration: underline; }
+.official-panel button { padding: 6px 9px; font-size: 12px; }
+.official-panel :focus-visible { outline: 2px solid #63e3d1; outline-offset: 2px; }
+.official-source, .official-note, .official-warning, .filing-filters, .filing-list small, .filing-list time, .official-subhead {
+  font-size: 12px; line-height: 1.6; color: #a7b6ca;
+}
+.official-source { margin-bottom: 12px; gap: 4px 10px; }
+.official-example, .official-warning { color: #ffcb79; }
+.official-warning, .official-note { margin: 10px 0 0; word-break: keep-all; overflow-wrap: anywhere; }
+.official-subhead { margin-bottom: 4px; }
+.filing-filters { margin-bottom: 8px; gap: 8px 12px; }
+.filing-filters input[type="search"] { flex: 1 1 140px; width: auto; min-width: 0; letter-spacing: 0; font-size: 13px; }
+.filing-filters input[type="checkbox"] { width: 15px; height: 15px; margin: 0; accent-color: #42dac5; }
+.filing-filters label { display: inline-flex; align-items: center; gap: 5px; }
+.filing-list { list-style: none; margin: 0; padding: 0; max-height: 420px; overflow-y: auto; }
+.filing-list li { display: grid; grid-template-columns: 82px minmax(0, 1fr); gap: 8px; padding: 11px 0; border-bottom: 1px solid #202d3c; }
+.filing-title { line-height: 1.55; font-size: 13px; gap: 6px; overflow-wrap: anywhere; }
+.filing-title span, .filing-title em { padding: 1px 5px; background: #1d2b3b; font-size: 11px; border-radius: 3px; }
+.filing-title em { color: #ffcb79; font-style: normal; }
+.filing-list small { overflow-wrap: anywhere; display: block; }
+.official-scroll { overflow: auto; max-width: 100%; }
+.official-table { width: 100%; white-space: nowrap; font-size: 12px; border-collapse: separate; border-spacing: 0; text-align: right; }
+.official-table th, .official-table td { padding: 9px 8px; font-weight: 500; border-bottom: 1px solid #202d3c; text-align: right; }
+.official-table th { color: #aabbd1; }
+.official-table th:first-child { position: sticky; left: 0; background: #10151d; padding-left: 1px; text-align: left; }
+.official-table tr:hover :is(th, td), .official-table tr.yield-selected :is(th, td) { background: #192634; }
+.yield-facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding: 10px 0; border-block: 1px solid #243140; }
+.yield-facts span { display: block; font-size: 12px; color: #a7b6ca; margin-bottom: 4px; }
+.yield-facts strong { font-size: 17px; }
+.yield-controls { margin: 14px 0 8px; font-size: 12px; }
+.yield-controls span { color: #a1adc4; }
+.yield-controls span:first-of-type { color: #42dac5; }
+.yield-switch { display: flex; gap: 4px; margin-left: auto; }
+.yield-switch button[aria-pressed=true] { background: #1c393b; color: #7cf3df; border-color: #346464; }
+.yield-plot { display: block; width: 100%; max-height: 330px; font-size: 14px; fill: #a7b6ca; margin: 4px 0 10px; touch-action: pan-y; }
+.yield-table button { background: transparent; border: 0; color: #8fbfff; padding: 4px 6px; }
+.yield-table th, .yield-table td { padding-block: 4px; }
+@container (max-width: 420px) {
+  .filing-list li { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .yield-facts strong { font-size: 14px; }
+  .yield-controls { gap: 6px; }
+  .yield-switch { margin-left: 0; }
+  .yield-plot { font-size: 18px; }
+  .official-table th, .official-table td { padding-inline: 5px; }
+}
+@media (max-width: 768px) {
+  .official-panel { padding: 12px; }
+  .official-panel button { min-height: 36px; }
+  .filing-filters input[type="search"] { font-size: 16px; }
+}

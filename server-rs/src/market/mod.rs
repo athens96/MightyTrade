@@ -2,6 +2,7 @@ pub mod aggregate;
 pub mod extras;
 pub mod mock;
 pub mod models;
+pub mod official;
 pub mod ohlcv_cache;
 mod public_http;
 pub mod research;
