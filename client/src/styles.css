@@ -1094,3 +1094,6 @@ main { min-width: 0; }
   .receipt-box { padding: 10px; }
   .receipt-box .trades-wrap:has(.cards) { max-height: 48vh; overflow-y: auto; }
 }
+.toast.price-toast { border-left-color: #47d7c1; max-width: min(430px, 92vw); display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; line-height: 1.5; }
+.toast.price-toast > div { flex: 1 1 180px; overflow-wrap: anywhere; }
+.toast.price-toast strong { color: #63e4d2; }

@@ -3,6 +3,7 @@ import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import { adminApi } from '../api/admin'
 import { useAuth } from '../auth/AuthContext'
 import { MarketDataProvider } from '../context/MarketDataContext'
+import { PriceAlertProvider, PriceAlertToasts } from '../context/PriceAlertContext'
 import { useOrderEvents } from '../hooks/useOrderEvents'
 import { APP_VERSION } from '../lib/version'
 import RequestModal from './RequestModal'
@@ -87,6 +88,7 @@ export default function Layout() {
 
   return (
     <MarketDataProvider key={user?.id}>
+      <PriceAlertProvider userId={user?.id}>
       <div className="app">
       {/* three columns: menu | centered title | user — the title stays centred whatever the menu width */}
       <header className="topbar">
@@ -182,9 +184,11 @@ export default function Layout() {
       {commands && <Suspense fallback={null}><CommandMenu onClose={() => setCommands(false)} /></Suspense>}
 
       <div className="toasts" aria-live="polite">
+        <PriceAlertToasts />
         {toasts.map((t) => <div key={t.id} className={`toast ${t.tone}`}>{t.text}</div>)}
       </div>
       </div>
+      </PriceAlertProvider>
     </MarketDataProvider>
   )
 }

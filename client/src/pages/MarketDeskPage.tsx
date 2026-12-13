@@ -8,6 +8,7 @@ import MarketBar from '../components/dashboard/MarketBar'
 import Briefing from '../components/desk/Briefing'
 import MarketMonitor from '../components/desk/MarketMonitor'
 import PriceHistory from '../components/desk/PriceHistory'
+import PriceAlerts from '../components/desk/PriceAlerts'
 import PositionPlanner from '../components/desk/PositionPlanner'
 import { FilingsPanel, FinancialsPanel } from '../components/research/OfficialPanels'
 import { FundamentalsPanel, MacroPanel, NewsPanel, useStockResearch } from '../components/research/ResearchPanels'
@@ -156,7 +157,10 @@ export default function MarketDeskPage() {
           <nav className="desk-sections" aria-label="마켓 데스크 메뉴">
             {deskSections.map(s => <Link key={s.id} to={deskPath(s.id)} aria-current={view === s.id ? 'page' : undefined}>{s.name}</Link>)}
           </nav>
-          {view === 'macro' ? <MacroView /> : !stock ? (
+          {view === 'macro' ? <MacroView /> : view === 'tools' ? <>
+            <PriceAlerts stock={stock} />
+            {stock && <PositionPlanner key={selectedKey} stock={stock} quote={quote} stale={stale} />}
+          </> : !stock ? (
             <div className="desk-empty desk-card">
               <h3>{market === 'KR' ? '국내' : '미국'} 종목을 골라 주세요</h3>
               <p>관심종목에 추가하면 다음에도 바로 볼 수 있습니다.</p>
@@ -171,8 +175,6 @@ export default function MarketDeskPage() {
             </div>
           ) : view === 'compare' ? (
             <PriceHistory key={selectedKey} stock={stock} compare options={stocks} />
-          ) : view === 'tools' ? (
-            <PositionPlanner key={selectedKey} stock={stock} quote={quote} stale={stale} />
           ) : <Summary key={selectedKey} stock={stock} />}
         </div>
       </div>
