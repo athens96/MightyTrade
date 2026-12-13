@@ -6,6 +6,8 @@ import type { WatchItem, WatchQuote } from '../api/types'
 import { priceFormatter } from '../components/chart/format'
 import MarketBar from '../components/dashboard/MarketBar'
 import Briefing from '../components/desk/Briefing'
+import EventPrices from '../components/desk/EventPrices'
+import { newsDay } from '../lib/marketEvents'
 import MarketMonitor from '../components/desk/MarketMonitor'
 import PriceHistory from '../components/desk/PriceHistory'
 import StockScreen from '../components/desk/StockScreen'
@@ -89,7 +91,11 @@ function Summary({ stock }: { stock: WatchItem }) {
       </div>
       {data && <>
         <FundamentalsPanel data={data} />
-        <NewsPanel data={data} />
+        <NewsPanel data={data} action={n => {
+          const day = newsDay(stock.market, n.published_at)
+          return day && <EventPrices kind="기사" day={day} market={stock.market} symbol={stock.symbol}
+            title={n.title} source={data.sources?.news ?? data.source} />
+        }} />
       </>}
     </div>
   )

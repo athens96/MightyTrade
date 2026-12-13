@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
 import type { Market, WatchItem } from '../../api/types'
 import { useMarketData } from '../../context/MarketDataContext'
@@ -35,7 +35,7 @@ export default function CommandMenu({ onClose }: { onClose: () => void }) {
   ]
   const index = Math.min(active, entries.length - 1)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = dialog.current
     el?.showModal()
     input.current?.focus()

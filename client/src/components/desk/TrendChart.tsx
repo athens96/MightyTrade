@@ -23,10 +23,11 @@ function selectedValue(line: PriceLine, mode: ChartMode, index: number, fmt: (v:
   return mode === 'prices' ? `${price} · ${signed(line.returns[index])}` : `${signed(line[mode][index])} · ${price}`
 }
 
-export default function TrendChart({ result, market, mode }: {
+export default function TrendChart({ result, market, mode, marker }: {
   result: Comparison
   market: Market
   mode: ChartMode
+  marker?: number
 }) {
   const { lines, times } = result
   const [focus, setFocus] = useState<number | null>(null)
@@ -54,7 +55,7 @@ export default function TrendChart({ result, market, mode }: {
   const bottom = width >= 640 ? 236 : 193
   const height = bottom + 32
   const end = times.length - 1
-  const index = Math.min(end, focus ?? end)
+  const index = Math.min(end, focus ?? marker ?? end)
   const x = (i: number) => left + i / end * (right - left)
   const y = (price: number) => top + (high - price) / (high - low) * (bottom - top)
   const linePath = (data: number[]) => data.map((v, i) => `${i === 0 ? 'M' : 'L'}${x(i).toFixed(2)},${y(v).toFixed(2)}`).join(' ')
@@ -106,6 +107,10 @@ export default function TrendChart({ result, market, mode }: {
         {lines.length === 1 && <path d={`${linePath(lines[0][mode])} L${right},${bottom} L${left},${bottom} Z`} fill={`url(#${fillId})`} />}
         {lines.map((l, i) => <path key={l.symbol} stroke={palette[i]} strokeWidth={i ? 1.75 : 2.3}
           strokeLinejoin="round" fill="none" d={linePath(l[mode])} />)}
+        {marker != null && marker >= 0 && marker <= end && <g aria-hidden>
+          <line x1={x(marker)} x2={x(marker)} y1={top} y2={bottom} stroke="#ffc36a" strokeWidth="2" />
+          <path d={`M${x(marker) - 5} ${top - 6}h10l-5 8Z`} fill="#ffc36a" />
+        </g>}
         <line x1={x(index)} x2={x(index)} y1={top} y2={bottom} stroke="#9bafc1" strokeDasharray="3 3" />
         {lines.map((l, i) => <circle key={l.symbol} cx={x(index)} cy={y(l[mode][index])} fill={palette[i]} r={4} stroke="#111923" strokeWidth="1.5" />)}
       </svg>

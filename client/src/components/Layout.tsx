@@ -29,6 +29,7 @@ export default function Layout() {
   const [requestOpen, setRequestOpen] = useState(false)
   const [newerVer, setNewerVer] = useState<string | null>(null)
   const location = useLocation()
+  const deskView = location.pathname === '/desk' ? location.search : ''
   const mainRef = useRef<HTMLElement | null>(null)
 
   useEffect(() => {
@@ -51,7 +52,7 @@ export default function Layout() {
     setMore(false)
     mainRef.current?.scrollTo({ top: 0 })
     window.scrollTo(0, 0)
-  }, [location.pathname])
+  }, [location.pathname, deskView])
 
   const scrollMainToTop = () => {
     mainRef.current?.scrollTo({ top: 0, behavior: 'smooth' })

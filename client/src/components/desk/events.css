@@ -1,0 +1,42 @@
+.market-desk .event-trigger, .research-news-list .event-trigger {
+  color: #81dfd1; justify-self: start; align-self: start; font-size: 12px; padding: 4px 8px;
+}
+.market-desk.event-dialog {
+  box-sizing: border-box; padding: 18px; width: min(680px, calc(100vw - 22px)); min-width: 0;
+  max-height: calc(100dvh - 34px); margin: auto; background: var(--panel); color: #e7eef6;
+  border-radius: 12px; border: 1px solid #3a4e64; box-shadow: 0 28px 80px #03070b99;
+  overflow: auto; overscroll-behavior: contain;
+}
+.event-dialog::backdrop { background: rgba(1, 6, 11, .76); backdrop-filter: blur(3px); }
+.event-dialog .desk-card-head { position: sticky; top: -18px; z-index: 1; padding-bottom: 10px; background: var(--panel); border-bottom: 1px solid var(--line); }
+.event-dialog .event-title { font-size: 15px; font-weight: 620; }
+.event-legend, .event-byline { display: flex; gap: 7px 10px; flex-wrap: wrap; align-items: center; color: var(--muted); font-size: 12px; }
+.event-legend { justify-content: space-between; margin-top: 14px; }
+.event-legend strong { color: #ffc36a; }
+.event-points { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 6px; margin-block: 12px; }
+.event-points div { display: grid; gap: 2px; padding: 10px; border: 1px solid var(--line); background: var(--inset); border-radius: 7px; }
+.event-points div:nth-child(2) { border-color: #ac7e3b; }
+.event-points time { color: #b7c8de; font-size: 12px; }
+.event-points b { font-size: 15px; }
+.event-dialog .trend-legend { gap: 5px 10px; }
+.event-dialog .trend-legend span { white-space: normal; }
+@media (max-width: 600px) {
+  .market-desk.event-dialog { padding: 12px; }
+  .event-dialog .desk-card-head { top: -12px; padding-top: 4px; }
+  .event-dialog .desk-card-head h3 { flex: 1 0 100%; }
+  .event-dialog .desk-card-head button:last-child { margin-left: auto; }
+  .event-points { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .event-points div { padding: 8px; }
+  .event-points b { font-size: 14px; }
+}
+.brief-article-links, .brief-article-links > span, .filing-brief label { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.filing-brief label { font-size: 12px; }
+.filing-brief input[type="checkbox"] { min-height: 0; width: 15px; height: 15px; accent-color: var(--accent); }
+.filing-brief input[type="search"] { flex: 0 1 240px; }
+.filing-brief .brief-feed { min-width: 0; }
+.filing-brief a { color: #a9cffe; }
+.filing-brief .brief-feed time { color: #d4e4f7; font-weight: 650; }
+.filing-brief .brief-feed li { padding: 14px 0; }
+@media (max-width: 640px) {
+  .market-desk .brief-feed button { min-height: 34px; }
+}

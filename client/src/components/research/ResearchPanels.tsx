@@ -1,4 +1,4 @@
-import { useCallback } from 'react'
+import { useCallback, type ReactNode } from 'react'
 import { marketApi, type MacroSnapshot, type StockResearch } from '../../api/market'
 import type { Market } from '../../api/types'
 import { useMarketResource } from '../../hooks/useMarketResource'
@@ -102,7 +102,10 @@ export function FundamentalsPanel({ data }: { data: StockResearch }) {
   )
 }
 
-export function NewsPanel({ data }: { data: StockResearch }) {
+export function NewsPanel({ data, action }: {
+  data: StockResearch
+  action?: (item: StockResearch['news'][number]) => ReactNode
+}) {
   const unavailable = data.sources?.news === 'unavailable'
   return (
     <section className="research-card">
@@ -119,7 +122,10 @@ export function NewsPanel({ data }: { data: StockResearch }) {
             return (
               <li key={n.link || n.title}>
                 {href ? <a href={href} target="_blank" rel="noopener noreferrer">{n.title}</a> : <span>{n.title}</span>}
-                <small className="muted">{n.publisher} · {researchTime(n.published_at)}</small>
+                <div className="event-byline">
+                  <small className="muted">{n.publisher} · {researchTime(n.published_at)}</small>
+                  {action?.(n)}
+                </div>
               </li>
             )
           })}

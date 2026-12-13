@@ -2,7 +2,7 @@ import type { Instrument, Market, WatchItem, WatchQuote } from '../api/types'
 
 export const deskSections = [
   { id: 'summary', name: '종목 요약', keywords: '주가 뉴스 차트 실적 배당' },
-  { id: 'briefing', name: '관심 뉴스', keywords: '일정 실적 캘린더 헤드라인' },
+  { id: 'briefing', name: '관심 뉴스', keywords: '일정 실적 캘린더 헤드라인 공시 모아보기 기사 전후 주가 DART SEC' },
   { id: 'disclosures', name: '공시·재무', keywords: '전자공시 dart sec 보고서 연간 재무제표' },
   { id: 'screen', name: '조건 검색', keywords: '검색 스크리너 관심종목 필터 거래량 이동평균 낙폭 탐색 csv' },
   { id: 'compare', name: '종목 비교', keywords: '수익률 변동성 상관관계 낙폭' },

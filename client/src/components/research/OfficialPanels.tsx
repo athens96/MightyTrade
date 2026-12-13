@@ -5,6 +5,7 @@ import { useMarketResource } from '../../hooks/useMarketResource'
 import { filterFilings, financialMetrics, sourceProblems, yearChange } from '../../lib/official'
 import { researchTime, sourceName } from '../../lib/researchHub'
 import { compact } from '../chart/format'
+import EventPrices from '../desk/EventPrices'
 import './official.css'
 
 interface CompanyProps { market: Market; symbol: string }
@@ -48,7 +49,7 @@ export function OfficialPanel<T>({ reading, title, children, link }: {
   )
 }
 
-function FilingList({ items }: { items: Filing[] }) {
+function FilingList({ items, market, symbol, source }: CompanyProps & { items: Filing[]; source: string }) {
   const [search, setSearch] = useState('')
   const [amended, setAmended] = useState(false)
   if (!items.length) return <p className="official-note">최근 1년 동안 확인된 공시가 없습니다.</p>
@@ -63,12 +64,13 @@ function FilingList({ items }: { items: Filing[] }) {
       {!shown.length && <p className="official-note">조건과 맞는 공시가 없습니다.</p>}
       <ul className="filing-list">
         {shown.map(item => (
-          <li key={item.url ?? item.title}>
+          <li key={item.url ?? JSON.stringify([item.filed, item.title, item.kind, item.details])}>
             <time dateTime={item.filed}>{item.filed}</time>
             <div>
               <div className="filing-title">
                 <span>{item.kind}</span>{item.amended && <em>정정</em>}
                 {item.url ? <a href={item.url} target="_blank" rel="noopener noreferrer">{item.title} ↗</a> : item.title}
+                <EventPrices kind="공시" market={market} symbol={symbol} source={source} title={item.title} day={item.filed} />
               </div>
               {item.details && <small>{item.details}</small>}
             </div>
@@ -131,7 +133,7 @@ export function FilingsPanel({ market, symbol }: CompanyProps) {
   const reading = useMarketResource(`${market}:${symbol}`, load)
   return (
     <OfficialPanel<Filing[]> reading={reading} title="기업 공시" link={reading.data?.searchUrl}>
-      {items => <FilingList key={reading.key} items={items} />}
+      {items => <FilingList key={reading.key} items={items} market={market} symbol={symbol} source={reading.data?.source ?? ''} />}
     </OfficialPanel>
   )
 }
