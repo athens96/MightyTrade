@@ -23,14 +23,17 @@ function selectedValue(line: PriceLine, mode: ChartMode, index: number, fmt: (v:
   return mode === 'prices' ? `${price} · ${signed(line.returns[index])}` : `${signed(line[mode][index])} · ${price}`
 }
 
-export default function TrendChart({ result, market, mode, marker }: {
+export default function TrendChart({ result, market, mode, marker, news = [], selectNews }: {
   result: Comparison
   market: Market
   mode: ChartMode
   marker?: number
+  news?: number[]
+  selectNews?: (index: number) => void
 }) {
   const { lines, times } = result
   const [focus, setFocus] = useState<number | null>(null)
+  useEffect(() => { setFocus(null) }, [marker])
   const svg = useRef<SVGSVGElement>(null)
   const [width, setWidth] = useState(680)
   const fillId = useId()
@@ -51,7 +54,7 @@ export default function TrendChart({ result, market, mode, marker }: {
   const labels = ticks.map(t => isPrice ? fmt(t) : signed(t, '%', digits))
   const left = Math.min(width * 0.37, Math.max(...labels.map(l => l.length)) * 7 + 14)
   const right = width - 12
-  const top = 14
+  const top = news.length ? 24 : 14
   const bottom = width >= 640 ? 236 : 193
   const height = bottom + 32
   const end = times.length - 1
@@ -66,6 +69,11 @@ export default function TrendChart({ result, market, mode, marker }: {
     setFocus(Math.max(0, Math.min(end, Math.round((px - left) / (right - left) * end))))
   }
   const navigate = (event: KeyboardEvent<SVGSVGElement>) => {
+    if ((event.key === 'Enter' || event.key === ' ') && news.includes(index) && selectNews) {
+      event.preventDefault()
+      if (!event.repeat) selectNews(index)
+      return
+    }
     const target = { Home: 0, End: end, ArrowLeft: index - 1, ArrowRight: index + 1, ArrowDown: index - 1, ArrowUp: index + 1 }[event.key]
     if (target === undefined) return
     event.preventDefault()
@@ -85,7 +93,7 @@ export default function TrendChart({ result, market, mode, marker }: {
       </div>
       <svg ref={svg} viewBox={`0 0 ${width} ${height}`} height={height} width="100%"
         role="slider" tabIndex={0} aria-label="일봉 날짜 선택" aria-valuemin={0} aria-valuemax={end}
-        aria-valuenow={index} aria-valuetext={`${date} · ${description}`} onKeyDown={navigate}
+        aria-valuenow={index} aria-valuetext={`${date} · ${description}${news.includes(index) ? ' · Enter로 기사 선택' : ''}`} onKeyDown={navigate}
         onPointerMove={move} onPointerDown={move} onPointerLeave={e => { if (e.pointerType === 'mouse') setFocus(null) }}>
         <defs>
           <linearGradient id={fillId} x1="0" x2="0" y1="0" y2="1">
@@ -113,6 +121,15 @@ export default function TrendChart({ result, market, mode, marker }: {
         </g>}
         <line x1={x(index)} x2={x(index)} y1={top} y2={bottom} stroke="#9bafc1" strokeDasharray="3 3" />
         {lines.map((l, i) => <circle key={l.symbol} cx={x(index)} cy={y(l[mode][index])} fill={palette[i]} r={4} stroke="#111923" strokeWidth="1.5" />)}
+        {news.map((i, n) => {
+          const start = Math.max(x(i) - 12, n > 0 ? (x(i) + x(news[n - 1])) / 2 : 0)
+          const finish = Math.min(x(i) + 12, n + 1 < news.length ? (x(i) + x(news[n + 1])) / 2 : width)
+          return <g key={i} aria-hidden className="article-mark" onClick={() => selectNews?.(i)}>
+            <title>{dateLabel(times[i])} 일봉과 연결된 기사 보기</title>
+            <circle cx={x(i)} cy={10} r={i === marker ? 4.5 : 3} fill="#ffc36a" />
+            <rect x={start} y={0} width={finish - start} height={top} fill="transparent" />
+          </g>
+        })}
       </svg>
     </div>
   )

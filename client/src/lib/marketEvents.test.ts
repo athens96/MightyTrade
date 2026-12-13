@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Filing } from '../api/official'
 import type { Candle, WatchItem } from '../api/types'
-import { eventPrices, filingDigest, findDisclosures, newsDay, sameEnvironment } from './marketEvents'
+import { eventPrices, filingDigest, findDisclosures, newsDay, newsDates, newsMarkers, sameEnvironment } from './marketEvents'
 
 const apple: WatchItem = { market: 'US', name: '애플', symbol: 'AAPL' }
 const nvda: WatchItem = { market: 'US', name: '엔비디아', symbol: 'NVDA' }
@@ -36,6 +36,30 @@ describe('관심종목 공시와 기사 날짜 전후', () => {
     expect(sameEnvironment('sec', 'mock')).toBe(false)
     expect(sameEnvironment('naver', 'kiwoom')).toBe(true)
     expect(sameEnvironment('unavailable', 'toss')).toBe(false)
+  })
+
+  it('기사의 현지 발행일을 묶고 같은 일봉에 겹치는 주말과 월요일을 한 점으로 표시한다', () => {
+    const days = newsDates('US', [
+      '2026-11-07T04:00:00Z', '2026-11-06T22:45:00Z', '2026-11-07T16:00:00Z',
+      '2026-11-09T10:00:00Z', '2026-11-12T10:00:00Z', '2026-11-01T12:00:00Z', null, 'bad',
+    ].map(published_at => ({ published_at })))
+    expect(days.map(d => [d.day, d.count])).toEqual([
+      ['2026-11-12', 1], ['2026-11-09', 1], ['2026-11-07', 1], ['2026-11-06', 2], ['2026-11-01', 1],
+    ])
+    const times = bars.map(b => b.time)
+    const news = { days, source: 'yahoo', selected: '2026-11-07' }
+    const result = newsMarkers(times, 'kiwoom', news)
+    expect(result?.indices).toEqual([0, 1])
+    expect(result?.marker).toBe(1)
+    expect(result?.nextDay(0)).toBe('2026-11-06')
+    expect(result?.nextDay(1)).toBeNull()
+    expect(newsMarkers(times, 'kiwoom', { ...news, selected: null })?.nextDay(1)).toBe('2026-11-09')
+    expect(newsMarkers(times, 'kiwoom', { ...news, selected: '2026-11-09' })?.nextDay(1)).toBe('2026-11-07')
+    expect(newsMarkers(times, 'mock', news)).toBeNull()
+    expect(newsMarkers([], 'kiwoom', news)).toBeNull()
+    for (const selected of ['2026-11-12', '2026-11-01', '2026-11-10', null]) {
+      expect(newsMarkers(times, 'toss', { ...news, selected })?.marker).toBeUndefined()
+    }
   })
 
   it('주말에는 접수일 뒤 첫 일봉을 표시하고 직전 종가와 비교한다', () => {

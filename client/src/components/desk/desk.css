@@ -143,6 +143,14 @@
 .desk-signals b { font-size: 14px; }
 .desk-research-status { grid-column: 1 / -1; margin: 4px 0 -4px; }
 .desk-summary > .desk-price-chart { grid-column: 1 / -1; }
+.desk-news-days { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 7px; }
+.desk-news-days label { display: flex; align-items: center; color: var(--muted); font-size: 12px; gap: 6px; }
+.market-desk .desk-news-days button { padding: 3px 8px; }
+.article-mark { cursor: pointer; }
+.article-mark:hover circle { stroke: #fff; stroke-width: 1.5px; }
+.market-desk .desk-news-jump { margin-bottom: 5px; color: #ffcf88; }
+.market-desk .desk-news-caption { font-size: 12px; color: var(--muted); padding: 0 0 9px; }
+.desk-news-caption span, .market-desk .desk-news-caption[role=status] { color: #ffcb7f; }
 .market-desk .research-card-head { margin-bottom: 10px; }
 .market-desk .research-card-head > b { font-size: 15px; }
 .market-desk .research-origin { font-size: 12px; }
@@ -176,11 +184,11 @@
 }
 @container (min-width: 1000px) {
   .desk-disclosures { grid-template-columns: minmax(0,1fr) minmax(0,1.08fr); }
-  .desk-summary { grid-template-columns: minmax(0,1fr) minmax(333px,33%); grid-template-rows: max-content 1fr auto; }
-  .desk-summary > .desk-price-chart { grid-column: 1; grid-row: 1 / span 2; }
-  .desk-research-status { grid-column: 2; }
-  .desk-summary > .research-card:last-child { grid-column: 1 / -1; }
-  .desk-summary .research-news-list { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px 24px; }
+  .desk-summary { grid-template-columns: minmax(0,1fr) minmax(333px,33%); grid-template-rows: max-content max-content 1fr; }
+  .desk-summary > .desk-price-chart { grid-column: 1; grid-row: 1 / span 3; }
+  .desk-research-status, .desk-summary > .research-card { grid-column: 2; }
+  .desk-summary .research-news-list { max-height: 270px; overflow-y: auto; scrollbar-width: thin; padding: 3px 6px 3px 3px; }
+  .market-desk .desk-news-jump { display: none; }
   .desk-summary .desk-signals { grid-template-columns: repeat(3,minmax(0,1fr)); }
 }
 @container (max-width: 725px) {

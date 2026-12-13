@@ -6,6 +6,7 @@ import { useDailyBars } from '../../hooks/useDailyBars'
 import { useSymbolSearch } from '../../hooks/useSymbolSearch'
 import { analyzeDaily, dateLabel, MIN_DAILY_SAMPLES, periods, priceSignals } from '../../lib/deskAnalytics'
 import { direction, quoteTime, signed, validSymbol, type DeskItem } from '../../lib/marketDesk'
+import { newsMarkers, type NewsTimeline } from '../../lib/marketEvents'
 import { sourceName } from '../../lib/researchHub'
 import { priceFormatter } from '../chart/format'
 import ComparisonStats from './ComparisonStats'
@@ -70,10 +71,11 @@ function PeerPicker({ stock, peers, change, options }: {
   )
 }
 
-export default function PriceHistory({ stock, compare = false, options = [] }: {
+export default function PriceHistory({ stock, compare = false, options = [], news }: {
   stock: WatchItem
   compare?: boolean
   options?: DeskItem[]
+  news?: NewsTimeline & { change: (day: string | null) => void }
 }) {
   const [peers, setPeers] = useState<WatchItem[]>([])
   const [period, setPeriod] = useState<number>(63)
@@ -86,6 +88,7 @@ export default function PriceHistory({ stock, compare = false, options = [] }: {
     symbol: r.symbol, bars: r.data?.candles ?? [],
   })) ?? [], period), [data, period])
   const { times, samples, skipped, lines } = result
+  const marks = newsMarkers(times, provider, news)
   const first = lines[0]
   const hasData = !mixed && first !== undefined
   const modes: { key: ChartMode; name: string }[] = [
@@ -122,7 +125,17 @@ export default function PriceHistory({ stock, compare = false, options = [] }: {
             <span>{stock.symbol} <b className={direction(total)}>{signed(total)}</b></span>
             <span>최대 낙폭 <b>{signed(first.mdd)}</b></span>
           </div>
-          <TrendChart key={`${times[0]}:${times.at(-1)}:${lines.length}`} result={result} market={stock.market} mode={mode} />
+          <TrendChart key={`${times[0]}:${times.at(-1)}:${lines.length}`} result={result}
+            market={stock.market} mode={mode} marker={marks?.marker} news={marks?.indices}
+            selectNews={marks && news ? i => news.change(marks.nextDay(i)) : undefined} />
+          {news?.selected && <p role="status" className="desk-news-caption">
+            {news.selected} 기사 · {!marks ? '자료 출처가 달라 표시를 생략했습니다.'
+              : marks.marker == null ? '선택한 기간에 연결할 일봉이 없습니다.'
+              : `${dateLabel(times[marks.marker])} 일봉 표시${dateLabel(times[marks.marker]) !== news.selected ? ' · 기사 날짜 이후 첫 일봉' : ''}`}
+          </p>}
+          {!news?.selected && !!marks?.indices.length && <p className="desk-news-caption">
+            <span aria-hidden>●</span> 노란 점을 누르면 관련 기사를 봅니다. 발행일에 일봉이 없으면 그다음 일봉에 표시합니다.
+          </p>}
           {reading && !compare && <PriceSignals market={stock.market} bars={reading.candles} />}
           {times.length <= period && <p className="desk-warning">자료가 부족해 확인된 {times.length}개 날짜만 표시합니다.</p>}
           {compare && <p className="desk-note">

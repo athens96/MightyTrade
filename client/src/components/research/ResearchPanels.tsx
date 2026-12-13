@@ -102,7 +102,8 @@ export function FundamentalsPanel({ data }: { data: StockResearch }) {
   )
 }
 
-export function NewsPanel({ data, action }: {
+export function NewsPanel({ data, action, controls }: {
+  controls?: ReactNode
   data: StockResearch
   action?: (item: StockResearch['news'][number]) => ReactNode
 }) {
@@ -113,6 +114,7 @@ export function NewsPanel({ data, action }: {
         <b>관련 뉴스</b>
         <span className="muted small">{sourceName(data.sources?.news ?? data.source)}{!unavailable && ` · ${data.news.length}건`}</span>
       </div>
+      {controls}
       {data.news.length === 0 ? (
         <p className="muted small">{unavailable ? '뉴스 제공처에 연결하지 못했습니다.' : '최근 수집된 기사가 없습니다.'}</p>
       ) : (

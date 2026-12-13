@@ -1,13 +1,15 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useVisibleTime } from '../hooks/useVisibleTime'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { marketApi } from '../api/market'
 import type { WatchItem, WatchQuote } from '../api/types'
 import { priceFormatter } from '../components/chart/format'
+import { FeatureGuideBox } from '../components/GuideBox'
+import { FEATURE_GUIDES } from '../lib/featureGuides'
 import MarketBar from '../components/dashboard/MarketBar'
 import Briefing from '../components/desk/Briefing'
 import EventPrices from '../components/desk/EventPrices'
-import { newsDay } from '../lib/marketEvents'
+import { newsDates, newsDay } from '../lib/marketEvents'
 import MarketMonitor from '../components/desk/MarketMonitor'
 import PriceHistory from '../components/desk/PriceHistory'
 import StockScreen from '../components/desk/StockScreen'
@@ -27,7 +29,6 @@ import '../components/desk/desk.css'
 function openSearch() {
   window.dispatchEvent(new Event('mt:search'))
 }
-
 
 function QuoteStrip({ stock, quote, stale }: { stock: WatchItem; quote?: WatchQuote; stale: boolean }) {
   const { watchlist, watchlistReady, saveWatchlist, refreshMarketQuotes, refreshingQuotesByMarket } = useMarketData()
@@ -81,9 +82,32 @@ function QuoteStrip({ stock, quote, stale }: { stock: WatchItem; quote?: WatchQu
 
 function Summary({ stock }: { stock: WatchItem }) {
   const { data, loading, error, reload } = useStockResearch(stock.market, stock.symbol)
+  const [day, setDay] = useState<string | null>(null)
+  const chart = useRef<HTMLDivElement>(null)
+  const dates = useMemo(() => newsDates(stock.market, data?.news ?? []), [stock.market, data?.news])
+  const selected = dates.some(d => d.day === day) ? day : null
+  const timeline = data && { days: dates, selected, change: setDay, source: data.sources?.news ?? data.source }
+  const jumpToChart = () => {
+    const plot = chart.current?.querySelector<SVGSVGElement>('.trend-chart svg')
+    const destination = plot ?? chart.current?.querySelector<HTMLElement>('.desk-price-chart')
+    plot?.focus({ preventScroll: true })
+    destination?.scrollIntoView({ block: 'center' })
+  }
+  const controls = dates.length > 0 && <>
+    <div className="desk-news-days">
+      <label>현지 날짜
+        <select aria-label="시장 현지 날짜로 기사 선택" value={selected ?? ''} onChange={e => setDay(e.target.value || null)}>
+          <option value="">전체 기사</option>
+          {dates.map(d => <option key={d.day} value={d.day}>{d.day} · {d.count}건</option>)}
+        </select>
+      </label>
+      {selected && <button type="button" onClick={() => setDay(null)}>전체 보기</button>}
+    </div>
+    {selected && <button type="button" className="desk-news-jump" onClick={jumpToChart}>{selected} 차트 보기 ↑</button>}
+  </>
   return (
-    <div className="desk-summary">
-      <PriceHistory stock={stock} />
+    <div className="desk-summary" ref={chart}>
+      <PriceHistory stock={stock} news={timeline ?? undefined} />
       <div className="desk-research-status">
         <h3>기업 정보와 뉴스</h3>
         <button type="button" disabled={loading} onClick={reload}>{loading ? '자료 조회 중…' : '다시 조회'}</button>
@@ -91,11 +115,12 @@ function Summary({ stock }: { stock: WatchItem }) {
       </div>
       {data && <>
         <FundamentalsPanel data={data} />
-        <NewsPanel data={data} action={n => {
-          const day = newsDay(stock.market, n.published_at)
-          return day && <EventPrices kind="기사" day={day} market={stock.market} symbol={stock.symbol}
-            title={n.title} source={data.sources?.news ?? data.source} />
-        }} />
+        <NewsPanel data={selected ? { ...data, news: data.news.filter(n => newsDay(stock.market, n.published_at) === selected) } : data}
+          controls={controls} action={n => {
+            const date = newsDay(stock.market, n.published_at)
+            return date && <EventPrices kind="기사" day={date} market={stock.market} symbol={stock.symbol}
+              title={n.title} source={data.sources?.news ?? data.source} />
+          }} />
       </>}
     </div>
   )
@@ -161,6 +186,7 @@ export default function MarketDeskPage() {
           onClick={() => setShowList(!showList)}>내 종목 {showList ? '접기' : stocks.length}</button>
         <button type="button" className="desk-find" onClick={openSearch}>종목 검색</button>
       </header>
+      <FeatureGuideBox guide={FEATURE_GUIDES.desk} />
       <div className="desk-frame">
         <div id="desk-monitor" className={showList ? 'monitor-pod is-open' : 'monitor-pod'}>
           <MarketMonitor key={market} market={market} rows={rows} selected={stock} onSelect={select} onSearch={openSearch} now={now} />

@@ -14,6 +14,42 @@ export function sameEnvironment(source: string, provider: string) {
   return ['toss', 'kiwoom'].includes(provider) && ['sec', 'dart', 'yahoo', 'naver', 'naver+yahoo'].includes(source)
 }
 
+export function newsDates(market: Market, items: { published_at: string | null }[]) {
+  const counts = new Map<string, number>()
+  for (const item of items) {
+    const day = newsDay(market, item.published_at)
+    if (day) counts.set(day, (counts.get(day) ?? 0) + 1)
+  }
+  return Array.from(counts, ([day, count]) => ({ day, count })).sort((a, b) => b.day.localeCompare(a.day))
+}
+
+export interface NewsTimeline {
+  days: ReturnType<typeof newsDates>
+  selected: string | null
+  source: string
+}
+
+export function newsMarkers(times: number[], provider?: string, news?: NewsTimeline) {
+  if (!times.length || !provider || !news || !sameEnvironment(news.source, provider)) return null
+  const included = new Map<number, string[]>()
+  let marker: number | undefined
+  for (const { day } of news.days) {
+    const target = Date.parse(day) / 1000
+    if (!Number.isFinite(target) || target < times[0]) continue
+    const index = times.findIndex(t => t >= target)
+    if (index < 0) continue
+    included.set(index, [...(included.get(index) ?? []), day])
+    if (day === news.selected) marker = index
+  }
+  const indices = [...included.keys()].sort((a, b) => a - b)
+  function nextDay(index: number) {
+    const days = included.get(index)
+    if (!days) return null
+    return days[days.indexOf(news?.selected ?? '') + 1] ?? null
+  }
+  return { indices, marker, nextDay }
+}
+
 interface FilingRow {
   key: string
   stock: WatchItem
