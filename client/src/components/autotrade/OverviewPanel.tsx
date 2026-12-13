@@ -1,3 +1,4 @@
+import { downloadCsv } from '../../lib/csv'
 import { Fragment, useId, useState } from 'react'
 import type {
   AutotradeOverview,
@@ -43,18 +44,6 @@ const fmtCompactKrw = (v: number) => {
   if (abs >= 100_000_000) return `${sign}${(abs / 100_000_000).toFixed(2)}억`
   if (abs >= 10_000) return `${sign}${Math.round(abs / 10_000).toLocaleString()}만`
   return `${Math.round(v).toLocaleString()}원`
-}
-
-function downloadCsv(filename: string, csvContent: string) {
-  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  document.body.removeChild(a)
-  URL.revokeObjectURL(url)
 }
 
 function MarketSplitChips({ group, usdKrwRef }: { group: LedgerGroupSummary; usdKrwRef: number }) {

@@ -4,6 +4,7 @@ export const deskSections = [
   { id: 'summary', name: '종목 요약', keywords: '주가 뉴스 차트 실적 배당' },
   { id: 'briefing', name: '관심 뉴스', keywords: '일정 실적 캘린더 헤드라인' },
   { id: 'disclosures', name: '공시·재무', keywords: '전자공시 dart sec 보고서 연간 재무제표' },
+  { id: 'screen', name: '조건 검색', keywords: '검색 스크리너 관심종목 필터 거래량 이동평균 낙폭 탐색 csv' },
   { id: 'compare', name: '종목 비교', keywords: '수익률 변동성 상관관계 낙폭' },
   { id: 'tools', name: '계산·알림', keywords: '손실 수량 손절 익절 목표가 위험 손익분기 가격 알림 포지션' },
   { id: 'macro', name: '금리·경제', keywords: '거시 미국 국채 장단기 vix 달러 환율 물가 고용 실업률 근원 cpi bls 경제지표' },

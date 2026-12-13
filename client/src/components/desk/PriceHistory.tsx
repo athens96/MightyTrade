@@ -1,5 +1,7 @@
 import { useMemo, useState } from 'react'
 import type { Candle, Market, WatchItem } from '../../api/types'
+import { downloadCsv } from '../../lib/csv'
+import { comparisonCsv } from '../../lib/stockScreen'
 import { useDailyBars } from '../../hooks/useDailyBars'
 import { useSymbolSearch } from '../../hooks/useSymbolSearch'
 import { analyzeDaily, dateLabel, MIN_DAILY_SAMPLES, periods, priceSignals } from '../../lib/deskAnalytics'
@@ -97,6 +99,9 @@ export default function PriceHistory({ stock, compare = false, options = [] }: {
       <section className="desk-card desk-price-chart" aria-busy={loading}>
         <div className="desk-card-head">
           <h3>{compare ? '종목 비교' : '가격 흐름'} <small>일봉 · {currency}</small></h3>
+          {compare && hasData && provider && <button type="button" disabled={loading || !!error || data?.some(r => !!r.error)}
+            onClick={() => downloadCsv(`mightytrade-${stock.market}-compare-${dateLabel(times.at(-1)!)}.csv`, comparisonCsv(stock.market, result, provider))}
+            title="비교 차트에 표시한 공통 날짜별 종가·누적 수익률·낙폭을 저장합니다.">비교 CSV 저장</button>}
           <button type="button" disabled={loading} onClick={reload}>{loading ? '일봉 조회 중…' : '일봉 새로고침'}</button>
         </div>
         {compare && <PeerPicker stock={stock} peers={peers} change={setPeers} options={options} />}

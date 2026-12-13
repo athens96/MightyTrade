@@ -1,5 +1,6 @@
 import type { Bot, BotCategory, BotFunding, BotMode, BotTrade, OverviewSheetRow } from '../api/autotrade'
 import type { Candle, Market } from '../api/types'
+import { csvTable } from './csv'
 import { getMultiBotStocks, isoToMarketDate, marketLocalDate } from './multiDaytrade'
 
 export type FundingFilter = 'all' | 'real' | 'virtual'
@@ -66,12 +67,6 @@ export function summarizeFundingCapital(bots: readonly Pick<Bot, 'market' | 'cap
   }
 }
 
-function csvCell(v: string | number | null | undefined): string {
-  const raw = v == null ? '' : String(v)
-  if (/[",\r\n]/.test(raw)) return `"${raw.replace(/"/g, '""')}"`
-  return raw
-}
-
 export function sheetRowsToCsv(rows: readonly OverviewSheetRow[]): string {
   const headers = [
     '자금구분',
@@ -91,32 +86,12 @@ export function sheetRowsToCsv(rows: readonly OverviewSheetRow[]): string {
     '승률(%)',
     '최근실행일',
   ]
-  const lines = [headers.map(csvCell).join(',')]
-  for (const r of rows) {
-    lines.push(
-      [
-        r.funding === 'real' ? '실제 투자' : '가상 투자',
-        r.name,
-        r.category,
-        r.market,
-        MODE_PLAIN_LABEL[r.mode],
-        r.enabled ? '가동 중' : '꺼짐',
-        r.held_summary || '미보유',
-        r.capital,
-        r.invested,
-        r.cash,
-        r.equity,
-        r.pnl,
-        r.return_pct ?? '',
-        r.trades,
-        r.win_rate_pct ?? '',
-        r.last_run_date ?? '',
-      ]
-        .map(csvCell)
-        .join(','),
-    )
-  }
-  return `\uFEFF${lines.join('\r\n')}`
+  return csvTable([headers, ...rows.map(r => [
+    r.funding === 'real' ? '실제 투자' : '가상 투자',
+    r.name, r.category, r.market, MODE_PLAIN_LABEL[r.mode], r.enabled ? '가동 중' : '꺼짐',
+    r.held_summary || '미보유', r.capital, r.invested, r.cash, r.equity, r.pnl, r.return_pct, r.trades,
+    r.win_rate_pct, r.last_run_date,
+  ])])
 }
 
 export interface BotMarketStock {

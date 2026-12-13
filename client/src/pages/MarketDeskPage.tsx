@@ -8,6 +8,7 @@ import MarketBar from '../components/dashboard/MarketBar'
 import Briefing from '../components/desk/Briefing'
 import MarketMonitor from '../components/desk/MarketMonitor'
 import PriceHistory from '../components/desk/PriceHistory'
+import StockScreen from '../components/desk/StockScreen'
 import PriceAlerts from '../components/desk/PriceAlerts'
 import PositionPlanner from '../components/desk/PositionPlanner'
 import { FilingsPanel, FinancialsPanel } from '../components/research/OfficialPanels'
@@ -139,7 +140,7 @@ export default function MarketDeskPage() {
   const select = (item: WatchItem) => {
     setSelectedForMarket(market, { market, name: item.name, symbol: item.symbol })
     setShowList(false)
-    if (view === 'briefing' || view === 'macro') navigate('/desk')
+    if (view === 'briefing' || view === 'macro' || view === 'screen') navigate('/desk')
   }
   return (
     <div className="market-desk">
@@ -173,6 +174,8 @@ export default function MarketDeskPage() {
               <p>관심종목에 추가하면 다음에도 바로 볼 수 있습니다.</p>
               <button type="button" className="desk-primary" onClick={openSearch}>종목 찾기</button>
             </div>
+          ) : view === 'screen' ? (
+            <StockScreen key={market} market={market} options={[stock, ...stocks.filter(s => s.symbol !== stock.symbol)]} openStock={select} />
           ) : view === 'briefing' ? (
             <Briefing key={market} options={[stock, ...stocks.filter(s => s.symbol !== stock.symbol)]} onSelect={select} />
           ) : view === 'disclosures' ? (
