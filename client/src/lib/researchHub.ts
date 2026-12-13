@@ -15,7 +15,7 @@ export function macroTone(temp: MacroSnapshot['temperature']): 'pass' | 'caution
 const sourceNames: Record<string, string> = {
   yahoo: 'Yahoo Finance', naver: '네이버 금융', 'naver+yahoo': '네이버 금융 · Yahoo Finance',
   manual: '직접 입력', cached: '이전 저장값', mock: '모의 자료', unavailable: '확인 불가',
-  toss: '토스증권', kiwoom: '키움증권', sec: 'SEC EDGAR', dart: '전자공시 DART', treasury: '미 재무부',
+  toss: '토스증권', kiwoom: '키움증권', sec: 'SEC EDGAR', dart: '전자공시 DART', treasury: '미 재무부', bls: '미국 노동통계국(BLS)',
 }
 
 export function sourceName(source?: string | null): string {

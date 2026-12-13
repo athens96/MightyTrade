@@ -236,6 +236,7 @@ async fn official_sources_are_private_validated_and_explicitly_simulated() {
         "/api/market/filings?market=US&symbol=brk.b",
         "/api/market/financials?market=KR&symbol=005930",
         "/api/market/treasury",
+        "/api/market/economy",
     ];
     for path in paths {
         assert_eq!(c.req("GET", path, None).await.0, StatusCode::UNAUTHORIZED);
@@ -252,6 +253,11 @@ async fn official_sources_are_private_validated_and_explicitly_simulated() {
         } else if path.contains("financials") {
             assert_eq!(value["data"]["periods"].as_array().unwrap().len(), 3);
             assert_eq!(value["data"]["currency"], "KRW");
+        } else if path.contains("economy") {
+            let series = value["data"]["series"].as_array().unwrap();
+            assert_eq!(series.len(), 4);
+            assert_eq!(series[0]["id"], "CUUR0000SA0");
+            assert_eq!(series[3]["months"].as_array().unwrap().len(), 13);
         } else {
             assert_eq!(value["data"]["points"].as_array().unwrap().len(), 14);
         }

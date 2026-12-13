@@ -1,4 +1,5 @@
-//! Read-only official disclosures, annual accounts, and U.S. Treasury yields.
+//! Read-only disclosures, annual accounts, U.S. Treasury yields and BLS statistics.
+mod bls;
 mod cache;
 mod dart;
 mod sec;
@@ -110,6 +111,7 @@ pub struct OfficialFeeds {
     filings: Cache<Vec<Filing>>,
     accounts: Cache<Option<Statement>>,
     rates: Cache<treasury::Curve>,
+    economy: Cache<bls::Economy>,
     // Limit concurrent parsing of large SEC company-facts and DART corporate directories.
     documents: tokio::sync::Semaphore,
 }
@@ -133,6 +135,7 @@ impl OfficialFeeds {
             filings: Cache::new(256, 300, 86_400),
             accounts: Cache::new(256, 6 * 3600, 7 * 86_400),
             rates: Cache::new(1, 1800, 86_400),
+            economy: Cache::new(1, 2 * 3600, 7 * 86_400),
             documents: tokio::sync::Semaphore::new(2),
         }
     }
@@ -309,12 +312,30 @@ pub async fn company(state: &AppState, market: Market, symbol: &str, financials:
     out
 }
 
-pub async fn rates(state: &AppState) -> Value {
-    let today = Market::US.local_date(Utc::now());
-    if ![Market::KR, Market::US]
+fn public_feeds_enabled(state: &AppState) -> bool {
+    [Market::KR, Market::US]
         .iter()
         .any(|&m| is_live_provider(&provider_name(state, m)))
-    {
+}
+
+pub async fn economy(state: &AppState) -> Value {
+    let today = Market::US.local_date(Utc::now());
+    if !public_feeds_enabled(state) {
+        return mock(bls::example(today));
+    }
+    let feeds = &state.official_feeds;
+    feed(
+        "bls",
+        feeds
+            .economy
+            .get("monthly", || bls::load(feeds.remote.as_ref(), today))
+            .await,
+    )
+}
+
+pub async fn rates(state: &AppState) -> Value {
+    let today = Market::US.local_date(Utc::now());
+    if !public_feeds_enabled(state) {
         return mock(treasury::example(today));
     }
     let feeds = &state.official_feeds;

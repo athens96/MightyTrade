@@ -28,7 +28,7 @@ export function OfficialPanel<T>({ reading, title, children, link }: {
       <div className="official-heading">
         <h3>{title}</h3>
         {link && <a href={link} target="_blank" rel="noopener noreferrer">공식 사이트 ↗</a>}
-        <button type="button" disabled={loading} onClick={reload} title="저장된 최신 공시나 금리 자료를 다시 확인합니다.">
+        <button type="button" disabled={loading} onClick={reload} title="서버에서 제공하는 최신 공식 자료를 다시 확인합니다.">
           {loading ? '조회 중…' : error ? '재시도' : '새로고침'}
         </button>
       </div>

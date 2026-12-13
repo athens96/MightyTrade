@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Semaphore};
 
 pub(super) enum Request<'a> {
+    Bls,
     Treasury {
         month: String,
     },
@@ -34,11 +35,17 @@ pub(super) trait Transport: Send + Sync {
 struct Gate {
     next: Mutex<Instant>,
     active: Semaphore,
+    spacing: Duration,
 }
 
 impl Gate {
     fn new() -> Self {
+        Self::paced(Duration::from_millis(250))
+    }
+
+    fn paced(spacing: Duration) -> Self {
         Self {
+            spacing,
             next: Mutex::new(Instant::now()),
             active: Semaphore::new(3),
         }
@@ -63,7 +70,7 @@ impl Gate {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            *next = Instant::now() + Duration::from_millis(250);
+            *next = Instant::now() + self.spacing;
         }
         // Request URLs can contain the DART key. Never log or expose the reqwest error/body.
         let response = builder.send().await.map_err(|_| Failure::Unavailable)?;
@@ -76,7 +83,8 @@ impl Gate {
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(120)
                     .clamp(60, 3600);
-                *self.next.lock().await = Instant::now() + Duration::from_secs(seconds);
+                let mut next = self.next.lock().await;
+                *next = (*next).max(Instant::now() + Duration::from_secs(seconds));
                 return Err(Failure::RateLimited);
             }
             StatusCode::NOT_FOUND => return Err(Failure::NotFound),
@@ -96,6 +104,7 @@ pub(super) struct Live {
     sec: Gate,
     dart: Gate,
     treasury: Gate,
+    bls: Gate,
 }
 
 impl Live {
@@ -128,6 +137,8 @@ impl Live {
             sec: Gate::new(),
             dart: Gate::new(),
             treasury: Gate::new(),
+            // The anonymous BLS limit is 25 queries per day. Pace failures and cancellations too.
+            bls: Gate::paced(Duration::from_secs(75 * 60)),
         })
     }
 
@@ -164,6 +175,12 @@ impl Transport for Live {
             Request::DartIndex | Request::DartFilings { .. } | Request::DartAccounts { .. }
         );
         let (gate, req, max) = match request {
+            Request::Bls => (
+                &self.bls,
+                self.http.post("https://api.bls.gov/publicAPI/v1/timeseries/data/")
+                    .json(&serde_json::json!({ "seriesid": super::bls::IDS })),
+                MIB,
+            ),
             Request::Treasury { month } => (
                 &self.treasury,
                 self.http.get("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml")

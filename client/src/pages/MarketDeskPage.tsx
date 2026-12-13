@@ -12,6 +12,7 @@ import PriceAlerts from '../components/desk/PriceAlerts'
 import PositionPlanner from '../components/desk/PositionPlanner'
 import { FilingsPanel, FinancialsPanel } from '../components/research/OfficialPanels'
 import { FundamentalsPanel, MacroPanel, NewsPanel, useStockResearch } from '../components/research/ResearchPanels'
+import EconomyPanel from '../components/research/EconomyPanel'
 import TreasuryPanel from '../components/research/TreasuryPanel'
 import { useMarketData } from '../context/MarketDataContext'
 import { useMarketResource } from '../hooks/useMarketResource'
@@ -102,6 +103,7 @@ function MacroView() {
         {error && <p className="desk-warning" role="alert">{error}</p>}
         {data && <MacroPanel snapshot={data} />}
       </div>
+      <EconomyPanel />
       <TreasuryPanel />
     </div>
   )

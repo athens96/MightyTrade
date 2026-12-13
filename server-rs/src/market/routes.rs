@@ -33,6 +33,7 @@ pub fn router() -> Router<AppState> {
         .route("/filings", get(filings))
         .route("/financials", get(financials))
         .route("/treasury", get(treasury))
+        .route("/economy", get(economy))
         .route("/cache/stats", get(cache_stats))
 }
 
@@ -254,6 +255,13 @@ async fn treasury(
     AuthUser(_): AuthUser,
 ) -> impl IntoResponse {
     no_store(super::official::rates(&state).await)
+}
+
+async fn economy(
+    State(state): State<AppState>,
+    AuthUser(_): AuthUser,
+) -> impl IntoResponse {
+    no_store(super::official::economy(&state).await)
 }
 
 async fn cache_stats(

@@ -65,3 +65,32 @@
   .official-panel button { min-height: 36px; }
   .filing-filters input[type="search"] { font-size: 16px; }
 }
+.economy-panel { min-width: 0; }
+.economic-indicators { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 8px; }
+.market-desk .economic-indicators button { text-align: left; padding: 10px 12px; display: flex; flex-direction: column; gap: 3px; }
+.economic-indicators b { font-size: 19px; letter-spacing: -.025em; line-height: 1.5; }
+.economy-caption, .economy-links, .economy-dates { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 12px; }
+.economy-caption { margin-top: 18px; padding: 12px 0 4px; border-top: 1px solid #273443; }
+.economy-caption span { font-weight: 650; color: #6ae3d1; }
+.economy-caption a { margin-left: auto; font-size: 12px; }
+.economy-chart { display: grid; grid-template-columns: max-content minmax(0,1fr); gap: 1px 9px; margin-top: 7px; }
+.economy-scale { display: grid; align-items: start; position: relative; min-width: 62px; width: max-content; }
+.economy-scale small { grid-area: 1/1; position: relative; transform: translateY(-50%); text-align: right; font-size: 11px; }
+.economy-chart svg { width: 100%; display: block; }
+.market-desk .economy-chart input[type=range] { grid-column: 2; margin: 1px 3.8%; padding: 0; min-height: 20px; width: 92.4%; accent-color: #4ccfbc; cursor: pointer; }
+.economy-dates { grid-column: 2; justify-content: space-between; }
+.economy-links { font-size: 12px; padding: 8px 5px 0; }
+.economy-links small { margin-right: auto; }
+.economy-links a { color: #99c7fb; text-decoration: none; }
+.economy-links a:hover { text-decoration: underline; }
+@container (max-width: 655px) {
+  .economic-indicators { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .market-desk .economic-indicators button { padding: 8px; gap: 2px; }
+  .economic-indicators b { font-size: 16px; }
+  .economy-caption a { margin-left: 0; }
+}
+@container (max-width: 440px) {
+  .economy-scale { min-width: 33px; }
+  .economy-scale small { font-size: 10px; }
+  .economy-dates small:nth-child(2) { display: none; }
+}

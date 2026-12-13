@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { filterFilings, financialMetrics, formatBp, yearChange } from '../lib/official'
-import { officialUrl, parseCurve, parseFilings, parseFinancials, type Annual } from './official'
+import { officialUrl, parseEconomy, parseCurve, parseFilings, parseFinancials, type Annual } from './official'
 import type { Market } from './types'
 
 const company: { market: Market; symbol: string } = { market: 'US', symbol: 'AAPL' }
@@ -75,5 +75,28 @@ describe('official disclosures and statements', () => {
     expect(formatBp(curve.spread_10y_2y_bp)).toBe('-12bp')
     expect(formatBp(null)).toBe('—')
     expect(() => parseCurve({ ...base, source: 'treasury', data: { ...curve, points: [] } })).toThrow()
+  })
+})
+describe('미국 물가·고용', () => {
+  const months = Array.from({length: 13}, (_, i) => ({
+    month: new Date(Date.UTC(2025, 11 + i, 1)).toISOString().slice(0, 7), raw: 154423, value: i === 2 ? null : i * -1000,
+    preliminary: i >= 11, noted: false,
+  }))
+  const read = (series: unknown[]) => parseEconomy({ ...base, source: 'bls', data: { series } })
+  it('증감이 음수여도 그대로 표시하고 자료 공백과 잠정치를 보존한다', () => {
+    const jobs = { id: 'CES0000000001', months }
+    expect(read([jobs]).data?.series[0]).toEqual(jobs)
+    expect(read([jobs]).data?.series[0].months[2].value).toBeNull()
+    expect(() => read([jobs, jobs])).toThrow()
+    expect(() => read([{ ...jobs, id: 'UNKNOWN' }])).toThrow()
+  })
+  it('중복 월이나 순서가 바뀐 월, 유효하지 않은 날짜와 단위를 거절한다', () => {
+    const replace = (change: object) => read([{ id: 'CES0000000001', months: [...months.slice(0, -1), { ...months[12], ...change }] }])
+    expect(() => replace({ month: '2026-11' })).toThrow()
+    expect(() => replace({ month: '2027-01' })).toThrow()
+    expect(() => replace({ month: '2026-13' })).toThrow()
+    expect(() => replace({ value: NaN })).toThrow()
+    expect(() => replace({ preliminary: 1 })).toThrow()
+    expect(() => read([{ id: 'LNS14000000', months }])).toThrow()
   })
 })

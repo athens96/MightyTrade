@@ -83,6 +83,9 @@ impl Transport for ExampleRemote {
                     ]})
                 }
             }
+            Request::Bls => json!({"status":"REQUEST_SUCCEEDED","Results":{"series":[
+                {"seriesID":"LNS14000000","data":[{"year":"2025","period":"M12","value":"4.1"}]}
+            ]}}),
             Request::SecIndex => json!({"0":{"cik_str":123,"ticker":"BRK-B"}}),
             Request::SecSubmissions(cik) => {
                 assert_eq!(cik, 123);

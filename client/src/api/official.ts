@@ -1,7 +1,7 @@
 import { api } from './client'
 import type { Market } from './types'
 
-type FeedSource = 'sec' | 'dart' | 'treasury'
+type FeedSource = 'sec' | 'dart' | 'treasury' | 'bls'
 export type FeedError = 'not_configured' | 'not_found' | 'busy' | 'unavailable' | 'rate_limited'
 export type Feed<T> =
   | { status: FeedError; source: FeedSource; received_at: null; data: null }
@@ -184,6 +184,41 @@ export function parseCurve(value: unknown) {
   })
 }
 
+export const economicIds = ['CUUR0000SA0', 'CUUR0000SA0L1E', 'LNS14000000', 'CES0000000001'] as const
+export type EconomicId = typeof economicIds[number]
+export interface EconomicMonth { month: string; raw: number | null; value: number | null; preliminary: boolean; noted: boolean }
+export interface EconomicSeries { id: EconomicId; months: EconomicMonth[] }
+
+export function parseEconomy(value: unknown) {
+  return feed(record(value), 'bls', data => {
+    const { series } = record(data)
+    if (!Array.isArray(series) || !series.length || series.length > economicIds.length) invalid()
+    const seen = new Set<EconomicId>()
+    return { series: series.map((item: unknown): EconomicSeries => {
+      const row = record(item)
+      const id = economicIds.find(code => code === row.id)
+      if (!id || seen.has(id) || !Array.isArray(row.months) || row.months.length !== 13) invalid()
+      seen.add(id)
+      let previous: number | undefined
+      const months = row.months.map((v: unknown): EconomicMonth => {
+        const p = record(v)
+        const month = str(p.month)
+        const date = new Date(day(month + '-01'))
+        const key = date.getUTCFullYear() * 12 + date.getUTCMonth()
+        if (previous !== undefined && key !== previous + 1) invalid()
+        previous = key
+        const raw = numberOrNull(p.raw)
+        const n = numberOrNull(p.value)
+        if (raw === null && n !== null) invalid()
+        if (id === 'LNS14000000' && (raw !== n || n !== null && (n < 0 || n > 100))) invalid()
+        if (id === 'CES0000000001' && n !== null && !Number.isSafeInteger(n)) invalid()
+        return { month, raw, value: n, preliminary: bool(p.preliminary), noted: bool(p.noted) }
+      })
+      return { id, months }
+    }) }
+  })
+}
+
 function companyRequest(path: 'filings' | 'financials', { market, symbol }: Company, signal: AbortSignal) {
   return api<unknown>(`/market/${path}?${new URLSearchParams({ market, symbol })}`, { signal, cache: 'no-store' })
 }
@@ -193,6 +228,8 @@ export const officialApi = {
     parseFilings(await companyRequest('filings', company, signal), company),
   financials: async (company: Company, signal: AbortSignal) =>
     parseFinancials(await companyRequest('financials', company, signal), company),
+  economy: async (signal: AbortSignal) =>
+    parseEconomy(await api<unknown>('/market/economy', { cache: 'no-store', signal })),
   treasury: async (signal: AbortSignal) =>
     parseCurve(await api<unknown>('/market/treasury', { cache: 'no-store', signal })),
 }
