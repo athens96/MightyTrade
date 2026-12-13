@@ -251,12 +251,13 @@ impl TossClient {
                 .unwrap_or("")
                 .to_string();
 
-            if status == 401 && TOKEN_ERRORS.contains(&code.as_str()) && attempt == 0 {
+            // Only reads may be replayed by this client. An order must be reconciled first.
+            if http_method == Method::GET && status == 401 && TOKEN_ERRORS.contains(&code.as_str()) && attempt == 0 {
                 token = self.get_token(true, Some(&token)).await?;
                 continue;
             }
-            if status == 429 && attempt < 2 {
-                let wait = retry_after.unwrap_or(1.0).min(MAX_RETRY_AFTER_SECS);
+            if http_method == Method::GET && status == 429 && attempt < 2 {
+                let wait = retry_after.filter(|n| n.is_finite() && *n > 0.0).unwrap_or(1.0).min(MAX_RETRY_AFTER_SECS);
                 tokio::time::sleep(Duration::from_secs_f64(wait)).await;
                 continue;
             }

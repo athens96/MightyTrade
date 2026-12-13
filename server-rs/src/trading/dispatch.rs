@@ -158,6 +158,24 @@ fn confirmed(kind: Kind, result: &Value, cid: &str) -> bool {
     has_id && same_id
 }
 
+/// The broker adapter can only route six numeric digits to the KR order API.
+/// Mixed domestic codes are supported for data, never inferred as US orders.
+pub(crate) fn check_kiwoom_route(market: Market, symbol: &str, tif: &str) -> ApiResult<()> {
+    if (market == Market::KR) != crate::integrations::kiwoom::is_kr_symbol(symbol) {
+        return Err(ApiError::bad_request(
+            "unsupported_order_symbol",
+            "키움 국내 주문은 숫자 6자리 종목만 지원합니다. 이 종목은 시세만 조회할 수 있습니다.",
+        ));
+    }
+    if !matches!((market, tif), (_, "DAY") | (Market::US, "CLS")) {
+        return Err(ApiError::bad_request(
+            "invalid_time_in_force",
+            "키움에서 이 주문 시간 조건을 지원하지 않습니다.",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn send(
     state: &AppState,
     uid: &str,
@@ -175,6 +193,19 @@ pub async fn send(
         .filter(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()))
         .ok_or_else(invalid)?;
     let (client, seq) = account_client(state, uid)?;
+    if client.is_kiwoom() {
+        if kind != Kind::Order {
+            return Err(ApiError::not_implemented(
+                "kiwoom_oco_unsupported",
+                "키움 연동에서는 예약 주문을 지원하지 않습니다.",
+            ));
+        }
+        check_kiwoom_route(
+            market,
+            payload["symbol"].as_str().unwrap_or(""),
+            payload["timeInForce"].as_str().unwrap_or("DAY"),
+        )?;
+    }
     if expected_account.is_some_and(|stamp| stamp != account_stamp(state, uid)) {
         return Err(changed_account());
     }

@@ -5,7 +5,10 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-use super::dispatch::{self, Kind};
+use super::{
+    amend,
+    dispatch::{self, Kind},
+};
 use crate::account::toss_account::{account_client, HIGH_VALUE_KRW};
 use crate::auth::otp;
 use crate::errors::{ApiError, ApiResult};
@@ -235,6 +238,9 @@ pub async fn build_order(state: &AppState, uid: &str, body: &Value) -> ApiResult
     };
 
     let (client, seq) = account_client(state, uid)?;
+    if client.is_kiwoom() {
+        dispatch::check_kiwoom_route(market, &symbol, &tif)?;
+    }
     let current = reference_price(&client, market, &symbol).await?;
     let est_price = price.unwrap_or(current);
     let value = (qty as f64) * est_price;
@@ -396,8 +402,10 @@ pub async fn list_orders(
     uid: &str,
     status: &str,
     symbol: Option<&str>,
-) -> ApiResult<Vec<Value>> {
+) -> ApiResult<Value> {
+    let account = dispatch::account_stamp(state, uid);
     let (client, seq) = account_client(state, uid)?;
+    let mut warnings = Vec::<String>::new();
     let mut params = HashMap::new();
     params.insert("status".to_string(), status.to_string());
     params.insert("limit".to_string(), "100".to_string());
@@ -413,7 +421,7 @@ pub async fn list_orders(
 
     let mut out = Vec::new();
     let mut cursor: Option<String> = None;
-    for _ in 0..5 {
+    for page in 0..5 {
         if let Some(ref c) = cursor {
             params.insert("cursor".to_string(), c.clone());
         }
@@ -421,23 +429,45 @@ pub async fn list_orders(
             .request("GET", "/api/v1/orders", Some(&params), None, Some(seq))
             .await?
             .unwrap_or_else(|| json!({}));
-        let norm = normalize(
-            r.get("orders").cloned().unwrap_or_else(|| json!([])),
-            "orders",
-        );
-        if let Some(arr) = norm.as_array() {
-            out.extend(arr.iter().cloned());
+        let rows = r["orders"].as_array().ok_or_else(|| {
+            ApiError::bad_gateway(
+                "invalid_order_list",
+                "증권사 주문 목록을 확인할 수 없습니다. 잠시 뒤 다시 조회하세요.",
+            )
+        })?;
+        if let Some(notes) = r["warnings"].as_array().filter(|_| client.is_kiwoom()) {
+            warnings.extend(notes.iter().filter_map(|v| v.as_str().map(str::to_owned)));
+        }
+        for row in rows {
+            let mut row = normalize(row.clone(), "orders");
+            if status == "OPEN"
+                && row["orderId"]
+                    .as_str()
+                    .is_some_and(|id| ORDER_ID_RE.is_match(id))
+            {
+                row["edit_token"] = json!(amend::token(state, &account, &row));
+            }
+            out.push(row);
         }
         cursor = r
             .get("nextCursor")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
         let has_next = r.get("hasNext").and_then(|v| v.as_bool()).unwrap_or(false);
-        if status == "OPEN" || !has_next || cursor.is_none() {
+        if !has_next {
+            break;
+        }
+        if cursor.is_none() || page == 4 {
+            warnings.push(
+                "표시한 주문 외에 추가 내역이 있습니다. 증권사 내역을 함께 확인하세요.".into(),
+            );
             break;
         }
     }
-    Ok(out)
+    if account != dispatch::account_stamp(state, uid) {
+        return Err(dispatch::changed_account());
+    }
+    Ok(json!({"items":out, "warnings":warnings}))
 }
 
 fn check_order_id(order_id: &str) -> ApiResult<()> {
@@ -465,10 +495,15 @@ pub async fn get_order(state: &AppState, uid: &str, order_id: &str) -> ApiResult
     ))
 }
 
-pub async fn cancel(state: &AppState, uid: &str, order_id: &str) -> ApiResult<Value> {
+pub async fn cancel(state: &AppState, uid: &str, order_id: &str, body: &Value) -> ApiResult<Value> {
     check_order_id(order_id)?;
+    let account = dispatch::account_stamp(state, uid);
     let (client, seq) = account_client(state, uid)?;
-    Ok(normalize(
+    amend::verify(state, &account, order_id, body, None)?;
+    if dispatch::account_stamp(state, uid) != account {
+        return Err(dispatch::changed_account());
+    }
+    amend::receipt(
         client
             .request(
                 "POST",
@@ -477,10 +512,8 @@ pub async fn cancel(state: &AppState, uid: &str, order_id: &str) -> ApiResult<Va
                 Some(&json!({})),
                 Some(seq),
             )
-            .await?
-            .unwrap_or_else(|| json!({})),
-        "",
-    ))
+            .await?,
+    )
 }
 
 pub async fn modify(state: &AppState, uid: &str, order_id: &str, body: &Value) -> ApiResult<Value> {
@@ -503,9 +536,11 @@ pub async fn modify(state: &AppState, uid: &str, order_id: &str, body: &Value) -
         .as_str()
         .filter(|s| market.validate_symbol(s))
         .ok_or_else(invalid)?;
-    if current["orderId"] != order_id {
+    if current["orderId"] != order_id || !matches!(current["side"].as_str(), Some("BUY" | "SELL")) {
         return Err(invalid());
     }
+    amend::verify(state, &account, order_id, body, Some(&current))?;
+    let remaining = amend::remaining(&current)?;
     let order_type = body
         .get("order_type")
         .and_then(|v| v.as_str())
@@ -526,19 +561,27 @@ pub async fn modify(state: &AppState, uid: &str, order_id: &str, body: &Value) -
             .unwrap()
             .insert("price".to_string(), json!(fmt_price(m, px)));
     }
-    let qty = if m == "KR" {
-        let qv = body.get("quantity").or_else(|| current.get("quantity"));
-        let q = valid_quantity(parse_pos_num(qv, "수량")?)?;
-        payload
-            .as_object_mut()
-            .unwrap()
-            .insert("quantity".to_string(), json!(q.to_string()));
-        q as f64
-    } else {
-        valid_quantity(parse_pos_num(current.get("quantity"), "원주문 수량")?)? as f64
-    };
-
+    let mut qty = remaining;
+    if let Some(raw) = body.get("quantity") {
+        let requested = valid_quantity(parse_pos_num(Some(raw), "수량")?)?;
+        if requested > remaining || (market == Market::US && requested != remaining) {
+            return Err(ApiError::bad_request(
+                "invalid_amend_quantity",
+                "남은 수량을 초과하거나 변경할 수 없는 수량입니다.",
+            ));
+        }
+        qty = requested;
+    }
+    if market == Market::KR {
+        payload["quantity"] = json!(qty.to_string());
+    }
     let (client, seq) = account_client(state, uid)?;
+    if client.is_kiwoom() && order_type != "LIMIT" {
+        return Err(ApiError::bad_request(
+            "invalid_order_type",
+            "키움 주문은 지정가로만 정정할 수 있습니다.",
+        ));
+    }
     if market == Market::KR {
         if let Some(px) = price {
             let mut pl = HashMap::new();
@@ -569,7 +612,14 @@ pub async fn modify(state: &AppState, uid: &str, order_id: &str, body: &Value) -
         Some(px) => px,
         None => reference_price(&client, market, symbol).await?,
     };
-    check_order_value(state, market, qty * est_price)?;
+    let estimated = qty as f64 * est_price;
+    check_order_value(state, market, estimated)?;
+    if market == Market::KR && estimated >= HIGH_VALUE_KRW && body["confirm_high_value"] != true {
+        return Err(ApiError::bad_request(
+            "confirm_high_value_required",
+            "1억 원 이상 주문의 정정 금액을 확인하세요.",
+        ));
+    }
     if dispatch::account_stamp(state, uid) != account {
         return Err(dispatch::changed_account());
     }
@@ -577,7 +627,7 @@ pub async fn modify(state: &AppState, uid: &str, order_id: &str, body: &Value) -
         users::get_user(state, uid).ok_or_else(|| ApiError::code_only(403, "trading_locked"))?;
     require_unlocked(state, &user)?;
 
-    Ok(normalize(
+    amend::receipt(
         client
             .request(
                 "POST",
@@ -586,8 +636,6 @@ pub async fn modify(state: &AppState, uid: &str, order_id: &str, body: &Value) -
                 Some(&payload),
                 Some(seq),
             )
-            .await?
-            .unwrap_or_else(|| json!({})),
-        "",
-    ))
+            .await?,
+    )
 }

@@ -359,6 +359,53 @@ fn first_arr<'a>(obj: &'a Value, keys: &[&str]) -> &'a [Value] {
     &[]
 }
 
+fn order_page(
+    page: ApiResult<(Value, String, String)>,
+    keys: &[&str],
+    market: &str,
+    warnings: &mut Vec<String>,
+) -> Option<Value> {
+    match page {
+        Ok((data, more, _)) if keys.iter().any(|key| data[*key].is_array()) => {
+            if more == "Y" {
+                warnings.push(format!("키움 {market} 주문은 첫 페이지까지 표시됩니다. 나머지는 증권사에서 확인하세요."));
+            }
+            Some(data)
+        }
+        _ => {
+            warnings.push(format!("키움 {market} 주문을 불러오지 못했습니다. 증권사에서 해당 시장의 주문을 확인하세요."));
+            None
+        }
+    }
+}
+
+fn order_side(raw: &str) -> &'static str {
+    if raw.contains("매도") || raw.eq_ignore_ascii_case("SELL") {
+        "SELL"
+    } else if raw.contains("매수") || raw.eq_ignore_ascii_case("BUY") {
+        "BUY"
+    } else {
+        "UNKNOWN"
+    }
+}
+
+fn order_number(receipt: &Value) -> ApiResult<&str> {
+    first_str(receipt, &["ord_no", "order_no", "odno"]).ok_or_else(||
+        ApiError::conflict("order_unconfirmed", "키움 접수 번호를 확인할 수 없습니다. 다시 요청하기 전에 증권사 내역을 확인하세요."))
+}
+
+fn find_order(list: &Value, id: &str) -> ApiResult<Option<Value>> {
+    let mut matches = first_arr(list, &["orders"]).iter().filter(|row| row["orderId"] == id);
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err(ApiError::conflict("ambiguous_order", "같은 주문 번호가 여러 건입니다. 증권사에서 종목과 주문 번호를 확인하세요."));
+    }
+    if first.is_none() && list["warnings"].as_array().is_some_and(|rows| !rows.is_empty()) {
+        return Err(ApiError::bad_gateway("order_lookup_incomplete", "일부 주문을 확인하지 못했습니다. 증권사 주문 내역을 확인하세요."));
+    }
+    Ok(first.cloned())
+}
+
 fn parse_yyyymmdd_utc(raw: &str) -> Option<String> {
     let d: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
     if d.len() < 8 {
@@ -889,6 +936,8 @@ impl KiwoomClient {
         }
 
         let mut token = self.get_token(false, None).await?;
+        // Never replay an order, change or cancellation after an upstream error.
+        let read_only = !path.ends_with("/ordr");
         for attempt in 0..KIWOOM_MAX_ATTEMPTS {
             self.pace_request().await;
             let resp = self
@@ -927,7 +976,7 @@ impl KiwoomClient {
                 .map_err(|e| ApiError::bad_gateway("kiwoom_unreachable", e.to_string()))?;
             let parsed: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
 
-            if status == 401 && attempt == 0 {
+            if read_only && status == 401 && attempt == 0 {
                 token = self.get_token(true, Some(&token)).await?;
                 continue;
             }
@@ -949,7 +998,7 @@ impl KiwoomClient {
             if (status >= 400 || ret_code != 0) && is_kiwoom_rate_limit(status, ret_code, msg) {
                 let backoff = rate_limit_backoff(attempt, retry_after);
                 self.limiter.penalize(backoff);
-                if attempt + 1 < KIWOOM_MAX_ATTEMPTS {
+                if read_only && attempt + 1 < KIWOOM_MAX_ATTEMPTS {
                     continue;
                 }
                 return Err(ApiError::too_many_requests(
@@ -961,7 +1010,7 @@ impl KiwoomClient {
                 return Err(map_kiwoom_error(status, api_id, msg));
             }
             if ret_code != 0 {
-                if (ret_code == 8005 || msg.contains("토큰") || msg.to_lowercase().contains("token"))
+                if read_only && (ret_code == 8005 || msg.contains("토큰") || msg.to_lowercase().contains("token"))
                     && attempt == 0
                 {
                     token = self.get_token(true, Some(&token)).await?;
@@ -1296,9 +1345,6 @@ impl KiwoomClient {
         if path.starts_with("/api/v1/conditional-orders") {
             if method == "GET" {
                 return Ok(Some(json!({ "conditionalOrders": [], "hasNext": false })));
-            }
-            if method == "DELETE" {
-                return Ok(None);
             }
             return Err(ApiError::not_implemented(
                 "kiwoom_oco_unsupported",
@@ -2316,10 +2362,7 @@ impl KiwoomClient {
             (resp, "USD")
         };
 
-        let ord_no = first_str(&v, &["ord_no", "order_no", "odno"])
-            .filter(|id| !id.trim().is_empty())
-            .ok_or_else(|| ApiError::bad_gateway("kiwoom_order_unconfirmed", "주문 접수 번호가 없습니다."))?
-            .to_string();
+        let ord_no = order_number(&v)?;
         Ok(json!({
             "orderId": ord_no,
             "clientOrderId": cid,
@@ -2337,12 +2380,13 @@ impl KiwoomClient {
 
     async fn list_orders(&self, status: &str, sym_filter: Option<&str>) -> ApiResult<Value> {
         let mut orders = Vec::new();
+        let mut warnings = Vec::new();
         let want_kr = sym_filter.map(is_kr_symbol).unwrap_or(true);
         let want_us = sym_filter.map(|s| !is_kr_symbol(s)).unwrap_or(true);
 
         if want_kr {
             if status == "OPEN" {
-                if let Ok((v, _, _)) = self
+                if let Some(v) = order_page(self
                     .tr_post(
                         "/api/dostk/acnt",
                         "ka10075",
@@ -2350,7 +2394,7 @@ impl KiwoomClient {
                         "N",
                         "",
                     )
-                    .await
+                    .await, &["oso", "output", "list"], "국내", &mut warnings)
                 {
                     for r in first_arr(&v, &["oso", "output", "list"]) {
                         let sym = first_str(r, &["stk_cd"]).map(strip_kr_prefix).unwrap_or_default();
@@ -2361,15 +2405,16 @@ impl KiwoomClient {
                         }
                         let ord_no = first_str(r, &["ord_no"]).unwrap_or("").to_string();
                         let qty = parse_kiwoom_abs(r.get("ord_qty")).unwrap_or(0.0);
-                        let rem = parse_kiwoom_abs(r.get("oso_qty").or_else(|| r.get("un_cntr_qty"))).unwrap_or(qty);
-                        let filled = (qty - rem).max(0.0);
+                        let Some(rem) = parse_kiwoom_abs(r.get("oso_qty").or_else(|| r.get("un_cntr_qty")))
+                            .filter(|n| *n > 0.0 && *n <= qty && n.fract() == 0.0 && qty.fract() == 0.0) else {
+                            warnings.push("남은 수량을 확인할 수 없는 국내 주문은 제외했습니다.".into());
+                            continue;
+                        };
+                        let filled = qty - rem;
                         let px = parse_kiwoom_abs(r.get("ord_pric").or_else(|| r.get("ord_uv")));
                         let io_tp = first_str(r, &["io_tp_nm", "sll_buy_tp_nm", "trde_tp"]).unwrap_or("");
-                        let side = if io_tp.contains("매도") || io_tp.eq_ignore_ascii_case("SELL") {
-                            "SELL"
-                        } else {
-                            "BUY"
-                        };
+                        let side = order_side(io_tp);
+                        let fill_px = parse_kiwoom_abs(r.get("cntr_pric")).filter(|n| *n > 0.0);
                         let ord_tm = first_str(r, &["tm", "ord_tm"]).unwrap_or("");
                         orders.push(json!({
                             "orderId": ord_no,
@@ -2380,10 +2425,10 @@ impl KiwoomClient {
                             "quantity": qty,
                             "filledQuantity": filled,
                             "price": px,
-                            "averageFilledPrice": px,
+                            "averageFilledPrice": fill_px,
                             "execution": {
                                 "filledQuantity": filled,
-                                "averageFilledPrice": px,
+                                "averageFilledPrice": fill_px,
                             },
                             "status": if filled > 0.0 { "PARTIAL" } else { "PENDING" },
                             "currency": "KRW",
@@ -2392,7 +2437,7 @@ impl KiwoomClient {
                         }));
                     }
                 }
-            } else if let Ok((v, _, _)) = self
+            } else if let Some(v) = order_page(self
                 .tr_post(
                     "/api/dostk/acnt",
                     "ka10076",
@@ -2400,7 +2445,7 @@ impl KiwoomClient {
                     "N",
                     "",
                 )
-                .await
+                .await, &["cntr", "output", "list"], "국내", &mut warnings)
             {
                 for r in first_arr(&v, &["cntr", "output", "list"]) {
                     let sym = first_str(r, &["stk_cd"]).map(strip_kr_prefix).unwrap_or_default();
@@ -2411,16 +2456,14 @@ impl KiwoomClient {
                     }
                     let ord_no = first_str(r, &["ord_no"]).unwrap_or("").to_string();
                     let qty = parse_kiwoom_abs(r.get("ord_qty")).unwrap_or(0.0);
-                    let filled = parse_kiwoom_abs(r.get("cntr_qty")).unwrap_or(qty);
-                    let fill_px = parse_kiwoom_abs(r.get("cntr_pric"))
-                        .filter(|x| *x > 0.0)
-                        .or_else(|| parse_kiwoom_abs(r.get("ord_pric")).filter(|x| *x > 0.0));
-                    let io_tp = first_str(r, &["io_tp_nm", "sll_buy_tp_nm"]).unwrap_or("");
-                    let side = if io_tp.contains("매도") || io_tp.eq_ignore_ascii_case("SELL") {
-                        "SELL"
-                    } else {
-                        "BUY"
+                    let Some(filled) = parse_kiwoom_abs(r.get("cntr_qty")).filter(|q| *q > 0.0 && *q <= qty) else {
+                        warnings.push("체결 수량을 확인할 수 없는 국내 주문은 제외했습니다.".into());
+                        continue;
                     };
+                    let fill_px = parse_kiwoom_abs(r.get("cntr_pric")).filter(|x| *x > 0.0);
+                    let price = parse_kiwoom_abs(r.get("ord_pric")).filter(|x| *x > 0.0);
+                    let io_tp = first_str(r, &["io_tp_nm", "sll_buy_tp_nm"]).unwrap_or("");
+                    let side = order_side(io_tp);
                     let ord_tm = first_str(r, &["ord_tm", "tm"]).unwrap_or("");
                     orders.push(json!({
                         "orderId": ord_no,
@@ -2430,7 +2473,7 @@ impl KiwoomClient {
                         "orderType": "LIMIT",
                         "quantity": qty,
                         "filledQuantity": filled,
-                        "price": fill_px,
+                        "price": price,
                         "averageFilledPrice": fill_px,
                         "execution": {
                             "filledQuantity": filled,
@@ -2447,7 +2490,7 @@ impl KiwoomClient {
 
         // Official Kiwoom US today's orders (`ust21510` — note Kiwoom's response key typo `result_lsit`)
         if want_us {
-            if let Ok((usv, _, _)) = self
+            if let Some(usv) = order_page(self
                 .tr_post(
                     "/api/us/acnt",
                     "ust21510",
@@ -2455,7 +2498,7 @@ impl KiwoomClient {
                     "N",
                     "",
                 )
-                .await
+                .await, &["result_lsit", "result_list", "output"], "미국", &mut warnings)
             {
                 for r in first_arr(&usv, &["result_lsit", "result_list", "output"]) {
                     let sym = first_str(r, &["stk_cd"]).unwrap_or("").to_uppercase();
@@ -2469,18 +2512,34 @@ impl KiwoomClient {
                     }
                     let ord_no = first_str(r, &["ord_no"]).unwrap_or("").to_string();
                     let qty = parse_kiwoom_abs(r.get("ord_qty")).unwrap_or(0.0);
-                    let filled = parse_kiwoom_abs(r.get("cntr_qty")).unwrap_or(0.0);
-                    let rem = parse_kiwoom_abs(r.get("ord_remnq")).unwrap_or((qty - filled).max(0.0));
+                    let reported_fill = parse_kiwoom_abs(r.get("cntr_qty"));
+                    let reported_left = parse_kiwoom_abs(r.get("ord_remnq"));
+                    let Some(filled) = reported_fill.or_else(|| reported_left.map(|left| qty - left)) else {
+                        warnings.push("체결 수량을 확인할 수 없는 미국 주문은 제외했습니다.".into());
+                        continue;
+                    };
+                    let rem = reported_left.unwrap_or(qty - filled);
                     let stat = first_str(r, &["ord_stat", "ord_stat_nm"]).unwrap_or("");
-                    let is_open = rem > 0.0 && !stat.contains("취소") && !stat.contains("체결완료");
+                    let is_open = rem > 0.0 && !stat.contains("취소") && !stat.contains("체결완료") && !stat.contains("거부") && !stat.contains("거절");
+                    if !qty.is_finite() || qty <= 0.0 || rem < 0.0 || filled < 0.0 || filled > qty
+                        || (is_open && rem + filled != qty) {
+                        warnings.push("남은 수량을 확인할 수 없는 미국 주문은 제외했습니다.".into());
+                        continue;
+                    }
                     if (status == "OPEN" && !is_open) || (status != "OPEN" && is_open) {
                         continue;
                     }
                     let px = parse_kiwoom_abs(r.get("ord_uv"));
-                    let fill_px = parse_kiwoom_abs(r.get("cntr_uv")).filter(|x| *x > 0.0).or(px);
+                    let fill_px = parse_kiwoom_abs(r.get("cntr_uv")).filter(|x| *x > 0.0);
                     let slby = first_str(r, &["slby_tp_nm", "slby_tp"]).unwrap_or("");
-                    let side = if slby.contains("매도") || slby == "1" { "SELL" } else { "BUY" };
-                    let o_stat = if stat.contains("취소") {
+                    let side = match slby {
+                        "1" => "SELL",
+                        "2" => "BUY",
+                        _ => order_side(slby),
+                    };
+                    let o_stat = if stat.contains("거절") || stat.contains("거부") {
+                        "REJECTED"
+                    } else if stat.contains("취소") {
                         "CANCELED"
                     } else if !is_open && filled > 0.0 {
                         "FILLED"
@@ -2513,38 +2572,39 @@ impl KiwoomClient {
             }
         }
 
-        Ok(json!({ "orders": orders, "hasNext": false }))
+        warnings.sort();
+        warnings.dedup();
+        Ok(json!({ "orders": orders, "hasNext": false, "warnings": warnings }))
     }
 
     async fn get_order(&self, order_id: &str) -> ApiResult<Value> {
-        if let Ok(closed) = self.list_orders("CLOSED", None).await {
-            if let Some(found) = closed
-                .get("orders")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.iter().find(|o| o.get("orderId").and_then(|x| x.as_str()) == Some(order_id)))
-            {
-                return Ok(found.clone());
-            }
+        // Partial fills can also appear in the executions feed. The open balance takes precedence.
+        if let Some(row) = find_order(&self.list_orders("OPEN", None).await?, order_id)? {
+            return Ok(row);
         }
-        if let Ok(open) = self.list_orders("OPEN", None).await {
-            if let Some(found) = open
-                .get("orders")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.iter().find(|o| o.get("orderId").and_then(|x| x.as_str()) == Some(order_id)))
-            {
-                return Ok(found.clone());
-            }
+        find_order(&self.list_orders("CLOSED", None).await?, order_id)?
+            .ok_or_else(|| ApiError::not_found("order_not_found", "주문 번호를 확인할 수 없습니다."))
+    }
+
+    async fn open_order(&self, order_id: &str) -> ApiResult<Value> {
+        let order = find_order(&self.list_orders("OPEN", None).await?, order_id)?
+            .ok_or_else(|| ApiError::conflict("order_not_open", "해당 미체결 주문을 찾지 못했습니다. 증권사에서 주문 상태를 확인하세요."))?;
+        let symbol = order["symbol"].as_str().unwrap_or("");
+        let market = match order["currency"].as_str() {
+            Some("KRW") => crate::market::models::Market::KR,
+            Some("USD") => crate::market::models::Market::US,
+            _ => return Err(ApiError::code_only(409, "invalid_order_currency")),
+        };
+        if !market.validate_symbol(symbol) {
+            return Err(ApiError::conflict("invalid_order_symbol", "미체결 주문의 종목을 확인할 수 없습니다."));
         }
-        Err(ApiError::not_found("order_not_found", order_id))
+        Ok(order)
     }
 
     async fn cancel_order(&self, order_id: &str) -> ApiResult<Value> {
-        let cur = self.get_order(order_id).await.ok();
-        let sym = cur
-            .as_ref()
-            .and_then(|o| o.get("symbol").and_then(|v| v.as_str()))
-            .unwrap_or("");
-        if sym.is_empty() || is_kr_symbol(sym) {
+        let cur = self.open_order(order_id).await?;
+        let sym = cur["symbol"].as_str().unwrap_or("");
+        if cur["currency"] == "KRW" {
             let (v, _, _) = self
                 .tr_post(
                     "/api/dostk/ordr",
@@ -2560,7 +2620,7 @@ impl KiwoomClient {
                 )
                 .await?;
             Ok(json!({
-                "orderId": first_str(&v, &["ord_no"]).unwrap_or(order_id),
+                "orderId": order_number(&v)?,
                 "status": "CANCELED",
             }))
         } else {
@@ -2579,23 +2639,22 @@ impl KiwoomClient {
                 )
                 .await?;
             Ok(json!({
-                "orderId": first_str(&v, &["ord_no"]).unwrap_or(order_id),
+                "orderId": order_number(&v)?,
                 "status": "CANCELED",
             }))
         }
     }
 
     async fn modify_order(&self, order_id: &str, payload: &Value) -> ApiResult<Value> {
-        let cur = self.get_order(order_id).await?;
-        let sym = cur.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
-        let qty = payload
-            .get("quantity")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| cur.get("quantity").and_then(|v| v.as_f64()).unwrap_or(0.0).round().to_string());
-        let uv = payload.get("price").and_then(|v| v.as_str()).unwrap_or("0");
-
-        if is_kr_symbol(sym) {
+        let cur = self.open_order(order_id).await?;
+        let sym = cur["symbol"].as_str().unwrap_or("");
+        let uv = payload["price"].as_str().filter(|s| s.parse::<f64>().is_ok_and(|x| x.is_finite() && x > 0.0))
+            .ok_or_else(|| ApiError::bad_request("invalid_order_price", "정정 가격을 확인하세요."))?;
+        if cur["currency"] == "KRW" {
+            // A fill may have arrived while checking the daily price limits.
+            let left = crate::trading::amend::remaining(&cur)?;
+            let qty = payload["quantity"].as_str().filter(|s| s.parse::<i64>().is_ok_and(|n| n > 0 && n <= left))
+                .ok_or_else(|| ApiError::conflict("order_balance_changed", "미체결 수량이 달라졌습니다. 다시 확인하세요."))?;
             let (v, _, _) = self
                 .tr_post(
                     "/api/dostk/ordr",
@@ -2613,7 +2672,7 @@ impl KiwoomClient {
                 )
                 .await?;
             Ok(json!({
-                "orderId": first_str(&v, &["ord_no"]).unwrap_or(order_id),
+                "orderId": order_number(&v)?,
                 "status": "PENDING",
             }))
         } else {
@@ -2634,7 +2693,7 @@ impl KiwoomClient {
                 )
                 .await?;
             Ok(json!({
-                "orderId": first_str(&v, &["ord_no"]).unwrap_or(order_id),
+                "orderId": order_number(&v)?,
                 "status": "PENDING",
             }))
         }
@@ -3058,9 +3117,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tr_post_retries_kiwoom_return_code_5_and_succeeds() {
+    async fn tr_post_retries_kiwoom_return_code_5_only_for_reads() {
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_clone = hits.clone();
+        let orders = Arc::new(AtomicUsize::new(0));
+        let attempts = orders.clone();
         let app = Router::new()
             .route(
                 "/oauth2/token",
@@ -3070,6 +3131,13 @@ mod tests {
                         "token": "tok_live_test",
                         "expires_dt": "20991231235959",
                     }))
+                }),
+            )
+            .route(
+                "/api/dostk/ordr",
+                post(move || {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    async { Json(json!({"return_code":5, "return_msg":"호출 횟수 초과"})) }
                 }),
             )
             .route(
@@ -3108,7 +3176,25 @@ mod tests {
             .expect("should succeed after return_code=5 retry");
         assert_eq!(val["cur_prc"], json!("+72000"));
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let err = client.tr_post("/api/dostk/ordr", "kt10002", &json!({}), "N", "").await.unwrap_err();
+        assert_eq!(err.status, 429);
+        assert_eq!(orders.load(Ordering::SeqCst), 1);
         server.abort();
+    }
+
+    #[test]
+    fn partial_order_pages_never_report_an_empty_account_or_choose_a_duplicate_id() {
+        let mut warnings = Vec::new();
+        let malformed = (json!({"return_code":0}), "N".into(), String::new());
+        assert!(order_page(Ok(malformed), &["oso"], "국내", &mut warnings).is_none());
+        assert_eq!(warnings.len(), 1);
+        let empty = (json!({"oso":[]}), "N".into(), String::new());
+        assert!(order_page(Ok(empty), &["oso"], "국내", &mut warnings).is_some());
+        assert_eq!(warnings.len(), 1);
+        let partial = json!({"orders":[], "warnings":warnings});
+        assert_eq!(find_order(&partial, "one").unwrap_err().code, "order_lookup_incomplete");
+        let both = json!({"orders":[{"orderId":"one","currency":"KRW"},{"orderId":"one","currency":"USD"}]});
+        assert_eq!(find_order(&both, "one").unwrap_err().code, "ambiguous_order");
     }
 
     struct RateLimitedOverride {

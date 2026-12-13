@@ -341,7 +341,7 @@ async fn mismatched_or_invalid_prices_cannot_be_order_references() {
 #[tokio::test]
 async fn an_unpriced_market_modification_cannot_skip_the_value_limit() {
     let (_tmp, mut state, _) = fixture(5, Reply::Accepted, "sqlite");
-    let current = json!({"orderId":"base","side":"BUY","currency":"USD","orderType":"LIMIT","symbol":"SPY","price":1,"quantity":10});
+    let current = json!({"orderId":"base","status":"PENDING","side":"BUY","currency":"USD","orderType":"LIMIT","symbol":"SPY","price":1,"quantity":10});
     let broker = Arc::new(IncompleteQuote {
         quotes: json!([]),
         current,
@@ -351,4 +351,57 @@ async fn an_unpriced_market_modification_cannot_skip_the_value_limit() {
     let result = orders::modify(&state, UID, "base", &json!({"order_type":"MARKET"})).await;
     assert_eq!(result.unwrap_err().code, "invalid_reference_price");
     assert_eq!(broker.sent.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn toss_does_not_replay_orders_on_expired_token_or_rate_limit() {
+    use axum::{http::StatusCode, routing::post, Json, Router};
+    use mighty_trade_server::integrations::toss::TossClient;
+    let (_tmp, state, _) = fixture(3, Reply::Accepted, "sqlite");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let count = requests.clone();
+    let app = Router::new()
+        .route(
+            "/oauth2/token",
+            post(|| async { Json(json!({"access_token":"fixture", "expires_in":3600})) }),
+        )
+        .route(
+            "/api/v1/orders",
+            post(move || {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"error":{"code":"expired-token"}})),
+                        )
+                    } else {
+                        (StatusCode::TOO_MANY_REQUESTS, Json(json!({})))
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = TossClient::new(
+        format!("http://{addr}"),
+        "fixture".into(),
+        "fixture".into(),
+        state.store.clone(),
+        state.crypto.clone(),
+        state.http.clone(),
+        None,
+    )
+    .unwrap();
+    for expected in [1, 2] {
+        let result = client
+            .request("POST", "/api/v1/orders", None, Some(&json!({})), Some(1))
+            .await;
+        assert!(result.is_err());
+        assert_eq!(requests.load(Ordering::SeqCst), expected);
+    }
+    server.abort();
 }

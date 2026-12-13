@@ -113,8 +113,9 @@ async fn list_orders(
         .map(|s| s.trim().to_uppercase())
         .filter(|s| !s.is_empty());
     let uid = user["id"].as_str().unwrap_or("");
-    let items = orders::list_orders(&state, uid, &st, sym.as_deref()).await?;
-    Ok(Json(json!({ "items": items })))
+    Ok(Json(
+        orders::list_orders(&state, uid, &st, sym.as_deref()).await?,
+    ))
 }
 
 async fn get_order_wildcard(
@@ -135,7 +136,8 @@ async fn post_order_wildcard(
 ) -> ApiResult<Json<Value>> {
     let uid = user["id"].as_str().unwrap_or("").to_string();
     if let Some(order_id) = order_rest.strip_suffix("/cancel") {
-        let res = orders::cancel(&state, &uid, order_id).await?;
+        let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+        let res = orders::cancel(&state, &uid, order_id, &body).await?;
         return Ok(Json(json!({ "result": res })));
     }
     if let Some(order_id) = order_rest.strip_suffix("/modify") {

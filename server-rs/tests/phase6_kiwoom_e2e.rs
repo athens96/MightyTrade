@@ -184,6 +184,8 @@ impl KiwoomHttpOverride for FakeKiwoom {
             "kt10000" => Ok(json!({ "ord_no": "KW-KR-001" })),
             "ust20000" => Ok(json!({ "ord_no": "KW-US-001" })),
             "ust20003" => Ok(json!({ "ord_no": "KW-US-001" })),
+            "kt10002" if body["mdfy_uv"] == "73000" => Ok(json!({})),
+            "kt10002" => Ok(json!({ "ord_no": "KW-KR-EDIT" })),
             "kt10003" => Ok(json!({ "ord_no": "KW-KR-001" })),
             "ka10075" => Ok(json!({
                 "oso": [{
@@ -191,7 +193,7 @@ impl KiwoomHttpOverride for FakeKiwoom {
                     "stk_cd": "A005930",
                     "stk_nm": "삼성전자",
                     "ord_qty": "5",
-                    "oso_qty": "5",
+                    "oso_qty": "3",
                     "ord_pric": "72000",
                     "io_tp_nm": "매수",
                     "tm": "110600"
@@ -412,6 +414,14 @@ async fn kiwoom_rest_account_market_trading_and_conditions_e2e() {
     let (st, _) = c.req("POST", "/api/trading/unlock", Some(json!({ "otp_code": code_unlock }))).await;
     assert_eq!(st, StatusCode::OK);
 
+    for (symbol, tif) in [("0012A0", "DAY"), ("005930", "OPG")] {
+        let (st, _) = c.req("POST", "/api/trading/orders", Some(json!({
+            "market":"KR","symbol":symbol,"side":"BUY","order_type":"LIMIT","time_in_force":tif,
+            "quantity":1,"price":72000,"dry_run":false
+        }))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+    assert!(!fake_kw.calls.lock().iter().any(|(_, path, _, _)| path.ends_with("/ordr")));
     let (st, ord_kr) = c.req(
         "POST",
         "/api/trading/orders",
@@ -450,7 +460,38 @@ async fn kiwoom_rest_account_market_trading_and_conditions_e2e() {
     assert_eq!(open["items"][0]["orderId"], json!("KW-KR-001"));
     assert_eq!(open["items"][1]["orderId"], json!("KW-US-001"));
 
-    let (st, canceled) = c.req("POST", "/api/trading/orders/KW-KR-001/cancel", None).await;
+    // The order was for five shares. Two have already traded.
+    assert_eq!(open["items"][0]["filledQuantity"], 2.0);
+    assert!(open["items"][0]["execution"]["averageFilledPrice"].is_null());
+    let edit_token = &open["items"][0]["edit_token"];
+    assert!(edit_token.is_string());
+    let (st, invalid) = c.req("POST", "/api/trading/orders/KW-US-001/cancel", Some(json!({"edit_token":edit_token}))).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(invalid["error"], "stale_order");
+    let (st, changed) = c.req("POST", "/api/trading/orders/KW-KR-001/modify", Some(json!({"price":72100, "edit_token":edit_token}))).await;
+    assert_eq!(st, StatusCode::OK, "{changed}");
+    let sent_qty = fake_kw.calls.lock().iter().find(|(_, _, id, _)| id == "kt10002")
+        .map(|(_, _, _, req)| req["mdfy_qty"].clone()).unwrap();
+    assert_eq!(sent_qty, "3", "never increase the order by re-adding filled shares");
+    for (id, body) in [
+        ("KW-KR-001", json!({"price":72100,"quantity":4})),
+        ("KW-US-001", json!({"price":231.5,"quantity":1})),
+        ("KW-KR-FILLED-1", json!({"price":72100})),
+    ] {
+        let (st, _) = c.req("POST", &format!("/api/trading/orders/{id}/modify"), Some(body)).await;
+        assert!(st.is_client_error(), "unexpected result {st}");
+    }
+    assert_eq!(fake_kw.calls.lock().iter().filter(|(_, _, id, _)| id == "kt10002" || id == "ust20002").count(), 1);
+    let (st, missing) = c.req("POST", "/api/trading/orders/KW-KR-001/modify", Some(json!({"price":73000}))).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(missing["error"], "order_unconfirmed");
+    for id in ["missing", "KW-KR-FILLED-1"] {
+        let (st, _) = c.req("POST", &format!("/api/trading/orders/{id}/cancel"), None).await;
+        assert!(st.is_client_error());
+    }
+    assert!(!fake_kw.calls.lock().iter().any(|(_, _, id, _)| id == "kt10003" || id == "ust20003"));
+
+    let (st, canceled) = c.req("POST", "/api/trading/orders/KW-KR-001/cancel", Some(json!({"edit_token": edit_token}))).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(canceled["result"]["status"], json!("CANCELED"));
 

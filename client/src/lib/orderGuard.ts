@@ -1,4 +1,4 @@
-import type { OrderPreview, OrderRequest, TradingStatus } from '../api/trading'
+import type { Order, OrderPreview, OrderRequest, TradingStatus } from '../api/trading'
 import type { Market } from '../api/types'
 import { validSymbol } from './marketDesk'
 
@@ -27,6 +27,17 @@ export function previewAlive(preview: Confirmation | null, now = Date.now()): bo
 
 export function isUnlocked(status: TradingStatus | null, now = Date.now()): boolean {
   return status?.unlocked === true && !!status.unlocked_until && Date.parse(status.unlocked_until) > now
+}
+
+export function remainingShares(order: Order): number | null {
+  if (!['OPEN', 'PENDING', 'ACCEPTED', 'PARTIAL', 'PARTIAL_FILLED', 'PARTIALLY_FILLED'].includes(order.status)
+    || !Number.isSafeInteger(order.quantity) || order.quantity <= 0) return null
+  const execution = order.execution?.filledQuantity
+  if (execution != null && order.filledQuantity != null && execution !== order.filledQuantity) return null
+  const filled = execution ?? order.filledQuantity ?? 0
+  if (!Number.isSafeInteger(filled) || filled < 0 || filled >= order.quantity
+    || (order.status.startsWith('PARTIAL') && filled === 0)) return null
+  return order.quantity - filled
 }
 
 export function orderBudget(cash: number | null, status: TradingStatus | null, market: Market) {

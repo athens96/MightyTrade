@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import type { OrderPreview, OrderRequest, TradingStatus } from '../api/trading'
-import { checkPreview, isUnlocked, orderBudget, orderRequestKey, previewAlive, requestedOrder, validateTicket } from './orderGuard'
+import type { Order, OrderPreview, OrderRequest, TradingStatus } from '../api/trading'
+import { checkPreview, isUnlocked, orderBudget, orderRequestKey, previewAlive, remainingShares, requestedOrder, validateTicket } from './orderGuard'
 
 const request: OrderRequest = { market: 'KR', symbol: '005930', price: 70040, order_type: 'LIMIT', quantity: 2, side: 'BUY' }
 const now = Date.UTC(2026, 0, 1)
@@ -14,6 +14,18 @@ const status: TradingStatus = { unlocked: true, unlocked_until: new Date(now + 3
   limits: { max_orders_per_day: 3, max_order_krw: 1_000_000, max_order_usd: 5000, unlock_minutes: 3 } }
 
 describe('주문 확인에서 전송까지', () => {
+  it('실제 남은 수량만 정정 대상으로 제시하고 수량이 불명확할 때는 막는다', () => {
+    const order: Order = { orderId: 'a1', side: 'BUY', symbol: '005930', orderType: 'LIMIT', timeInForce: 'DAY',
+      quantity: 5, currency: 'KRW', status: 'PARTIAL', filledQuantity: 2 }
+    expect(remainingShares(order)).toBe(3)
+    for (const filledQuantity of [undefined, 0, NaN, -1, 0.5, 5, 6]) {
+      expect(remainingShares({ ...order, filledQuantity })).toBeNull()
+    }
+    expect(remainingShares({ ...order, execution: { filledQuantity: 1, averageFilledPrice: 100 } })).toBeNull()
+    for (const status of ['PENDING_REPLACE', 'PENDING_CANCEL', 'CANCELED', 'REPLACED', 'FILLED', 'CUSTOM']) {
+      expect(remainingShares({ ...order, status })).toBeNull()
+    }
+  })
   it('호가 보정된 주문을 보여주되 확인 당시의 요청과 서버 확인 정보를 함께 보낸다', () => {
     expect(checkPreview(request, preview, now)).toBe(true)
     expect(requestedOrder(request, preview, status, now)).toEqual({ ...request, dry_run: false, preview_token: 'test-bound' })

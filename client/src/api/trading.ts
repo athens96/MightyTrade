@@ -39,6 +39,7 @@ export interface OrderPreview {
 }
 
 export interface Order {
+  edit_token?: string
   orderId: string
   symbol: string
   side: Side
@@ -77,13 +78,18 @@ export const tradingApi = {
   unlock: (otp_code: string) => api<TradingStatus>('/trading/unlock', { method: 'POST', json: { otp_code } }),
   lock: () => api<TradingStatus>('/trading/lock', { method: 'POST' }),
   order: (req: OrderRequest) => api<OrderPreview>('/trading/orders', { method: 'POST', json: req }),
-  orders: (status: 'OPEN' | 'CLOSED', signal?: AbortSignal) => api<{ items: Order[] }>(`/trading/orders?status=${status}`, { cache: 'no-store', signal }).then(r => ({ items: orderRows(r) })),
-  cancel: (id: string) => api<{ result: { orderId: string } }>(`/trading/orders/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
-  modify: (id: string, body: { price?: number; quantity?: number; order_type?: OrderType }) =>
-    api<{ result: { orderId: string } }>(`/trading/orders/${encodeURIComponent(id)}/modify`, { method: 'POST', json: body }),
+  orders: (status: 'OPEN' | 'CLOSED', signal?: AbortSignal) =>
+    api<{ items: Order[]; warnings?: string[] }>(`/trading/orders?status=${status}`, { cache: 'no-store', signal })
+      .then(r => ({ items: orderRows(r), warnings: Array.isArray(r.warnings) ? r.warnings.filter(w => typeof w === 'string') : [] })),
+  cancel: (order: Order) => api<{ result: { orderId: string } }>(`/trading/orders/${encodeURIComponent(order.orderId)}/cancel`,
+    { method: 'POST', json: { edit_token: order.edit_token } }),
+  modify: (order: Order, body: { price: number; quantity: number; order_type: 'LIMIT'; confirm_high_value: boolean }) =>
+    api<{ result: { orderId: string } }>(`/trading/orders/${encodeURIComponent(order.orderId)}/modify`,
+      { method: 'POST', json: { ...body, edit_token: order.edit_token } }),
 }
 
 export const ORDER_STATUS: Record<string, string> = {
+  OPEN: '미체결', ACCEPTED: '접수', PARTIAL: '부분 체결', PARTIALLY_FILLED: '부분 체결', CANCELLED: '취소',
   PENDING: '접수', PARTIAL_FILLED: '부분 체결', FILLED: '체결', CANCELED: '취소', REJECTED: '거부', PENDING_CANCEL: '취소 중',
   PENDING_REPLACE: '정정 중', REPLACED: '정정됨', CANCEL_REJECTED: '취소 거부', REPLACE_REJECTED: '정정 거부',
 }
