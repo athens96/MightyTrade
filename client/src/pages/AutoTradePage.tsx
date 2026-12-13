@@ -1066,7 +1066,7 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
                       <td><b>{c.name !== c.symbol ? `${c.name} (${c.symbol})` : c.symbol}</b></td>
                       <td>{money(bot, c.price)}</td>
                       <td className={cls(c.change_pct)}>{pct(c.change_pct)}</td>
-                      <td className={(c.strength ?? 0) >= (bot.min_strength ?? 120) ? 'up' : 'muted'}><b>{(c.strength ?? 0).toFixed(0)}%</b></td>
+                      <td className={(c.strength ?? 0) >= (bot.min_strength ?? 120) ? 'up' : 'muted'}><b>{c.strength == null ? '—' : c.strength.toFixed(0) + '%'}</b></td>
                       <td className="small">{c.vwap != null ? `${money(bot, c.vwap)} (${c.above_vwap ? '위' : '아래'})` : '-'}</td>
                       <td className="small muted">{c.spread_pct != null ? `${c.spread_pct.toFixed(2)}%` : '-'}</td>
                       <td className="small">{c.qualified ? <span className="up"><b>✓ 진입 조건 충족</b></span> : <span className="muted">{c.reject_reason ?? '보류'}</span>}</td>

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Candle, Quote } from '../api/types'
-import { applyCurrentPrice, parseBook, parseTick, tradeMillis } from './marketStream'
+import { applyCurrentPrice, parseBook, parseSnapshot, parseTick, tradeMillis } from './marketStream'
 import { mergeRealtimeTick, seedQuoteFromWatch, superseded } from './marketRefresh'
 
 const seconds = (time: string) => Date.parse(time) / 1000
@@ -43,6 +43,17 @@ describe('호가와 차트의 종목·시점 구분', () => {
     expect(mergeRealtimeTick(q, event)).toBe(q)
     expect(mergeRealtimeTick(q, { ...event, currency: 'KRW', timestamp: '153430' })).toBe(q)
     expect(mergeRealtimeTick(q, { ...event, timestamp: '2026-12-11T15:35:00Z' }, 'US', 'AAPL', q.time * 1000 + 120000)?.time).toBe(seconds('2026-12-11T15:35:00Z'))
+  })
+
+  it('조회 결과가 다른 종목이거나 출처가 불분명하면 화면에 쓰지 않는다', () => {
+    const result = { provider: 'toss', market: 'US', symbol: 'AAPL', orderbook: { asks: [event], bids: [] },
+      trades: [event, { ...event, symbol: 'TSLA' }, { ...event, volume: 0 }] }
+    expect(parseSnapshot(result, 'US', 'AAPL')?.ticks).toHaveLength(1)
+    expect(parseSnapshot(result, 'US', 'TSLA')).toBeNull()
+    expect(parseSnapshot(result, 'KR', 'AAPL')).toBeNull()
+    expect(parseSnapshot({ ...result, provider: 'other' }, 'US', 'AAPL')).toBeNull()
+    expect(parseSnapshot({ ...result, provider: 'mock' }, 'US', 'AAPL')?.ticks).toEqual([])
+    expect(parseSnapshot({ ...result, orderbook: null }, 'US', 'AAPL')).toBeNull()
   })
 
   it('숫자와 호가를 검사하고 키움의 통화 생략과 시각을 처리한다', () => {

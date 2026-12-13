@@ -337,6 +337,8 @@ async fn kiwoom_rest_account_market_trading_and_conditions_e2e() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(book["orderbook"]["asks"][0]["price"], json!(72100.0));
     assert_eq!(book["orderbook"]["bids"][0]["price"], json!(72000.0));
+    assert_eq!(book["trades"][0]["volume"], json!(25.0));
+    assert_eq!(book["trades"][0]["timestamp"], "110500");
 
     let (st, srch) = c.req("GET", "/api/market/search?market=KR&q=삼성", None).await;
     assert_eq!(st, StatusCode::OK);
@@ -364,6 +366,10 @@ async fn kiwoom_rest_account_market_trading_and_conditions_e2e() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(us_book["orderbook"]["asks"][0]["price"], json!(230.55));
     assert_eq!(us_book["orderbook"]["bids"][0]["price"], json!(230.48));
+    assert_eq!(us_book["trades"], json!([]), "a daily accumulated volume is not an individual trade");
+    assert_eq!(us_book["provider"], "kiwoom");
+    assert_eq!(us_book["market"], "US");
+    assert_eq!(us_book["symbol"], "AAPL");
 
     let (st, us_srch) = c.req("GET", "/api/market/search?market=US&q=NVDA", None).await;
     assert_eq!(st, StatusCode::OK);

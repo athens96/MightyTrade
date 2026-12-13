@@ -54,69 +54,52 @@ fn client_order_id(bot_id: &str, today: &str, sym: &str, side: &str, seq_n: i64)
 
 /// Computes real-time Execution Strength (체결강도 %) from recent trade prints:
 /// `buy_volume / sell_volume * 100`. Clamped to `[0, 500]`.
-pub fn compute_strength_from_trades(trades: &[Value], fallback: Option<f64>) -> f64 {
-    let mut buy_vol = 0.0f64;
-    let mut sell_vol = 0.0f64;
+pub fn compute_strength_from_trades(trades: &[Value], fallback: Option<f64>) -> Option<f64> {
+    let fallback = fallback.filter(|n| n.is_finite() && *n >= 0.0).map(|n| n.min(500.0));
+    let (mut buy, mut sell) = (0.0, 0.0);
     for t in trades {
-        let vol = t
-            .get("volume")
-            .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-            .unwrap_or(0.0)
-            .abs();
-        if vol <= 0.0 {
+        let Some(volume) = parse_kiwoom_signed(t.get("volume")).filter(|v| *v > 0.0) else {
+            continue;
+        };
+        if !market::depth::has_trade_time(t) {
             continue;
         }
-        let side = t.get("side").and_then(|v| v.as_str()).unwrap_or("BUY");
-        if side.eq_ignore_ascii_case("SELL") {
-            sell_vol += vol;
-        } else {
-            buy_vol += vol;
+        match t.get("side").and_then(Value::as_str) {
+            Some(side) if side.eq_ignore_ascii_case("SELL") => sell += volume,
+            Some(side) if side.eq_ignore_ascii_case("BUY") => buy += volume,
+            _ => continue,
         }
     }
-    if buy_vol <= 0.0 && sell_vol <= 0.0 {
-        return fallback.unwrap_or(100.0).clamp(0.0, 500.0);
+    if !buy.is_finite() || !sell.is_finite() || (buy == 0.0 && sell == 0.0) {
+        return fallback;
     }
-    if sell_vol <= 0.0 {
-        return 250.0f64.max(fallback.unwrap_or(0.0)).min(500.0);
+    if sell == 0.0 {
+        return Some(250.0f64.max(fallback.unwrap_or(0.0)));
     }
-    let ratio = (buy_vol / sell_vol) * 100.0;
-    ratio.clamp(0.0, 500.0)
+    Some((buy / sell * 100.0).clamp(0.0, 500.0))
 }
 
-/// Computes top-of-book bid/ask spread % and bid-to-ask total volume ratio.
+/// Best executable levels, regardless of the order in which the adapter returned them.
 pub fn compute_orderbook_metrics(book: &Value) -> (Option<f64>, Option<f64>) {
-    let ask1 = book
-        .get("asks")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|x| x.get("price"))
-        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-        .filter(|p| *p > 0.0);
-    let bid1 = book
-        .get("bids")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|x| x.get("price"))
-        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-        .filter(|p| *p > 0.0);
+    let best = |side: &str, choose: fn(f64, f64) -> f64| {
+        book.get(side)?.as_array()?.iter().filter_map(|row| {
+            let price = parse_kiwoom_signed(row.get("price"))?;
+            let volume = parse_kiwoom_signed(row.get("volume"))?;
+            (price > 0.0 && volume > 0.0).then_some(price)
+        }).reduce(choose)
+    };
+    let ask1 = best("asks", f64::min);
+    let bid1 = best("bids", f64::max);
     let spread = match (ask1, bid1) {
         (Some(a), Some(b)) if a >= b => Some((a - b) / b * 100.0),
         _ => None,
     };
-    let tot_ask = book
-        .get("totalAskVolume")
-        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-        .unwrap_or(0.0);
-    let tot_bid = book
-        .get("totalBidVolume")
-        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-        .unwrap_or(0.0);
-    let ba_ratio = if tot_ask > 0.0 {
-        Some((tot_bid / tot_ask * 100.0).round() / 100.0)
-    } else {
-        None
-    };
-    (spread, ba_ratio)
+    let ba_ratio = parse_kiwoom_signed(book.get("totalAskVolume"))
+        .zip(parse_kiwoom_signed(book.get("totalBidVolume")))
+        .filter(|(ask, bid)| *ask > 0.0 && *bid >= 0.0)
+        .map(|(ask, bid)| (bid / ask * 100.0).round() / 100.0)
+        .filter(|n| n.is_finite());
+    (spread.filter(|n| n.is_finite()), ba_ratio)
 }
 
 #[derive(Debug, Clone)]
@@ -134,7 +117,7 @@ pub struct ScoredCandidate {
     pub name: String,
     pub price: f64,
     pub change_pct: f64,
-    pub strength: f64,
+    pub strength: Option<f64>,
     pub spread_pct: Option<f64>,
     pub bid_ask_ratio: Option<f64>,
     pub vwap: Option<f64>,
@@ -151,7 +134,7 @@ impl ScoredCandidate {
             "name": self.name,
             "price": (self.price * 100.0).round() / 100.0,
             "change_pct": (self.change_pct * 100.0).round() / 100.0,
-            "strength": (self.strength * 10.0).round() / 10.0,
+            "strength": self.strength.map(|s| (s * 10.0).round() / 10.0),
             "spread_pct": self.spread_pct.map(|x| (x * 1000.0).round() / 1000.0),
             "bid_ask_ratio": self.bid_ask_ratio,
             "vwap": self.vwap.map(|x| (x * 100.0).round() / 100.0),
@@ -318,6 +301,7 @@ async fn score_candidates(state: &AppState, bot: &Value, cfg: &ScalpCfg) -> ApiR
     let market = Market::parse(m_str)?;
     let raw = discover_raw_candidates(state, bot, cfg).await?;
     let client_opt = state.get_broker_client(uid).ok();
+    let live = bot["mode"] == "live";
 
     let mut out = Vec::with_capacity(raw.len());
     for cand in raw {
@@ -348,7 +332,9 @@ async fn score_candidates(state: &AppState, bot: &Value, cfg: &ScalpCfg) -> ApiR
                 .request("GET", "/api/v1/trades", Some(&tp), None, None)
                 .await
             {
-                trades_vec = arr;
+                trades_vec = arr.into_iter().filter(|row| {
+                    market::depth::compatible(row, market, &cand.symbol)
+                }).collect();
             }
             let mut bp = HashMap::new();
             bp.insert("symbol".to_string(), cand.symbol.clone());
@@ -356,7 +342,10 @@ async fn score_candidates(state: &AppState, bot: &Value, cfg: &ScalpCfg) -> ApiR
                 .request("GET", "/api/v1/orderbook", Some(&bp), None, None)
                 .await
             {
-                book_val = normalize(v, "");
+                let normalized = normalize(v, "");
+                if market::depth::compatible(&normalized, market, &cand.symbol) {
+                    book_val = normalized;
+                }
             }
         }
         let strength = compute_strength_from_trades(&trades_vec, cand.strength_hint);
@@ -366,7 +355,9 @@ async fn score_candidates(state: &AppState, bot: &Value, cfg: &ScalpCfg) -> ApiR
         let mut stale_msg: Option<String> = None;
         let vwap = match market::get_candles(state, uid, market, &cand.symbol, Interval::M5, 60).await {
             Ok((prov, cs)) if !cs.is_empty() => {
-                if let Err(msg) = protections::check_candle_freshness(&cs, Interval::M5, Utc::now(), prov == "mock") {
+                if live && prov == "mock" {
+                    stale_msg = Some("모의 시세로 실거래 진입을 판단할 수 없습니다.".to_string());
+                } else if let Err(msg) = protections::check_candle_freshness(&cs, Interval::M5, Utc::now(), prov == "mock") {
                     stale_msg = Some(msg);
                 }
                 let times: Vec<i64> = cs.iter().map(|c| c.time).collect();
@@ -382,24 +373,32 @@ async fn score_candidates(state: &AppState, bot: &Value, cfg: &ScalpCfg) -> ApiR
             }
             _ => None,
         };
-        let above_vwap = vwap.is_none_or(|vw| price >= vw * 0.998);
+        let above_vwap = vwap.is_some_and(|vw| vw > 0.0 && price >= vw * 0.998);
 
         let mut reject: Option<String> = None;
         if let Some(msg) = stale_msg {
             reject = Some(msg);
-        } else if strength < cfg.min_strength {
-            reject = Some(format!("체결강도 부족 ({strength:.0}% < {:.0}%)", cfg.min_strength));
+        } else if live && (quote_opt.is_none() || market::provider_name(state, market) == "mock") {
+            reject = Some("증권사 현재가를 확인할 수 없습니다.".to_string());
+        } else if live && spread_pct.is_none() {
+            reject = Some("양쪽 호가와 잔량을 확인할 수 없습니다.".to_string());
+        } else if strength.is_none() {
+            reject = Some("매수·매도 방향과 수량을 확인할 수 없어 체결강도를 계산하지 못했습니다.".to_string());
+        } else if strength.is_some_and(|n| n < cfg.min_strength) {
+            reject = Some(format!("체결강도 부족 ({:.0}% < {:.0}%)", strength.unwrap_or_default(), cfg.min_strength));
         } else if change_pct < cfg.min_gain_pct {
             reject = Some(format!("상승 탄력 약함 ({change_pct:+.1}% < +{:.1}%)", cfg.min_gain_pct));
         } else if change_pct > cfg.max_gain_pct {
             reject = Some(format!("과열 추격 차단 ({change_pct:+.1}% > +{:.1}%)", cfg.max_gain_pct));
+        } else if cfg.above_vwap && vwap.is_none() {
+            reject = Some("거래량 가중 평균가를 확인할 수 없습니다.".to_string());
         } else if cfg.above_vwap && !above_vwap {
             reject = Some("VWAP 하단 위치".to_string());
         } else if spread_pct.is_some_and(|sp| sp > MAX_SPREAD_PCT) {
             reject = Some(format!("호가 스프레드 과다 ({:.2}%)", spread_pct.unwrap()));
         }
 
-        let score = strength * 0.65 + change_pct.max(0.0) * 6.0 + bid_ask_ratio.unwrap_or(1.0).min(3.0) * 5.0;
+        let score = strength.unwrap_or_default() * 0.65 + change_pct.max(0.0) * 6.0 + bid_ask_ratio.unwrap_or(1.0).min(3.0) * 5.0;
         out.push(ScoredCandidate {
             symbol: cand.symbol,
             name: cand.name,
@@ -525,7 +524,7 @@ pub async fn preview(state: &AppState, bot: &Value, today: &str) -> ApiResult<Va
         for c in cands.iter().filter(|x| x.qualified && !held_set.contains(&x.symbol) && !stopped_set.contains(&x.symbol)).take(open_slots) {
             let reason = format!(
                 "체결강도 {:.0}% · 등락 {:+.1}%{}",
-                c.strength,
+                c.strength.unwrap_or_default(),
                 c.change_pct,
                 if c.vwap.is_some() { " · VWAP↑" } else { "" }
             );
@@ -847,7 +846,7 @@ pub async fn run_intraday(
                 }
                 let reason = format!(
                     "체결강도 {:.0}% · 등락 {:+.1}%{}",
-                    cand.strength,
+                    cand.strength.unwrap_or_default(),
                     cand.change_pct,
                     if cand.vwap.is_some() { " · VWAP↑" } else { "" }
                 );
@@ -1218,10 +1217,10 @@ mod tests {
     #[test]
     fn computes_execution_strength_and_orderbook_spread() {
         let trades = vec![
-            json!({ "price": 72000, "volume": 150, "side": "BUY" }),
-            json!({ "price": 71900, "volume": 100, "side": "SELL" }),
+            json!({ "price": 72000, "volume": 150, "side": "BUY", "timestamp":"110500" }),
+            json!({ "price": 71900, "volume": 100, "side": "SELL", "timestamp":"2026-12-08T11:05:01+09:00" }),
         ];
-        assert!((compute_strength_from_trades(&trades, None) - 150.0).abs() < 1e-6);
+        assert_eq!(compute_strength_from_trades(&trades, None), Some(150.0));
 
         let book = json!({
             "asks": [{ "price": 72100.0, "volume": 500 }],
@@ -1232,6 +1231,27 @@ mod tests {
         let (sp, ratio) = compute_orderbook_metrics(&book);
         assert!(sp.unwrap() < 0.2);
         assert_eq!(ratio, Some(1.5));
+    }
+
+    #[test]
+    fn excludes_ambiguous_prints_and_uses_best_nonempty_levels() {
+        let rows = [
+            json!({"volume": 200, "side": "unknown", "timestamp":"113600"}),
+            json!({"volume": 100, "side": "BUY"}),
+            json!({"volume": -320, "side":"BUY", "timestamp":"113600"}),
+            json!({"volume": 100}),
+            json!({"volume": "NaN", "side": "SELL"}),
+            json!({"volume": 45000000, "side": "BUY", "timestamp": "20261123"}),
+        ];
+        assert_eq!(compute_strength_from_trades(&rows, None), None);
+        assert_eq!(compute_strength_from_trades(&rows, Some(125.0)), Some(125.0));
+        let book = json!({
+            "asks":[{"price":120, "volume":10},{"price":100, "volume":0},{"price":101, "volume":2}],
+            "bids":[{"price":88, "volume":2},{"price":100, "volume":5}]
+        });
+        assert_eq!(compute_orderbook_metrics(&book), (Some(1.0), None));
+        let crossed = json!({"asks":[{"price":100,"volume":4}],"bids":[{"price":105,"volume":2}]});
+        assert_eq!(compute_orderbook_metrics(&crossed).0, None);
     }
 
     #[test]

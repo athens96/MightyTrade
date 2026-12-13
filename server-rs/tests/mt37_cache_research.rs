@@ -233,6 +233,7 @@ async fn official_sources_are_private_validated_and_explicitly_simulated() {
     state.google_verifier = Arc::new(StaticGoogle);
     let mut c = Client::new(build_router(state));
     let paths = [
+        "/api/market/orderbook?market=KR&symbol=005930",
         "/api/market/filings?market=US&symbol=brk.b",
         "/api/market/financials?market=KR&symbol=005930",
         "/api/market/treasury",
@@ -245,6 +246,18 @@ async fn official_sources_are_private_validated_and_explicitly_simulated() {
     for path in paths {
         let (status, value) = c.req("GET", path, None).await;
         assert_eq!(status, StatusCode::OK);
+        if path.contains("orderbook") {
+            assert_eq!(value["provider"], "mock");
+            assert_eq!(value["symbol"], "005930");
+            assert_eq!(value["orderbook"]["currency"], "KRW");
+            assert_eq!(value["trades"], json!([]));
+            let asks = value["orderbook"]["asks"].as_array().unwrap();
+            let bids = value["orderbook"]["bids"].as_array().unwrap();
+            assert_eq!(asks.len(), 10);
+            assert_eq!(bids.len(), 10);
+            assert!(asks[0]["price"].as_f64() > bids[0]["price"].as_f64());
+            continue;
+        }
         assert_eq!(value["source"], "mock");
         assert_eq!(value["status"], "mock");
         if path.contains("filings") {

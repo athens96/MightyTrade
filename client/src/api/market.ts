@@ -13,6 +13,14 @@ export interface StockWarning { type: string; label: string; level: 'warning' | 
 export interface FlowRecord { date: string; individual: number | null; foreigner: number | null; institution: number | null; foreign_holding_pct: number | null }
 export interface BookLevel { price: number; volume: number }
 export interface OrderBook { timestamp?: string | null; currency: string; asks: BookLevel[]; bids: BookLevel[] }
+export interface BookSnapshot {
+  provider: 'toss' | 'kiwoom' | 'mock'
+  market: Market
+  symbol: string
+  orderbook: OrderBook
+  trades: Tick[]
+  trades_available: boolean
+}
 export interface Tick { price: number; volume: number; timestamp: string; currency: string }
 
 export interface MarketRegime {
@@ -124,7 +132,7 @@ export const marketApi = {
   investorFlow: (symbol: string, count = 20, signal?: AbortSignal) =>
     api<{ records: FlowRecord[] }>(`/market/investor-flow?${new URLSearchParams({ symbol, count: String(count) })}`, { signal }),
   orderbook: (market: Market, symbol: string, signal?: AbortSignal) =>
-    api<{ orderbook: OrderBook; trades: Tick[] }>(`/market/orderbook?${new URLSearchParams({ market, symbol })}`, { cache: 'no-store', signal }),
+    api<BookSnapshot>(`/market/orderbook?${new URLSearchParams({ market, symbol })}`, { cache: 'no-store', signal }),
   candles: async (market: Market, symbol: string, interval: Interval, limit = 200, signal?: AbortSignal) => {
     const data = await api<{ market: Market; symbol: string; interval: Interval; candles: Candle[]; provider: string }>(
       `/market/candles?${new URLSearchParams({ market, symbol, interval, limit: String(limit) })}`,

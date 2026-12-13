@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react'
-import { marketApi, type OrderBook, type Tick } from '../api/market'
+import { marketApi, type BookSnapshot, type OrderBook, type Tick } from '../api/market'
 import type { Market } from '../api/types'
-import { parseBook, parseTick, tradeMillis } from '../lib/marketStream'
+import { parseBook, parseSnapshot, parseTick, tradeMillis } from '../lib/marketStream'
 
 export type StreamState = 'connecting' | 'connected' | 'reconnecting' | 'unavailable'
+
+export type RealtimeData = ReturnType<typeof useRealtime>
 
 interface WireData {
   key: string
@@ -12,10 +14,14 @@ interface WireData {
   state: StreamState
   lastTickAt: number | null
   lastOrderbookAt: number | null
+  bookSource: BookSnapshot['provider'] | null
+  bookError: boolean
+  refreshing: boolean
 }
 
 function empty(key: string): WireData {
-  return { key, book: null, ticks: [], state: 'connecting', lastTickAt: null, lastOrderbookAt: null }
+  return { key, book: null, ticks: [], state: 'connecting', lastTickAt: null, lastOrderbookAt: null,
+    bookSource: null, bookError: false, refreshing: true }
 }
 
 function readEvent(event: MessageEvent): unknown {
@@ -25,6 +31,7 @@ function readEvent(event: MessageEvent): unknown {
 export function useRealtime(market: Market | undefined, symbol: string | undefined, brokerRevision: number) {
   const key = [brokerRevision, market, symbol].join(':')
   const [data, setData] = useState(() => empty(key))
+  const [revision, setRevision] = useState(0)
 
   useEffect(() => {
     setData(empty(key))
@@ -34,18 +41,6 @@ export function useRealtime(market: Market | undefined, symbol: string | undefin
     const update = (fn: (prev: WireData) => WireData) => {
       if (!signal.aborted) setData(prev => prev.key === key ? fn(prev) : prev)
     }
-
-    marketApi.orderbook(market, symbol, signal).then(result => {
-      const book = parseBook(result.orderbook, market, symbol)
-      const ticks = (Array.isArray(result.trades) ? result.trades : []).map(item => parseTick(item, market, symbol))
-        .filter((t): t is Tick => !!t).slice(0, 60)
-      const now = Date.now()
-      // A slow initial request must never replace a newer streaming book or tick.
-      update(prev => ({ ...prev, book: prev.book ?? book, ticks: prev.lastTickAt ? prev.ticks : ticks,
-        lastOrderbookAt: prev.lastOrderbookAt ?? (book ? now : null) }))
-    }).catch(() => {
-      update(prev => prev.state === 'connecting' ? { ...prev, state: 'unavailable' } : prev)
-    })
 
     const es = new EventSource(`/api/realtime/stream?${new URLSearchParams({ market, symbol })}`)
     es.addEventListener('status', e => {
@@ -62,7 +57,8 @@ export function useRealtime(market: Market | undefined, symbol: string | undefin
       const now = Date.now()
       const time = tradeMillis(book.timestamp)
       update(prev => time != null && time < (tradeMillis(prev.book?.timestamp) ?? 0)
-        ? prev : { ...prev, book, lastOrderbookAt: now })
+        ? prev : { ...prev, book, lastOrderbookAt: now, bookError: false,
+          bookSource: prev.bookSource === 'mock' ? null : prev.bookSource })
     })
     es.addEventListener('trade', e => {
       const t = parseTick(readEvent(e), market, symbol)
@@ -81,5 +77,37 @@ export function useRealtime(market: Market | undefined, symbol: string | undefin
       es.close()
     }
   }, [key, market, symbol])
-  return data.key === key ? data : empty(key)
+
+  // Refresh the snapshot independently so requests do not reconnect the stream or reset the ticket.
+  useEffect(() => {
+    if (!market || !symbol) return
+    const controller = new AbortController()
+    const { signal } = controller
+    const started = Date.now()
+    setData(prev => prev.key === key ? { ...prev, refreshing: true, bookError: false } : prev)
+    marketApi.orderbook(market, symbol, signal).then(result => {
+      if (signal.aborted) return
+      const snapshot = parseSnapshot(result, market, symbol)
+      if (!snapshot) throw new Error('invalid_orderbook')
+      const received = Date.now()
+      setData(prev => {
+        if (prev.key !== key) return prev
+        const { book, provider, ticks } = snapshot
+        const older = (prev.lastOrderbookAt ?? 0) >= started ||
+          (tradeMillis(book.timestamp) ?? Infinity) < (tradeMillis(prev.book?.timestamp) ?? 0)
+        return {
+          ...prev, refreshing: false, bookError: false,
+          book: older ? prev.book : book, lastOrderbookAt: older ? prev.lastOrderbookAt : received,
+          bookSource: older && provider === 'mock' ? prev.bookSource : provider,
+          ticks: prev.lastTickAt ? prev.ticks : ticks,
+        }
+      })
+    }).catch(() => {
+      if (!signal.aborted) setData(prev => prev.key !== key ? prev : { ...prev, refreshing: false,
+        bookError: (prev.lastOrderbookAt ?? 0) < started })
+    })
+    return () => controller.abort()
+  }, [key, market, symbol, revision])
+
+  return { ...(data.key === key ? data : empty(key)), refresh: () => setRevision(n => n + 1) }
 }

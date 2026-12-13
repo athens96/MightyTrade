@@ -73,7 +73,7 @@ export interface ScalpCandidate {
   name: string
   price: number
   change_pct: number
-  strength?: number
+  strength?: number | null
   spread_pct?: number | null
   bid_ask_ratio?: number | null
   vwap?: number | null

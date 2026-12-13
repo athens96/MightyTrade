@@ -810,7 +810,8 @@ export default function DashboardPage() {
         <FeatureGuideBox guide={FEATURE_GUIDES.dashboard} />
       </section>
       {selected && (
-        <SidePanel key={stockId} market={selected.market} symbol={selected.symbol} name={selectedDisplayName} lastPrice={shown?.price ?? null} book={live.book} ticks={live.ticks} state={live.state} prevClose={prevClose} />
+        <SidePanel key={stockId} market={selected.market} symbol={selected.symbol} name={selectedDisplayName} lastPrice={shown?.price ?? null}
+          live={live} now={now} mockQuote={shown?.provider === 'mock' || provider === 'mock'} prevClose={prevClose} />
       )}
     </div>
   )

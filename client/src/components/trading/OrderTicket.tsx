@@ -15,7 +15,7 @@ interface Props {
   symbol: string
   name?: string
   lastPrice: number | null
-  pickedPrice: number | null // set when a price in the orderbook is clicked
+  pickedPrice: { price: number } | null // set when a price in the orderbook is clicked
 }
 
 /** Manual order: preview (server-side checks, nothing sent) -> send (needs the OTP trading unlock). */
@@ -67,7 +67,7 @@ export default function OrderTicket({ market, symbol, name, lastPrice, pickedPri
   useEffect(() => {
     if (!pickedPrice || pending.current) return
     priceDirtyRef.current = true
-    setPrice(pickedPrice)
+    setPrice(pickedPrice.price)
     setType('LIMIT')
     setReview(null)
     setHighValue(false)
@@ -150,7 +150,7 @@ export default function OrderTicket({ market, symbol, name, lastPrice, pickedPri
         <button className={type === 'LIMIT' ? 'active' : ''} title="내가 직접 정한 가격 이하(매수) 또는 이상(매도)에서만 체결되도록 안전하게 가격을 지정합니다" onClick={() => changed(setType)('LIMIT')}>지정가</button>
         <button className={type === 'MARKET' ? 'active' : ''} title="가격을 지정하지 않습니다. 실제 체결 가격과 수량은 예상과 다를 수 있습니다." onClick={() => changed(setType)('MARKET')}>시장가</button>
       </div>
-      <label title={type === 'LIMIT' ? '원하는 1주 주문 가격을 입력하거나 위 호가창의 가격 줄을 클릭해 자동 입력합니다' : '시장가 주문은 현재 시장 가격으로 바로 체결되므로 가격을 따로 입력하지 않습니다'}>
+      <label title={type === 'LIMIT' ? '원하는 1주 주문 가격을 입력하거나 위 호가창의 가격 줄을 클릭해 자동 입력합니다' : '가격을 지정하지 않으며 실제 체결 가격과 수량은 시세에 따라 달라질 수 있습니다'}>
         <span>가격 {type === 'LIMIT' ? <span className="muted small">· 호가를 누르면 입력돼요</span> : <span className="muted small">· 시장가 (현재 {lastPrice ? fmt(lastPrice) : '-'})</span>}</span>
         <input type="number" step="any" value={type === 'LIMIT' ? price : ''} disabled={type === 'MARKET'}
                title={type === 'LIMIT' ? '원하는 1주 주문 가격을 입력하거나 위 호가창의 가격 줄을 클릭해 자동 입력합니다' : '시장가 주문은 가격을 입력하지 않습니다'}

@@ -1,4 +1,5 @@
 pub mod aggregate;
+pub(crate) mod depth;
 pub mod extras;
 pub mod mock;
 pub mod models;

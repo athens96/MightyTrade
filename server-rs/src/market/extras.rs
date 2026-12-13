@@ -481,8 +481,11 @@ pub async fn investor_flow(state: &AppState, user_id: &str, symbol: &str, count:
 }
 
 pub async fn orderbook(state: &AppState, user_id: &str, market: Market, symbol: &str) -> ApiResult<Value> {
-    require_toss(state, market)?;
     check_symbol(market, symbol)?;
+    if super::provider_name(state, market) == "mock" {
+        return Ok(super::depth::example(market, symbol));
+    }
+    require_toss(state, market)?;
     let client = state.get_broker_client(user_id)?;
     let mut p1 = HashMap::new();
     p1.insert("symbol".to_string(), symbol.to_string());
@@ -496,14 +499,11 @@ pub async fn orderbook(state: &AppState, user_id: &str, market: Market, symbol: 
     let mut p2 = HashMap::new();
     p2.insert("symbol".to_string(), symbol.to_string());
     p2.insert("count".to_string(), "30".to_string());
-    let trades = normalize(
-        client
-            .request("GET", "/api/v1/trades", Some(&p2), None, None)
-            .await?
-            .unwrap_or_else(|| json!([])),
-        "",
-    );
-    Ok(json!({ "orderbook": book, "trades": trades }))
+    // Keep a valid book usable when the separate recent-trades endpoint is missing.
+    let trades = client
+        .request("GET", "/api/v1/trades", Some(&p2), None, None)
+        .await.ok().flatten().map(|v| normalize(v, ""));
+    super::depth::snapshot(market, symbol, client.kind().as_str(), book, trades)
 }
 
 #[cfg(test)]

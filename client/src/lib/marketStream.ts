@@ -1,4 +1,4 @@
-import type { BookLevel, OrderBook, Tick } from '../api/market'
+import type { BookLevel, BookSnapshot, OrderBook, Tick } from '../api/market'
 import type { Candle, Interval, Market, Quote } from '../api/types'
 
 const currency = (market: Market) => market === 'KR' ? 'KRW' : 'USD'
@@ -20,20 +20,31 @@ export function tradeMillis(timestamp?: string | null): number | null {
 }
 
 export function parseTick(v: unknown, market: Market, symbol: string): Tick | null {
-  if (!matches(v, market, symbol) || !isLevel(v) || typeof v.timestamp !== 'string') return null
+  if (!matches(v, market, symbol) || !isLevel(v) || v.volume <= 0 || typeof v.timestamp !== 'string') return null
   if (tradeMillis(v.timestamp) === null && !/^(?:[01]\d|2[0-3])[0-5]\d[0-5]\d$/.test(v.timestamp)) return null
   return { price: v.price, volume: v.volume, currency: currency(market), timestamp: v.timestamp }
 }
 
 export function parseBook(v: unknown, market: Market, symbol: string): OrderBook | null {
   if (!matches(v, market, symbol) || !Array.isArray(v.asks) || !Array.isArray(v.bids)
-    || !v.asks.every(isLevel) || !v.bids.every(isLevel)) return null
+    || v.asks.length > 100 || v.bids.length > 100 || !v.asks.every(isLevel) || !v.bids.every(isLevel)) return null
   return {
     currency: currency(market),
     timestamp: typeof v.timestamp === 'string' ? v.timestamp : null,
     asks: [...v.asks].sort((a, b) => a.price - b.price),
     bids: [...v.bids].sort((a, b) => b.price - a.price),
   }
+}
+
+export function parseSnapshot(v: unknown, market: Market, symbol: string):
+  { book: OrderBook; ticks: Tick[]; provider: BookSnapshot['provider'] } | null {
+  if (!isRecord(v) || v.market !== market || v.symbol !== symbol
+    || (v.provider !== 'kiwoom' && v.provider !== 'toss' && v.provider !== 'mock')) return null
+  const book = parseBook(v.orderbook, market, symbol)
+  if (!book) return null
+  const trades = v.provider !== 'mock' && Array.isArray(v.trades) ? v.trades : []
+  const ticks = trades.slice(0, 60).map(t => parseTick(t, market, symbol)).filter((t): t is Tick => !!t)
+  return { book, ticks, provider: v.provider }
 }
 
 const marketDate = (timeZone: string) => new Intl.DateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit', timeZone })

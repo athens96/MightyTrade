@@ -1856,18 +1856,15 @@ impl KiwoomClient {
             let rows = first_arr(&v, &["result_list", "output"]);
             let mut out = Vec::with_capacity(rows.len().min(count));
             for r in rows.iter().take(count) {
-                let px = parse_kiwoom_abs(r.get("cur_prc")).unwrap_or(0.0);
-                let diff = parse_kiwoom_signed(r.get("pred_pre")).unwrap_or(0.0);
-                let vol = parse_kiwoom_abs(r.get("acc_trde_qty").or_else(|| r.get("trde_qty"))).unwrap_or(0.0);
-                let tm = first_str(r, &["dt", "tm"]).unwrap_or("");
-                if px > 0.0 {
-                    out.push(json!({
-                        "price": px,
-                        "volume": vol,
-                        "side": if diff < 0.0 { "SELL" } else { "BUY" },
-                        "timestamp": tm,
-                    }));
+                // Daily accumulated quantity and price change are not individual prints.
+                let Some(tm) = first_str(r, &["cntr_tm", "tm"]) else { continue };
+                if tm.len() != 6 || chrono::NaiveTime::parse_from_str(tm, "%H%M%S").is_err() {
+                    continue;
                 }
+                let Some(px) = parse_kiwoom_abs(r.get("cur_prc")).filter(|p| p.is_finite() && *p > 0.0) else { continue };
+                let Some(vol) = parse_kiwoom_abs(r.get("cntr_trde_qty")).filter(|v| v.is_finite() && *v > 0.0) else { continue };
+                let side = r.get("side").and_then(Value::as_str).filter(|&s| matches!(s, "BUY" | "SELL"));
+                out.push(json!({ "price":px, "volume":vol, "side":side, "timestamp":tm }));
             }
             return Ok(out);
         }
@@ -1882,13 +1879,10 @@ impl KiwoomClient {
             let raw_vol = parse_kiwoom_signed(r.get("cntr_trde_qty").or_else(|| r.get("trde_qty"))).unwrap_or(0.0);
             let side = if raw_vol < 0.0 { "SELL" } else { "BUY" };
             let tm = first_str(r, &["tm", "cntr_tm"]).unwrap_or("");
-            if px > 0.0 {
-                out.push(json!({
-                    "price": px,
-                    "volume": raw_vol.abs(),
-                    "side": side,
-                    "timestamp": tm,
-                }));
+            if px.is_finite() && px > 0.0 && raw_vol.is_finite() && raw_vol != 0.0
+                && tm.len() == 6 && chrono::NaiveTime::parse_from_str(tm, "%H%M%S").is_ok()
+            {
+                out.push(json!({ "price": px, "volume": raw_vol.abs(), "side": side, "timestamp": tm }));
             }
         }
         Ok(out)

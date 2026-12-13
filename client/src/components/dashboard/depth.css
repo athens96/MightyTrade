@@ -1,0 +1,38 @@
+.side-panel > .tabs { flex-wrap: wrap; gap: 4px; flex-shrink: 0; }
+.side-panel > .tabs button { white-space: nowrap; font-size: 12px; padding: 6px 8px; }
+.side-panel > .tabs .stream-state { white-space: nowrap; }
+.side-panel .orderbook { flex: none; min-width: 0; font-variant-numeric: tabular-nums; line-height: 1.45; }
+.orderbook p { margin: 6px 0; line-height: 1.5; word-break: keep-all; }
+.orderbook .ob-row {
+  width: 100%; color: inherit; font: inherit; padding: 0; border: 0; border-radius: 0;
+  grid-template-columns: minmax(0, 1fr) minmax(76px, 1.1fr) minmax(0, 1fr);
+}
+.orderbook .ob-row:disabled { opacity: 1; cursor: default; outline: none; }
+.orderbook .ob-row:focus-visible, .ob-simulator summary:focus-visible { outline: 2px solid #79c0ff; outline-offset: -2px; }
+.orderbook .ob-vol { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; min-width: 0; }
+.ob-heading, .ob-gap, .ob-inputs, .orderbook .ob-total {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; column-gap: 5px;
+}
+.ob-heading { margin-bottom: 6px; }
+.ob-heading button { padding: 5px 8px; font-size: 11px; }
+.ob-gap { padding: 7px 8px; background: #161e28; border-radius: 6px; color: #c1d1e2; }
+.ob-gap b { color: #f0f6fc; }
+.ob-ratio { margin: 5px 0; overflow: hidden; border-radius: 5px; height: 5px; background: #5687ee; }
+.ob-ratio i { height: 100%; background: #ed6467; display: block; margin-left: auto; }
+.orderbook .ob-note { color: #9daebb; font-size: 11px; }
+.ob-simulator { margin: 8px 0; background: #101720; border: 1px solid #2b3d52; border-radius: 7px; }
+.ob-simulator summary { cursor: pointer; color: #9ac8fc; font-weight: 650; padding: 8px; }
+.ob-simulator p, .ob-inputs { margin: 6px 8px; }
+.ob-inputs { row-gap: 6px; }
+.ob-inputs button { font-size: 12px; padding: 6px 9px; background: transparent; }
+.ob-inputs button[aria-pressed=true] { color: #b7d4fb; background: #1f3955; border-color: #49769c; }
+.ob-inputs button:first-child { border-radius: 5px 0 0 5px; }
+.ob-inputs button:last-child { border-radius: 0 5px 5px 0; }
+.ob-inputs input { font-size: 14px; padding: 5px; width: 80px; letter-spacing: normal; text-align: right; }
+.ob-simulator dl { display: grid; grid-template-columns: auto 1fr; gap: 4px; margin: 9px 8px; padding-top: 7px; border-top: 1px solid #283549; }
+.ob-simulator dt { color: #aab8c7; }
+.ob-simulator dd { text-align: right; font-weight: 600; margin: 0; overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  .ob-inputs input { font-size: 16px; }
+  .ob-simulator summary { padding: 11px; }
+}
