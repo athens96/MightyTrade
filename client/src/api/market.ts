@@ -119,12 +119,12 @@ export const marketApi = {
     return data
   },
   cacheStats: () => api<OhlcvCacheStats>('/market/cache/stats', { cache: 'no-store' }),
-  warnings: (market: Market, symbol: string) =>
-    api<{ items: StockWarning[] }>(`/market/warnings?${new URLSearchParams({ market, symbol })}`),
+  warnings: (market: Market, symbol: string, signal?: AbortSignal) =>
+    api<{ items: StockWarning[] }>(`/market/warnings?${new URLSearchParams({ market, symbol })}`, { signal }),
   investorFlow: (symbol: string, count = 20, signal?: AbortSignal) =>
     api<{ records: FlowRecord[] }>(`/market/investor-flow?${new URLSearchParams({ symbol, count: String(count) })}`, { signal }),
-  orderbook: (market: Market, symbol: string) =>
-    api<{ orderbook: OrderBook; trades: Tick[] }>(`/market/orderbook?${new URLSearchParams({ market, symbol })}`, { cache: 'no-store' }),
+  orderbook: (market: Market, symbol: string, signal?: AbortSignal) =>
+    api<{ orderbook: OrderBook; trades: Tick[] }>(`/market/orderbook?${new URLSearchParams({ market, symbol })}`, { cache: 'no-store', signal }),
   candles: async (market: Market, symbol: string, interval: Interval, limit = 200, signal?: AbortSignal) => {
     const data = await api<{ market: Market; symbol: string; interval: Interval; candles: Candle[]; provider: string }>(
       `/market/candles?${new URLSearchParams({ market, symbol, interval, limit: String(limit) })}`,

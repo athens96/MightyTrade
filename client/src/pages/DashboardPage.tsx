@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { ApiError } from '../api/client'
-import { marketApi, type StockWarning } from '../api/market'
+import { marketApi } from '../api/market'
+import { useMarketResource } from '../hooks/useMarketResource'
+import { useVisibleTime } from '../hooks/useVisibleTime'
+import { applyCurrentPrice } from '../lib/marketStream'
+import { changeOf, signed } from '../lib/marketDesk'
+import { sourceName } from '../lib/researchHub'
 import MarketBar from '../components/dashboard/MarketBar'
 import SidePanel from '../components/dashboard/SidePanel'
 import WatchCandle from '../components/dashboard/WatchCandle'
@@ -26,6 +31,7 @@ import { FEATURE_GUIDES } from '../lib/featureGuides'
 import { investingUrl } from '../lib/externalLinks'
 import {
   computeSelectedQuoteFallbackMs,
+  WS_TICK_FRESH_MS,
   mergeRealtimeTick,
   seedQuoteFromWatch,
   shouldPauseBackgroundOnError,
@@ -54,6 +60,7 @@ function fmtClock(ts: number | null): string {
 export default function DashboardPage() {
   const {
     overview,
+    brokerRevision,
     watchlist,
     watchlistError,
     bots,
@@ -94,7 +101,8 @@ export default function DashboardPage() {
 
   const selectedMarket = selected?.market
   const selectedSymbol = selected?.symbol
-  const chartDataKey = selectedMarket && selectedSymbol ? `${selectedMarket}:${selectedSymbol}:${interval}` : ''
+  const stockId = selectedMarket && selectedSymbol ? `${brokerRevision}:${selectedMarket}:${selectedSymbol}` : ''
+  const chartDataKey = stockId ? `${stockId}:${interval}` : ''
   const [fitSeq, setFitSeq] = useState(0)
   const [candlesState, setCandlesState] = useState<{ key: string; candles: Candle[]; provider: string }>(() => {
     const cached = selectedMarket && selectedSymbol ? getCachedCandles(selectedMarket, selectedSymbol, interval) : null
@@ -104,11 +112,12 @@ export default function DashboardPage() {
       provider: cached?.provider ?? '',
     }
   })
-  const [quote, setQuote] = useState<Quote | null>(() =>
-    selected ? seedQuoteFromWatch(selected.market, selected.symbol, quotesByMarket[selected.market]?.[selected.symbol]) : null,
-  )
-  const [selectedQuoteAt, setSelectedQuoteAt] = useState<number | null>(null)
-  const [warnings, setWarnings] = useState<StockWarning[]>([])
+  const [snapshot, setSnapshot] = useState<{ key: string; quote: Quote } | null>(null)
+  const quote = snapshot?.key === stockId ? snapshot.quote : null
+  const selectedQuoteAt = quote?.receivedAt
+  const refetchQuote = useRef<(() => void) | null>(null)
+  const [quoteError, setQuoteError] = useState('')
+  const [chartError, setChartError] = useState('')
   const [error, setError] = useState('')
   const [needsKey, setNeedsKey] = useState(false)
   const [query, setQuery] = useState('')
@@ -194,7 +203,7 @@ export default function DashboardPage() {
   }, [market, items, botStocks.real, botStocks.virtual, selected, setSelectedForMarket])
 
   // Live orderbook/ticks for the selected symbol; the latest tick drives header, watchlist row, and last candle.
-  const live = useRealtime(selectedMarket, selectedSymbol)
+  const live = useRealtime(selectedMarket, selectedSymbol, brokerRevision)
   const lastTickAtRef = useRef<number | null>(null)
   lastTickAtRef.current = live.lastTickAt
   const streamStateRef = useRef(live.state)
@@ -205,11 +214,11 @@ export default function DashboardPage() {
 
   // Decoupled fast real-time quote fetch for the clicked/selected stock (never blocked by candles!).
   useEffect(() => {
-    if (!selectedMarket || !selectedSymbol) {
-      setQuote(null)
-      setSelectedQuoteAt(null)
-      return
-    }
+    setQuoteError('')
+    setNeedsKey(false)
+    setSnapshot(null)
+    if (!selectedMarket || !selectedSymbol) return
+    const controller = new AbortController()
     let cancelled = false
     let busy = false
     let paused = false
@@ -217,26 +226,25 @@ export default function DashboardPage() {
 
     // Immediately show pre-warmed watchlist quote so clicking a stock has 0ms blank flash.
     const seeded = seedQuoteFromWatch(selectedMarket, selectedSymbol, quotesByMarketRef.current[selectedMarket]?.[selectedSymbol])
-    setQuote(seeded)
-    setSelectedQuoteAt(null)
+    if (seeded) setSnapshot({ key: stockId, quote: seeded })
 
     const fetchQuote = async () => {
       if (cancelled || busy || paused) return
       busy = true
       try {
-        const { quote: fresh } = await marketApi.quote(selectedMarket, selectedSymbol)
+        const started = Date.now()
+        const { quote: fresh } = await marketApi.quote(selectedMarket, selectedSymbol, controller.signal)
         if (cancelled) return
-        const now = Date.now()
-        setQuote(fresh)
-        setSelectedQuoteAt(now)
+        if (lastTickAtRef.current && lastTickAtRef.current > started) return
+        setSnapshot(prev => prev?.key === stockId && prev.quote.time > fresh.time ? prev : { key: stockId, quote: fresh })
         upsertQuote(selectedMarket, fresh, true)
-        setError('')
+        setQuoteError('')
         setNeedsKey(false)
       } catch (e) {
         if (cancelled) return
         if (e instanceof ApiError && e.code === 'toss_credentials_required') setNeedsKey(true)
         if (shouldPauseBackgroundOnError(e)) paused = true
-        setError(e instanceof Error ? e.message : '시세 조회 실패')
+        setQuoteError(e instanceof Error ? e.message : '시세 조회 실패')
       } finally {
         busy = false
       }
@@ -264,7 +272,13 @@ export default function DashboardPage() {
       }, delay)
     }
 
-    fetchQuote().finally(scheduleNext)
+    refetchQuote.current = () => {
+      if (busy) return
+      paused = false
+      window.clearTimeout(timer)
+      fetchQuote().finally(scheduleNext)
+    }
+    refetchQuote.current()
 
     const onVisible = () => {
       if (document.visibilityState === 'visible') fetchQuote()
@@ -272,10 +286,12 @@ export default function DashboardPage() {
     document.addEventListener('visibilitychange', onVisible)
     return () => {
       cancelled = true
+      controller.abort()
+      refetchQuote.current = null
       if (timer !== undefined) window.clearTimeout(timer)
       document.removeEventListener('visibilitychange', onVisible)
     }
-  }, [selectedMarket, selectedSymbol, upsertQuote])
+  }, [selectedMarket, selectedSymbol, stockId, upsertQuote])
 
   // Decoupled chart candles loader with instant LRU cache hydration and periodic refresh.
   useEffect(() => {
@@ -283,7 +299,9 @@ export default function DashboardPage() {
       setCandlesState({ key: '', candles: [], provider: '' })
       return
     }
-    const targetKey = `${selectedMarket}:${selectedSymbol}:${interval}`
+    const targetKey = chartDataKey
+    const controller = new AbortController()
+    setChartError('')
     let cancelled = false
     let busy = false
     let lastFetch = 0
@@ -301,18 +319,17 @@ export default function DashboardPage() {
       busy = true
       lastFetch = Date.now()
       marketApi
-        .candles(selectedMarket, selectedSymbol, interval, CHART_LIMIT)
+        .candles(selectedMarket, selectedSymbol, interval, CHART_LIMIT, controller.signal)
         .then((c) => {
           if (cancelled) return
           setCandlesState({ key: targetKey, candles: c.candles, provider: c.provider })
           putCachedCandles(selectedMarket, selectedSymbol, interval, c.candles, c.provider)
-          setError('')
-          setNeedsKey(false)
+          setChartError('')
         })
         .catch((e) => {
           if (cancelled) return
-          setNeedsKey(e instanceof ApiError && e.code === 'toss_credentials_required')
-          setError(e.message)
+          if (e instanceof ApiError && e.code === 'toss_credentials_required') setNeedsKey(true)
+          setChartError(e.message)
         })
         .finally(() => {
           busy = false
@@ -333,17 +350,18 @@ export default function DashboardPage() {
         : undefined
     return () => {
       cancelled = true
+      controller.abort()
       document.removeEventListener('visibilitychange', onVisible)
       if (timer !== undefined) window.clearInterval(timer)
     }
-  }, [selectedMarket, selectedSymbol, interval, refreshMs, getCachedCandles, putCachedCandles])
+  }, [chartDataKey, selectedMarket, selectedSymbol, interval, refreshMs, getCachedCandles, putCachedCandles])
 
   // If the pre-warmed watchlist poll lands before the first single-quote response, immediately seed the header.
   useEffect(() => {
     if (!selectedMarket || !selectedSymbol || quote !== null) return
     const seeded = seedQuoteFromWatch(selectedMarket, selectedSymbol, quotesByMarket[selectedMarket]?.[selectedSymbol])
-    if (seeded) setQuote(seeded)
-  }, [selectedMarket, selectedSymbol, quote, quotesByMarket])
+    if (seeded) setSnapshot({ key: stockId, quote: seeded })
+  }, [selectedMarket, selectedSymbol, stockId, quote, quotesByMarket])
 
   // Debounced symbol search (KR: 코드/종목명, US: 티커/한글명).
   useEffect(() => {
@@ -383,41 +401,25 @@ export default function DashboardPage() {
     if (selected?.symbol === item.symbol) setSelected(next.find((w) => w.market === market) ?? null)
   }
 
-  const fmt = (n: number) => n.toLocaleString(undefined, { maximumFractionDigits: 2 })
-
-  const prevClose = quote ? (quote.prev_close ?? quote.price - quote.change) : null
-  const lastTick = live.ticks[0]
-  const shown = useMemo<Quote | null>(
-    () => mergeRealtimeTick(quote, lastTick, selectedMarket, selectedSymbol),
-    [quote, lastTick, selectedMarket, selectedSymbol],
-  )
-
-  // Keep the sidebar row synchronized with live WebSocket trade ticks for the selected symbol.
-  useEffect(() => {
-    if (!selectedMarket || !shown || !live.lastTickAt) return
-    upsertQuote(selectedMarket, shown, false)
-  }, [selectedMarket, shown, live.lastTickAt, upsertQuote])
-
-  // Reflect live selected price into the rightmost chart candle so the chart never feels frozen between polls.
-  const liveCandles = useMemo(() => {
-    if (!shown || candles.length === 0) return candles
-    const last = candles[candles.length - 1]
-    const px = shown.price
-    if (last.close === px && last.high >= px && last.low <= px) return candles
-    const patched: Candle = {
-      ...last,
-      close: px,
-      high: Math.max(last.high, px),
-      low: Math.min(last.low, px),
-    }
-    return [...candles.slice(0, -1), patched]
-  }, [candles, shown])
+  const prevClose = quote?.prev_close && quote.prev_close > 0 ? quote.prev_close : null
+  const lastTick = live.lastTickAt != null ? live.ticks[0] : undefined
+  const shown = useMemo(() => mergeRealtimeTick(quote, lastTick, selectedMarket, selectedSymbol, live.lastTickAt ?? 0),
+    [quote, lastTick, selectedMarket, selectedSymbol, live.lastTickAt])
+  const changePct = changeOf(shown ?? undefined)
+  const now = useVisibleTime(5_000)
 
   useEffect(() => {
-    setWarnings([])
-    if (!selectedMarket || !selectedSymbol) return
-    marketApi.warnings(selectedMarket, selectedSymbol).then((r) => setWarnings(r.items)).catch(() => undefined)
-  }, [selectedMarket, selectedSymbol])
+    if (selectedMarket && shown && shown !== quote && live.lastTickAt) upsertQuote(selectedMarket, shown)
+  }, [selectedMarket, shown, quote, live.lastTickAt, upsertQuote])
+
+  const liveCandles = useMemo(() => applyCurrentPrice(candles, shown, interval, provider),
+    [candles, shown, interval, provider])
+
+  const loadWarnings = useCallback((signal: AbortSignal) => selectedMarket && selectedSymbol
+    ? marketApi.warnings(selectedMarket, selectedSymbol, signal).then(r => r.items)
+    : Promise.resolve([]), [selectedMarket, selectedSymbol])
+  const warningData = useMarketResource(stockId || null, loadWarnings)
+  const warnings = warningData.data ?? []
 
   const botOverlay = useMemo(
     () => (selected ? extractBotChartOverlay(bots, selected.market, selected.symbol) : { real: [], virtual: [] }),
@@ -446,16 +448,7 @@ export default function DashboardPage() {
     refreshBots(true)
     refreshMarketQuotes(market, true)
     refreshOverview(true)
-    if (selectedMarket && selectedSymbol) {
-      marketApi
-        .quote(selectedMarket, selectedSymbol)
-        .then(({ quote: fresh }) => {
-          setQuote(fresh)
-          setSelectedQuoteAt(Date.now())
-          upsertQuote(selectedMarket, fresh, true)
-        })
-        .catch(() => undefined)
-    }
+    refetchQuote.current?.()
   }
 
   const renderBotStockRow = (b: BotMarketStock) => {
@@ -465,7 +458,7 @@ export default function DashboardPage() {
         : quotes[b.symbol]
     const livePx = !rowQuote?.error ? rowQuote?.price : undefined
     const holdRet = b.held && b.avgEntryPrice && livePx ? (livePx / b.avgEntryPrice - 1) * 100 : null
-    const chg = rowQuote?.change ?? 0
+    const chg = changeOf(rowQuote) ?? 0
     const chgCls = chg > 0 ? 'up' : chg < 0 ? 'down' : 'muted'
     const displayName =
       b.name && b.name.toUpperCase() !== b.symbol.toUpperCase()
@@ -500,8 +493,7 @@ export default function DashboardPage() {
             </span>
             {livePx !== undefined && (
               <span className={`small bot-wl-chg ${chgCls}`}>
-                {chg >= 0 ? '+' : ''}
-                {(rowQuote?.change_pct ?? 0).toFixed(2)}%
+                {signed(changeOf(rowQuote))}
               </span>
             )}
           </div>
@@ -520,35 +512,22 @@ export default function DashboardPage() {
   const latestSelectedAt = Math.max(live.lastTickAt ?? 0, selectedQuoteAt ?? 0) || null
   const liveBadge = useMemo(() => {
     if (!selected) return null
-    if (live.state === 'connected' && live.lastTickAt !== null) {
-      return {
-        tone: 'live',
-        text: '실시간',
-        tip: `증권사 실시간 체결 스트림으로 즉시 반영 중입니다 (최근 ${fmtClock(live.lastTickAt)})`,
-      }
+    if (shown?.provider === 'mock' || provider === 'mock') {
+      return { tone: 'idle', text: '모의 시세', tip: '화면 연습용으로 만들어진 가격입니다.' }
     }
-    if (live.state === 'connected') {
-      return {
-        tone: 'live',
-        text: '실시간',
-        tip: `실시간 스트림 연결됨 · 체결 대기 중에도 선택한 종목 시세를 ${selectedMarketOpen ? '3초' : '15초'}마다 자동 확인합니다${latestSelectedAt ? ` (최근 ${fmtClock(latestSelectedAt)})` : ''}`,
-      }
+    if (live.state === 'connected' && live.lastTickAt != null && now - live.lastTickAt < WS_TICK_FRESH_MS) {
+      return { tone: 'live', text: '체결 수신', tip: `최근 체결을 ${fmtClock(live.lastTickAt)}에 받았습니다.` }
     }
-    if (selectedMarketOpen) {
-      return {
-        tone: 'poll',
-        text: '실시간 3초',
-        tip: `선택한 종목의 최신 시세를 3초마다 빠르게 갱신 중입니다${latestSelectedAt ? ` (최근 ${fmtClock(latestSelectedAt)})` : ''}`,
-      }
-    }
+    const seconds = selectedMarketOpen ? 3 : 15
+    const stale = quoteError || (latestSelectedAt && now - latestSelectedAt > Math.max(seconds * 3000, 20_000))
     return {
-      tone: 'idle',
-      text: '최신 시세',
-      tip: `장 마감 시간대입니다 · 선택한 종목을 15초마다 확인합니다${latestSelectedAt ? ` (최근 ${fmtClock(latestSelectedAt)})` : ''}`,
+      tone: stale ? 'idle' : 'poll',
+      text: stale ? '시세 지연' : `${seconds}초 조회`,
+      tip: latestSelectedAt ? `마지막 수신 ${fmtClock(latestSelectedAt)} · 증권사 시세는 지연될 수 있습니다.` : '선택한 종목의 시세를 확인하고 있습니다.',
     }
-  }, [selected, live.state, live.lastTickAt, selectedMarketOpen, latestSelectedAt])
+  }, [selected, live.state, live.lastTickAt, selectedMarketOpen, latestSelectedAt, now, quoteError, shown?.provider, provider])
 
-  const shownError = error || watchlistError
+  const shownError = error || quoteError || chartError || watchlistError
 
   return (
     <div className="dashboard">
@@ -693,10 +672,8 @@ export default function DashboardPage() {
             </a>
           )}
           {shown && (
-            <span className={shown.change >= 0 ? 'up' : 'down'}>
-              {fmt(shown.price)} {shown.currency} ({shown.change >= 0 ? '+' : ''}
-              {fmt(shown.change)}, {shown.change >= 0 ? '+' : ''}
-              {fmt(shown.change_pct)}%)
+            <span className={changePct === null || !changePct ? '' : changePct > 0 ? 'up' : 'down'}>
+              {fmtMarketPx(shown.price)} {shown.currency} {changePct === null ? '(전일가 없음)' : `(${signed(changePct)})`}
             </span>
           )}
           {liveBadge && (
@@ -705,6 +682,7 @@ export default function DashboardPage() {
               {liveBadge.text}
             </span>
           )}
+          {warningData.error && <span className="small muted" title={warningData.error}>투자 경고 확인 불가</span>}
           {warnings.map((w) => (
             <span key={w.type} className={`badge-warn ${w.level}`} title={w.end ? `${w.start ?? ''} ~ ${w.end}` : w.start ?? ''}>
               ⚠ {w.label}
@@ -828,11 +806,11 @@ export default function DashboardPage() {
           priceLines={chartBotArtifacts.priceLines}
           markers={chartBotArtifacts.markers}
         />
-        <p className="muted small">data: {provider}</p>
+        <p className="muted small">차트 출처 {sourceName(provider)}{latestSelectedAt && ` · 시세 수신 ${fmtClock(latestSelectedAt)}`}</p>
         <FeatureGuideBox guide={FEATURE_GUIDES.dashboard} />
       </section>
       {selected && (
-        <SidePanel market={selected.market} symbol={selected.symbol} name={selectedDisplayName} lastPrice={shown?.price ?? null} book={live.book} ticks={live.ticks} state={live.state} prevClose={prevClose} />
+        <SidePanel key={stockId} market={selected.market} symbol={selected.symbol} name={selectedDisplayName} lastPrice={shown?.price ?? null} book={live.book} ticks={live.ticks} state={live.state} prevClose={prevClose} />
       )}
     </div>
   )
@@ -857,16 +835,13 @@ function WatchPrice({ q, market }: { q?: WatchQuote; market: Market }) {
   if (!q) return <div className="wl-right muted small">…</div>
   if (q.error || q.price === undefined) return <div className="wl-right muted small" title={q.error}>-</div>
   const fmt = priceFormatter(market)
-  const ch = q.change ?? 0
+  const ch = changeOf(q) ?? 0
   const cls = ch > 0 ? 'up' : ch < 0 ? 'down' : 'muted'
-  const sign = ch > 0 ? '+' : ''
   return (
     <div className={`wl-right${flash ? ` wl-flash-${flash}` : ''}`}>
       <span className="wl-price">{fmt(q.price)}</span>
       <span className={`small ${cls}`}>
-        {sign}
-        {fmt(ch)} {sign}
-        {(q.change_pct ?? 0).toFixed(2)}%
+        {signed(changeOf(q))}
       </span>
     </div>
   )

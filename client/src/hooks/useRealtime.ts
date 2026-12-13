@@ -1,72 +1,85 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { marketApi, type OrderBook, type Tick } from '../api/market'
 import type { Market } from '../api/types'
+import { parseBook, parseTick, tradeMillis } from '../lib/marketStream'
 
 export type StreamState = 'connecting' | 'connected' | 'reconnecting' | 'unavailable'
 
-/** Orderbook + trade ticks: REST snapshot first, then live updates via the server's SSE relay. */
-export function useRealtime(market: Market | undefined, symbol: string | undefined) {
-  const [book, setBook] = useState<OrderBook | null>(null)
-  const [ticks, setTicks] = useState<Tick[]>([]) // newest first
-  const [state, setState] = useState<StreamState>('connecting')
-  const [lastTickAt, setLastTickAt] = useState<number | null>(null)
-  const [lastOrderbookAt, setLastOrderbookAt] = useState<number | null>(null)
-  const streamConnectedRef = useRef(false)
+interface WireData {
+  key: string
+  book: OrderBook | null
+  ticks: Tick[]
+  state: StreamState
+  lastTickAt: number | null
+  lastOrderbookAt: number | null
+}
+
+function empty(key: string): WireData {
+  return { key, book: null, ticks: [], state: 'connecting', lastTickAt: null, lastOrderbookAt: null }
+}
+
+function readEvent(event: MessageEvent): unknown {
+  try { return JSON.parse(event.data) } catch { return null }
+}
+
+export function useRealtime(market: Market | undefined, symbol: string | undefined, brokerRevision: number) {
+  const key = [brokerRevision, market, symbol].join(':')
+  const [data, setData] = useState(() => empty(key))
 
   useEffect(() => {
+    setData(empty(key))
     if (!market || !symbol) return
-    let closed = false
-    streamConnectedRef.current = false
-    setBook(null)
-    setTicks([])
-    setState('connecting')
-    setLastTickAt(null)
-    setLastOrderbookAt(null)
+    const controller = new AbortController()
+    const { signal } = controller
+    const update = (fn: (prev: WireData) => WireData) => {
+      if (!signal.aborted) setData(prev => prev.key === key ? fn(prev) : prev)
+    }
 
-    marketApi
-      .orderbook(market, symbol)
-      .then((r) => {
-        if (closed) return
-        setBook(r.orderbook)
-        setTicks((prev) => (prev.length > 0 ? prev : r.trades))
-        setLastOrderbookAt(Date.now())
-      })
-      .catch(() => {
-        // Only mark unavailable if SSE hasn't already connected
-        if (!closed && !streamConnectedRef.current) setState('unavailable')
-      })
+    marketApi.orderbook(market, symbol, signal).then(result => {
+      const book = parseBook(result.orderbook, market, symbol)
+      const ticks = (Array.isArray(result.trades) ? result.trades : []).map(item => parseTick(item, market, symbol))
+        .filter((t): t is Tick => !!t).slice(0, 60)
+      const now = Date.now()
+      // A slow initial request must never replace a newer streaming book or tick.
+      update(prev => ({ ...prev, book: prev.book ?? book, ticks: prev.lastTickAt ? prev.ticks : ticks,
+        lastOrderbookAt: prev.lastOrderbookAt ?? (book ? now : null) }))
+    }).catch(() => {
+      update(prev => prev.state === 'connecting' ? { ...prev, state: 'unavailable' } : prev)
+    })
 
     const es = new EventSource(`/api/realtime/stream?${new URLSearchParams({ market, symbol })}`)
-    es.addEventListener('status', (e) => {
-      if (closed) return
-      const next = (JSON.parse((e as MessageEvent).data).state as StreamState) ?? 'connected'
-      streamConnectedRef.current = next === 'connected'
-      setState(next)
+    es.addEventListener('status', e => {
+      const msg = readEvent(e)
+      if (!msg || typeof msg !== 'object' || !('state' in msg)) return
+      const { state } = msg
+      if (state === 'connected' || state === 'connecting' || state === 'reconnecting' || state === 'unavailable') {
+        update(prev => ({ ...prev, state }))
+      }
     })
-    es.addEventListener('orderbook', (e) => {
-      if (closed) return
-      setBook(JSON.parse((e as MessageEvent).data))
-      setLastOrderbookAt(Date.now())
+    es.addEventListener('orderbook', e => {
+      const book = parseBook(readEvent(e), market, symbol)
+      if (!book) return
+      const now = Date.now()
+      const time = tradeMillis(book.timestamp)
+      update(prev => time != null && time < (tradeMillis(prev.book?.timestamp) ?? 0)
+        ? prev : { ...prev, book, lastOrderbookAt: now })
     })
-    es.addEventListener('trade', (e) => {
-      if (closed) return
-      const t = JSON.parse((e as MessageEvent).data) as Tick
-      setTicks((prev) => [t, ...prev].slice(0, 60))
-      setLastTickAt(Date.now())
+    es.addEventListener('trade', e => {
+      const t = parseTick(readEvent(e), market, symbol)
+      if (!t) return
+      const now = Date.now()
+      const time = tradeMillis(t.timestamp)
+      update(prev => time != null && time < (tradeMillis(prev.ticks[0]?.timestamp) ?? 0)
+        ? prev : { ...prev, ticks: [t, ...prev.ticks].slice(0, 60), lastTickAt: now })
     })
     es.onerror = () => {
-      if (closed) return
-      streamConnectedRef.current = false
-      // EventSource retries by itself; CLOSED means the server refused (e.g. no broker key / mock provider)
-      if (es.readyState === EventSource.CLOSED) setState('unavailable')
-      else setState('reconnecting')
+      const state = es.readyState === EventSource.CLOSED ? 'unavailable' : 'reconnecting'
+      update(prev => ({ ...prev, state }))
     }
     return () => {
-      closed = true
-      streamConnectedRef.current = false
+      controller.abort()
       es.close()
     }
-  }, [market, symbol])
-
-  return { book, ticks, state, lastTickAt, lastOrderbookAt }
+  }, [key, market, symbol])
+  return data.key === key ? data : empty(key)
 }

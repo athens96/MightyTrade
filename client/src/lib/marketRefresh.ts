@@ -1,6 +1,7 @@
 import type { Tick } from '../api/market'
 import type { Market, Quote, WatchQuote } from '../api/types'
 import type { StreamState } from '../hooks/useRealtime'
+import { tradeMillis } from './marketStream'
 
 export const QUOTE_REFRESH_OPTIONS = [10_000, 20_000, 30_000, 60_000, 0] as const
 export type RefreshMs = (typeof QUOTE_REFRESH_OPTIONS)[number]
@@ -100,6 +101,13 @@ export function findMissingQuoteSymbols(
   return missing
 }
 
+/** Never let a delayed poll roll the displayed trade back or re-time an old quote. */
+export function superseded(prev: WatchQuote | undefined, next: WatchQuote, start: number): boolean {
+  if (!prev || prev.error || prev.provider && next.provider && prev.provider !== next.provider) return false
+  if ((prev.receivedAt ?? 0) > start) return true
+  return prev.time != null && next.time != null && prev.time > next.time
+}
+
 /** Immediately seed the chart header quote from the already-fetched watchlist row (zero blank flash). */
 export function seedQuoteFromWatch(
   market: Market,
@@ -107,10 +115,14 @@ export function seedQuoteFromWatch(
   row: WatchQuote | undefined,
   nowMs = Date.now(),
 ): Quote | null {
-  if (!row || row.error || row.price === undefined || !Number.isFinite(row.price)) return null
+  if (!row || row.error || row.price === undefined || !Number.isFinite(row.price) || row.price <= 0 ||
+    row.symbol !== symbol || (row.market && row.market !== market) ||
+    (row.currency && row.currency !== (market === 'KR' ? 'KRW' : 'USD'))) return null
   return {
     market,
     symbol,
+    provider: row.provider,
+    receivedAt: row.receivedAt,
     name: row.name,
     price: row.price,
     change: row.change ?? 0,
@@ -135,7 +147,13 @@ export function mergeRealtimeTick(
   symbol?: string,
   nowMs = Date.now(),
 ): Quote | null {
+  if (base && ((market && market !== base.market) || (symbol && symbol !== base.symbol))) return null
   if (!tick || !Number.isFinite(tick.price) || tick.price <= 0) return base
+  const currency = (market ?? base?.market) === 'KR' ? 'KRW' : 'USD'
+  if (tick.currency !== currency) return base
+  const eventMs = tradeMillis(tick.timestamp)
+  const time = Math.floor((eventMs ?? nowMs) / 1000)
+  if (base && ((eventMs !== null && time < base.time) || (base.receivedAt && nowMs < base.receivedAt))) return base
   const px = tick.price
   if (!base) {
     if (!market || !symbol) return null
@@ -145,23 +163,16 @@ export function mergeRealtimeTick(
       price: px,
       change: 0,
       change_pct: 0,
-      currency: tick.currency || (market === 'KR' ? 'KRW' : 'USD'),
-      time: Math.floor(nowMs / 1000),
+      currency, time, receivedAt: nowMs,
     }
   }
-  const derivedPrev =
-    base.prev_close !== undefined && base.prev_close > 0
-      ? base.prev_close
-      : base.price > 0 && Number.isFinite(base.change) && base.price - base.change > 0
-        ? base.price - base.change
-        : null
-  const change = derivedPrev ? px - derivedPrev : base.change
-  const change_pct = derivedPrev ? (px / derivedPrev - 1) * 100 : base.change_pct
+  const prev = base.prev_close && base.prev_close > 0 ? base.prev_close : null
   return {
     ...base,
+    time, receivedAt: nowMs,
     price: px,
-    change,
-    change_pct,
+    change: prev ? px - prev : 0,
+    change_pct: prev ? (px / prev - 1) * 100 : 0,
     high: base.high !== undefined ? Math.max(base.high, px) : undefined,
     low: base.low !== undefined ? Math.min(base.low, px) : undefined,
   }

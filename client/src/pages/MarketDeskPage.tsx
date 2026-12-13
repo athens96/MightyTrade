@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { useVisibleTime } from '../hooks/useVisibleTime'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { marketApi } from '../api/market'
 import type { WatchItem, WatchQuote } from '../api/types'
@@ -21,19 +22,6 @@ function openSearch() {
   window.dispatchEvent(new Event('mt:search'))
 }
 
-function useVisibleTime() {
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    const tick = () => { if (!document.hidden) setNow(Date.now()) }
-    const timer = window.setInterval(tick, 10_000)
-    document.addEventListener('visibilitychange', tick)
-    return () => {
-      window.clearInterval(timer)
-      document.removeEventListener('visibilitychange', tick)
-    }
-  }, [])
-  return now
-}
 
 function QuoteStrip({ stock, quote, stale }: { stock: WatchItem; quote?: WatchQuote; stale: boolean }) {
   const { watchlist, watchlistReady, saveWatchlist, refreshMarketQuotes, refreshingQuotesByMarket } = useMarketData()

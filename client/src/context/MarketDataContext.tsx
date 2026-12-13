@@ -15,6 +15,7 @@ import {
   nextRefreshPref,
   REFRESH_PREF_KEY,
   shouldPauseBackgroundOnError,
+  superseded,
   type RefreshMs,
 } from '../lib/marketRefresh'
 
@@ -170,8 +171,8 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
 
   const upsertQuote = useCallback((market: Market, q: Quote, touchTimestamp = false) => {
     if (q.market !== market || !Number.isFinite(q.price) || q.price <= 0) return
-    const now = Date.now()
-    setQuotesByMarket((prev) => ({
+    const now = q.receivedAt ?? Date.now()
+    setQuotesByMarket((prev) => superseded(prev[market][q.symbol], q, now) ? prev : ({
       ...prev,
       [market]: {
         ...prev[market],
@@ -275,7 +276,8 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
       quotesRetryTimerRef.current[market] = undefined
     }
     quotesBusyRef.current[market] = true
-    lastQuoteFetchRef.current[market] = Date.now()
+    const started = Date.now()
+    lastQuoteFetchRef.current[market] = started
     setRefreshingQuotesByMarket((prev) => ({ ...prev, [market]: true }))
     try {
       const { items: rows, provider } = await marketApi.quotes(market, key.split(','))
@@ -285,6 +287,7 @@ export function MarketDataProvider({ children }: { children: ReactNode }) {
         const merged = { ...prev[market] }
         for (const q of rows) {
           if (q.market && q.market !== market) continue
+          if (superseded(merged[q.symbol], { ...q, provider }, started)) continue
           merged[q.symbol] = { ...q, provider, receivedAt: now }
         }
         quotesByMarketRef.current = { ...quotesByMarketRef.current, [market]: merged }
