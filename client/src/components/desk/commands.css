@@ -18,6 +18,8 @@
 }
 .commands-list button[aria-selected=true] { background: #20374a; }
 .commands-list span { font-size: 12px; color: #63e4d2; flex: none; }
+.commands-list .commands-destination { margin-left: auto; white-space: nowrap; }
+.commands-destination + i { margin-left: 0; }
 .commands-list b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
 .commands-list small, .commands-tip { color: #9db1c8; }
 .commands-list i { margin-left: auto; visibility: hidden; }
@@ -25,7 +27,13 @@
 .commands-tip { font-size: 12px; padding: 9px 16px; border-top: 1px solid #253547; }
 @media (max-width: 520px) {
   .market-commands { top: max(12px, env(safe-area-inset-top)); }
+  .commands-list button { gap: 7px; padding-inline: 6px; }
+  .commands-list i { display: none; }
   .commands-head { gap: 6px; padding: 8px; }
   .commands-head button { padding: 6px 7px; }
   .commands-head input::placeholder { font-size: 13px; }
+}
+@media (max-width: 390px) {
+  .commands-head { display: grid; grid-template-columns: 1fr auto; }
+  .commands-head input { grid-column: 1 / -1; grid-row: 2; width: 100%; box-sizing: border-box; }
 }
