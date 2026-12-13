@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { tradingApi, type Submission } from '../../api/trading'
 import { useMarketResource } from '../../hooks/useMarketResource'
+import { destinationLabel } from '../../lib/orderGuard'
 import { priceFormatter } from '../chart/format'
 
 const labels: Record<Submission['status'], string> = {
@@ -13,7 +14,7 @@ const dateFormat = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', mo
 
 function Receipt({ row }: { row: Submission }) {
   const at = row.created_at ? Date.parse(row.created_at) : NaN
-  const broker = row.broker === 'toss' ? '토스' : row.broker === 'kiwoom' ? '키움' : '—'
+  const broker = destinationLabel(row.destination) ?? (row.broker === 'toss' ? '토스' : row.broker === 'kiwoom' ? '키움 · 구분 미확인' : '—')
   const value = row.estimated_value
   const total = value != null && Number.isFinite(value) && (row.market === 'US' || row.market === 'KR')
     ? (row.market === 'KR' ? priceFormatter('KR')(value) + '원' : '$' + priceFormatter('US')(value)) : '—'

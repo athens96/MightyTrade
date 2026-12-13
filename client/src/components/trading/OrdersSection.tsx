@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ORDER_STATUS, tradingApi, type Order, type TradingStatus } from '../../api/trading'
 import { priceFormatter } from '../chart/format'
 import { useMarketResource } from '../../hooks/useMarketResource'
-import { isUnlocked, remainingShares, roundQuote } from '../../lib/orderGuard'
+import { destinationLabel, isUnlocked, remainingShares, roundQuote } from '../../lib/orderGuard'
 import UnlockBar from './UnlockBar'
 
 const time = (raw: string | undefined) => {
@@ -59,7 +59,7 @@ export default function OrdersSection({ nameOf, revision }: { nameOf: (symbol: s
     const amount = price * quantity
     const highValue = o.currency === 'KRW' && amount >= 100_000_000
     const total = priceFormatter(o.currency === 'KRW' ? 'KR' : 'US')(amount)
-    if (!confirm(`${o.symbol} ${o.side === 'BUY' ? '매수' : '매도'} 주문의 남은 ${quantity}주를 1주당 ${price}${unit}으로 정정할까요?\n수수료 전 총액 ${total}${unit}`)) return
+    if (!confirm(`${destinationLabel(o.destination)}\n${o.symbol} ${o.side === 'BUY' ? '매수' : '매도'} 주문의 남은 ${quantity}주를 1주당 ${price}${unit}으로 정정할까요?\n수수료 전 총액 ${total}${unit}`)) return
     if (highValue && !confirm('1억 원 이상 고액 정정입니다. 총액과 수량을 다시 확인하셨나요?')) return
     if (!isUnlocked(trading)) return setAction('거래 잠금이 다시 설정되었습니다.')
     void act(o, () => tradingApi.modify(o, { price, quantity, order_type: 'LIMIT', confirm_high_value: highValue }))
@@ -95,7 +95,7 @@ export default function OrdersSection({ nameOf, revision }: { nameOf: (symbol: s
           <tbody>
             {items?.map((o, i) => {
               const fmt = priceFormatter(o.currency === 'KRW' ? 'KR' : 'US')
-              const open = status === 'OPEN' && !error && !loading && !!o.edit_token
+              const open = status === 'OPEN' && !error && !loading && !!o.edit_token && !!destinationLabel(o.destination)
                 && ['BUY', 'SELL'].includes(o.side) && ['KRW', 'USD'].includes(o.currency) && remainingShares(o) != null
               const filledQty = o.execution?.filledQuantity ?? o.filledQuantity ?? 0
               const filledPx = o.execution?.averageFilledPrice ?? o.averageFilledPrice
@@ -113,7 +113,7 @@ export default function OrdersSection({ nameOf, revision }: { nameOf: (symbol: s
                       <button className="link" title="아직 체결되지 않은 지정가 주문의 희망 가격을 변경합니다 (거래 잠금 해제 필요)" disabled={busy || !isUnlocked(trading)} onClick={() => modify(o)}>정정</button>
                     )}
                     {open && (
-                      <button className="link danger-link" title="아직 체결되지 않고 대기 중인 이 주문을 취소합니다" disabled={busy} onClick={() => confirm(`${o.symbol} 주문 ${o.orderId}의 미체결 수량을 취소할까요?`) && act(o, () => tradingApi.cancel(o))}>취소</button>
+                      <button className="link danger-link" title="아직 체결되지 않고 대기 중인 이 주문을 취소합니다" disabled={busy} onClick={() => confirm(`${destinationLabel(o.destination)}\n${o.symbol} 주문 ${o.orderId}의 미체결 수량을 취소할까요?`) && act(o, () => tradingApi.cancel(o))}>취소</button>
                     )}
                   </td>
                 </tr>

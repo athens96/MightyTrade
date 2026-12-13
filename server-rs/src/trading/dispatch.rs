@@ -206,7 +206,11 @@ pub async fn send(
             payload["timeInForce"].as_str().unwrap_or("DAY"),
         )?;
     }
-    if expected_account.is_some_and(|stamp| stamp != account_stamp(state, uid)) {
+    if expected_account.is_some_and(|stamp| stamp != account_stamp(state, uid))
+        || built
+            .get("destination")
+            .is_some_and(|route| route != client.order_destination())
+    {
         return Err(changed_account());
     }
     if source == "manual" {
@@ -221,6 +225,7 @@ pub async fn send(
     };
     let mut record = json!({
         "id":cid, "user_id":uid, "kind":kind.name(), "source":source, "broker":client.kind().as_str(),
+        "destination":client.order_destination(),
         "market":market.as_str(), "symbol":payload["symbol"], "side":side, "payload":payload,
         "date":orders::kst_today(), "created_at":users::now_iso(), "submission":"pending",
         "estimated_value":value,
@@ -302,7 +307,8 @@ pub fn receipts(state: &AppState, uid: &str) -> ApiResult<Vec<Value>> {
         json!({
             "created_at":r["created_at"], "status":status, "source":source,
             "side":r["side"], "symbol":r["symbol"], "market":r["market"],
-            "kind":r["kind"], "broker":r["broker"], "broker_order_id":result[key].as_str(),
+            "kind":r["kind"], "broker":r["broker"], "destination":r["destination"].as_str(),
+            "broker_order_id":result[key].as_str(),
             "quantity":quantity, "order_type":payload["orderType"], "estimated_value":r["estimated_value"].as_f64(),
         })
     }).collect())

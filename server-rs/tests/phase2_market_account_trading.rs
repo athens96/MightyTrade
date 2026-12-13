@@ -260,6 +260,7 @@ async fn market_account_and_trading_safety_rails() {
     // Sending dry_run=false while locked -> 403 trading_locked
     let mut live_body = order_body.clone();
     assert!(dry["preview_token"].is_string());
+    assert_eq!(dry["destination"], "toss_live");
     live_body["preview_token"] = dry["preview_token"].clone();
     live_body
         .as_object_mut()
@@ -356,6 +357,7 @@ async fn market_account_and_trading_safety_rails() {
     let list = records["items"].as_array().unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0]["status"], "accepted");
+    assert_eq!(list[0]["destination"], "toss_live");
     assert_eq!(list[0]["quantity"], 5);
     assert_eq!(list[0]["symbol"], "005930");
     assert_eq!(list[0]["broker_order_id"], "ord-1");

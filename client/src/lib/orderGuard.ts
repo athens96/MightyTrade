@@ -1,4 +1,5 @@
-import type { Order, OrderPreview, OrderRequest, TradingStatus } from '../api/trading'
+import type { AccountSummary } from '../api/account'
+import type { Order, OrderDestination, OrderPreview, OrderRequest, TradingStatus } from '../api/trading'
 import type { Market } from '../api/types'
 import { validSymbol } from './marketDesk'
 
@@ -27,6 +28,23 @@ export function previewAlive(preview: Confirmation | null, now = Date.now()): bo
 
 export function isUnlocked(status: TradingStatus | null, now = Date.now()): boolean {
   return status?.unlocked === true && !!status.unlocked_until && Date.parse(status.unlocked_until) > now
+}
+
+export function accountDestination(account?: Pick<AccountSummary, 'broker' | 'kiwoom_mock'> | null): OrderDestination | null {
+  if (account?.broker === 'toss') return 'toss_live'
+  if (account?.broker === 'kiwoom' && typeof account.kiwoom_mock === 'boolean') {
+    return account.kiwoom_mock ? 'kiwoom_mock' : 'kiwoom_live'
+  }
+  return null
+}
+
+export function destinationLabel(destination: unknown) {
+  switch (destination) {
+    case 'toss_live': return '토스증권 실거래'
+    case 'kiwoom_live': return '키움 실거래'
+    case 'kiwoom_mock': return '키움 모의투자'
+    default: return null
+  }
 }
 
 export function remainingShares(order: Order): number | null {
@@ -58,7 +76,7 @@ export function validateTicket(r: OrderRequest) {
 
 export function checkPreview(r: OrderRequest, preview: OrderPreview, now = Date.now()) {
   const { payload, checks } = preview
-  if (!previewAlive(preview, now) || !validateTicket(r) || preview.market !== r.market || !/^[a-f0-9]{32}$/.test(payload?.clientOrderId)
+  if (!destinationLabel(preview.destination) || !previewAlive(preview, now) || !validateTicket(r) || preview.market !== r.market || !/^[a-f0-9]{32}$/.test(payload?.clientOrderId)
     || payload.symbol !== r.symbol || payload.side !== r.side || payload.orderType !== r.order_type
     || payload.timeInForce !== (r.time_in_force ?? 'DAY') || Number(payload.quantity) !== r.quantity
     || checks?.currency !== (r.market === 'KR' ? 'KRW' : 'USD') || !Number.isFinite(checks.estimated_value)

@@ -6,7 +6,7 @@ import { tradingApi, type OrderPreview, type OrderRequest, type OrderType, type 
 import type { Market } from '../../api/types'
 import { useDeadline } from '../../hooks/useDeadline'
 import { useMarketResource } from '../../hooks/useMarketResource'
-import { checkPreview, isUnlocked, orderBudget, orderRequestKey, requestedOrder, validateTicket } from '../../lib/orderGuard'
+import { accountDestination, checkPreview, destinationLabel, isUnlocked, orderBudget, orderRequestKey, requestedOrder, validateTicket } from '../../lib/orderGuard'
 import { priceFormatter } from '../chart/format'
 import UnlockBar from './UnlockBar'
 
@@ -46,6 +46,9 @@ export default function OrderTicket({ market, symbol, name, lastPrice, pickedPri
   }
   const key = orderRequestKey(request)
   const preview = review?.key === key ? review.result : null
+  const connected = accountError ? null : accountDestination(account)
+  const mismatch = !!preview && !!connected && connected !== preview.destination
+  const destination = preview?.destination ?? connected
   useDeadline(preview?.preview_expires_at ? preview.preview_expires_at * 1000 : null, () => {
     if (pending.current) return
     setReview(null)
@@ -90,6 +93,11 @@ export default function OrderTicket({ market, symbol, name, lastPrice, pickedPri
 
   const send = async (live: boolean) => {
     if (pending.current || !validateTicket(request)) return
+    if (live && mismatch) {
+      setReview(null)
+      setMsg({ ok: false, text: '계좌가 바뀌었습니다. 연결한 계좌를 다시 확인하세요.' })
+      return
+    }
     const body = live ? requestedOrder(request, preview, status) : { ...request, dry_run: true }
     if (!body) {
       setReview(null)
@@ -105,7 +113,7 @@ export default function OrderTicket({ market, symbol, name, lastPrice, pickedPri
       const r = await tradingApi.order(body)
       if (revision !== version.current) return
       if (live) {
-        if (r.dry_run !== false || !r.result?.orderId || r.payload?.clientOrderId !== preview?.payload.clientOrderId) {
+        if (r.dry_run !== false || r.destination !== preview?.destination || !r.result?.orderId || r.payload?.clientOrderId !== preview?.payload.clientOrderId) {
           throw new Error('접수 번호를 확인할 수 없습니다.')
         }
         setReview(null)
@@ -135,11 +143,15 @@ export default function OrderTicket({ market, symbol, name, lastPrice, pickedPri
   }
 
   const est = preview?.checks.estimated_value ?? qty * unitPrice
-  const canSend = requestedOrder(request, preview, status) !== null
+  const canSend = !mismatch && requestedOrder(request, preview, status) !== null
   const remaining = status ? Math.max(0, status.limits.max_orders_per_day - status.today_orders) : null
   return (
     <div className="ticket">
       <UnlockBar onChange={setStatus} />
+      {destination && <div className={destination === 'kiwoom_mock' ? 'muted small' : 'warn-text small'}>
+        <b>{destinationLabel(destination)}</b> · {destination === 'kiwoom_mock' ? '모의 계좌로 보냅니다.' : '실제 계좌로 보냅니다.'}
+      </div>}
+      {mismatch && <p className="error small" role="alert">잔고를 조회한 계좌와 주문 대상이 다릅니다. 새로고침 후 다시 확인하세요.</p>}
       {accountError && <p className="error small" role="status">잔고 조회 실패 · <button type="button" className="link" onClick={reload}>다시 조회</button></p>}
       <fieldset className="ticket-fields" disabled={busy}>
       <div className="seg">
@@ -210,7 +222,7 @@ export default function OrderTicket({ market, symbol, name, lastPrice, pickedPri
           title={isUnlocked(status) ? '확인한 주문을 연결된 증권사로 전송합니다' : '주문하려면 위에서 거래 잠금을 먼저 해제하세요'}
           onClick={() => send(true)}
         >
-          {busy ? '전송 중…' : !isUnlocked(status) ? '먼저 OTP로 거래 잠금을 해제하세요' : !canSend ? '주문 한도·유효 시간을 확인하세요' : `${side === 'BUY' ? '매수' : '매도'} 주문 전송`}
+          {busy ? '전송 중…' : !isUnlocked(status) ? '먼저 OTP로 거래 잠금을 해제하세요' : mismatch ? '연결 계좌 확인 필요' : !canSend ? '주문 한도·유효 시간을 확인하세요' : `${destination === 'kiwoom_mock' ? '모의' : '실거래'} ${side === 'BUY' ? '매수' : '매도'} 주문 전송`}
         </button>
       )}
       {msg && <p className={msg.ok ? 'ok small' : 'error small'} role="status">{msg.text} {msg.inspect && <Link className="ext-link" to="/account">계좌 확인</Link>}</p>}

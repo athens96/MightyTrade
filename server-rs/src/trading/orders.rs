@@ -381,6 +381,7 @@ pub async fn build_order(state: &AppState, uid: &str, body: &Value) -> ApiResult
 
     Ok(json!({
         "market": m,
+        "destination": client.order_destination(),
         "payload": payload,
         "checks": {
             "current_price": current,
@@ -440,6 +441,13 @@ pub async fn list_orders(
         }
         for row in rows {
             let mut row = normalize(row.clone(), "orders");
+            if !row.is_object() {
+                return Err(ApiError::bad_gateway(
+                    "invalid_order_list",
+                    "주문 내역을 읽을 수 없습니다.",
+                ));
+            }
+            row["destination"] = json!(client.order_destination());
             if status == "OPEN"
                 && row["orderId"]
                     .as_str()

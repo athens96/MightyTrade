@@ -437,6 +437,7 @@ async fn kiwoom_rest_account_market_trading_and_conditions_e2e() {
     ).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ord_kr["result"]["orderId"], json!("KW-KR-001"));
+    assert_eq!(ord_kr["destination"], "kiwoom_mock");
 
     let (st, ord_us) = c.req(
         "POST",
@@ -458,6 +459,12 @@ async fn kiwoom_rest_account_market_trading_and_conditions_e2e() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(open["items"].as_array().unwrap().len(), 2);
     assert_eq!(open["items"][0]["orderId"], json!("KW-KR-001"));
+    assert_eq!(open["items"][0]["destination"], "kiwoom_mock");
+    let (st, sent) = c.req("GET", "/api/trading/submissions", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let submissions = sent["items"].as_array().unwrap();
+    assert_eq!(submissions.len(), 2);
+    assert!(submissions.iter().all(|r| r["destination"] == "kiwoom_mock"));
     assert_eq!(open["items"][1]["orderId"], json!("KW-US-001"));
 
     // The order was for five shares. Two have already traded.

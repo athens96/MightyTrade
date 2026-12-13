@@ -11,6 +11,7 @@ export interface TradingStatus {
   limits: { max_orders_per_day: number; max_order_krw: number; max_order_usd: number; unlock_minutes: number }
 }
 
+export type OrderDestination = 'toss_live' | 'kiwoom_live' | 'kiwoom_mock'
 export type Side = 'BUY' | 'SELL'
 export type OrderType = 'LIMIT' | 'MARKET'
 
@@ -28,6 +29,7 @@ export interface OrderRequest {
 }
 
 export interface OrderPreview {
+  destination?: OrderDestination
   preview_token?: string
   preview_expires_at?: number
   dry_run: boolean
@@ -39,6 +41,7 @@ export interface OrderPreview {
 }
 
 export interface Order {
+  destination?: OrderDestination
   edit_token?: string
   orderId: string
   symbol: string
@@ -58,6 +61,7 @@ export interface Order {
 }
 
 export interface Submission {
+  destination?: OrderDestination | null
   created_at: string | null
   status: 'accepted' | 'pending' | 'unconfirmed' | 'rejected' | 'legacy'
   side: Side

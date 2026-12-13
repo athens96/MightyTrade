@@ -24,6 +24,15 @@ impl BrokerClient {
         }
     }
 
+    /// The route used by this particular client, independent of the chart provider.
+    pub fn order_destination(&self) -> &'static str {
+        match self {
+            Self::Toss(_) => "toss_live",
+            Self::Kiwoom(k) if k.is_mock => "kiwoom_mock",
+            Self::Kiwoom(_) => "kiwoom_live",
+        }
+    }
+
     pub fn is_kiwoom(&self) -> bool {
         matches!(self, Self::Kiwoom(_))
     }

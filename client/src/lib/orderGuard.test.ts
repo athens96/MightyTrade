@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import type { Order, OrderPreview, OrderRequest, TradingStatus } from '../api/trading'
-import { checkPreview, isUnlocked, orderBudget, orderRequestKey, previewAlive, remainingShares, requestedOrder, validateTicket } from './orderGuard'
+import { accountDestination, checkPreview, destinationLabel, isUnlocked, orderBudget, orderRequestKey, previewAlive, remainingShares, requestedOrder, validateTicket } from './orderGuard'
 
 const request: OrderRequest = { market: 'KR', symbol: '005930', price: 70040, order_type: 'LIMIT', quantity: 2, side: 'BUY' }
 const now = Date.UTC(2026, 0, 1)
 const preview: OrderPreview = {
-  dry_run: true, market: 'KR', preview_token: 'test-bound', preview_expires_at: now / 1000 + 120,
+  dry_run: true, market: 'KR', destination: 'toss_live', preview_token: 'test-bound', preview_expires_at: now / 1000 + 120,
   payload: { clientOrderId: 'a'.repeat(32), symbol: '005930', side: 'BUY', orderType: 'LIMIT', quantity: '2', price: '70000', timeInForce: 'DAY' },
   checks: { current_price: 70200, price: 70000, estimated_value: 140000, currency: 'KRW', session: null },
   warnings: [],
@@ -14,6 +14,16 @@ const status: TradingStatus = { unlocked: true, unlocked_until: new Date(now + 3
   limits: { max_orders_per_day: 3, max_order_krw: 1_000_000, max_order_usd: 5000, unlock_minutes: 3 } }
 
 describe('주문 확인에서 전송까지', () => {
+  it('증권사의 모의·실전 구분이 없으면 실전으로 추정하지 않는다', () => {
+    expect(accountDestination({ broker: 'kiwoom' })).toBeNull()
+    expect(accountDestination({ broker: 'kiwoom', kiwoom_mock: true })).toBe('kiwoom_mock')
+    expect(accountDestination({ broker: 'kiwoom', kiwoom_mock: false })).toBe('kiwoom_live')
+    expect(accountDestination({ broker: 'toss' })).toBe('toss_live')
+    expect(destinationLabel('kiwoom_mock')).toBe('키움 모의투자')
+    expect(destinationLabel('kiwoom_live')).toBe('키움 실거래')
+    expect(destinationLabel('sandbox')).toBeNull()
+    expect(checkPreview(request, { ...preview, destination: undefined }, now)).toBe(false)
+  })
   it('실제 남은 수량만 정정 대상으로 제시하고 수량이 불명확할 때는 막는다', () => {
     const order: Order = { orderId: 'a1', side: 'BUY', symbol: '005930', orderType: 'LIMIT', timeInForce: 'DAY',
       quantity: 5, currency: 'KRW', status: 'PARTIAL', filledQuantity: 2 }
