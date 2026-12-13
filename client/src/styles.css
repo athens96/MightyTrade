@@ -1083,3 +1083,14 @@ main { min-width: 0; }
 .research-card .research-kv small { font-size: 11px; }
 .research-card .research-card-head { flex-wrap: wrap; }
 .research-card .risk-audit-badge.muted { background: #232c36; color: #b4bfce; }
+.ticket-fields { display: flex; flex-direction: column; gap: 8px; min-width: 0; border: 0; padding: 0; margin: 0; }
+.receipt-box { border: 1px solid #303b49; border-radius: 9px; background: #101720; padding: 10px 14px; }
+.receipt-box p { margin: 8px 0 2px; line-height: 1.55; }
+.receipt-box .trades-wrap { margin-top: 8px; }
+.receipt-box .account-head, .account > .account-head { flex-wrap: wrap; }
+.receipt-box .trades td { overflow-wrap: anywhere; }
+.account .check.small { line-height: 1.5; }
+@media (max-width: 600px) {
+  .receipt-box { padding: 10px; }
+  .receipt-box .trades-wrap:has(.cards) { max-height: 48vh; overflow-y: auto; }
+}

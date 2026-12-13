@@ -1,5 +1,6 @@
 import { api } from './client'
 import type { Market } from './types'
+import { orderRows } from '../lib/accountSummary'
 
 type N = number | null
 
@@ -14,6 +15,7 @@ export type Side = 'BUY' | 'SELL'
 export type OrderType = 'LIMIT' | 'MARKET'
 
 export interface OrderRequest {
+  preview_token?: string
   market: Market
   symbol: string
   side: Side
@@ -26,9 +28,11 @@ export interface OrderRequest {
 }
 
 export interface OrderPreview {
+  preview_token?: string
+  preview_expires_at?: number
   dry_run: boolean
   market: Market
-  payload: { side: Side; orderType: OrderType; quantity: string; price?: string; timeInForce: string }
+  payload: { clientOrderId: string; symbol: string; side: Side; orderType: OrderType; quantity: string; price?: string; timeInForce: string }
   checks: { current_price: number; price: N; estimated_value: number; currency: string; session: { open: boolean; label: string } | null }
   warnings: string[]
   result?: { orderId: string }
@@ -52,12 +56,28 @@ export interface Order {
   execution?: { filledQuantity: number; averageFilledPrice: N; filledAmount?: N; commission?: N; tax?: N; filledAt?: string | null }
 }
 
+export interface Submission {
+  created_at: string | null
+  status: 'accepted' | 'pending' | 'unconfirmed' | 'rejected' | 'legacy'
+  side: Side
+  market: Market
+  symbol: string
+  kind: 'order' | 'conditional_single' | 'conditional_oco'
+  source: 'bot' | 'manual'
+  broker: 'toss' | 'kiwoom' | null
+  broker_order_id: string | null
+  quantity: number | null
+  order_type: OrderType
+  estimated_value: number | null
+}
+
 export const tradingApi = {
-  status: () => api<TradingStatus>('/trading/status'),
+  status: (signal?: AbortSignal) => api<TradingStatus>('/trading/status', { cache: 'no-store', signal }),
+  submissions: (signal?: AbortSignal) => api<{ items: Submission[] }>('/trading/submissions', { cache: 'no-store', signal }),
   unlock: (otp_code: string) => api<TradingStatus>('/trading/unlock', { method: 'POST', json: { otp_code } }),
   lock: () => api<TradingStatus>('/trading/lock', { method: 'POST' }),
   order: (req: OrderRequest) => api<OrderPreview>('/trading/orders', { method: 'POST', json: req }),
-  orders: (status: 'OPEN' | 'CLOSED') => api<{ items: Order[] }>(`/trading/orders?status=${status}`),
+  orders: (status: 'OPEN' | 'CLOSED', signal?: AbortSignal) => api<{ items: Order[] }>(`/trading/orders?status=${status}`, { cache: 'no-store', signal }).then(r => ({ items: orderRows(r) })),
   cancel: (id: string) => api<{ result: { orderId: string } }>(`/trading/orders/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
   modify: (id: string, body: { price?: number; quantity?: number; order_type?: OrderType }) =>
     api<{ result: { orderId: string } }>(`/trading/orders/${encodeURIComponent(id)}/modify`, { method: 'POST', json: body }),

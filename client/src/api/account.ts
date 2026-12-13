@@ -1,5 +1,6 @@
 import { api } from './client'
 import type { Market } from './types'
+import { accountSummary, orderRows } from '../lib/accountSummary'
 
 type N = number | null
 export type KrwUsd = { krw: N; usd: N }
@@ -7,15 +8,13 @@ export type KrwUsd = { krw: N; usd: N }
 export interface Holding {
   symbol: string
   name: string
-  marketCountry: string
-  currency: 'KRW' | 'USD'
+  currency: 'KRW' | 'USD' | null
   quantity: number
-  lastPrice: number
-  averagePurchasePrice: number
-  marketValue: { purchaseAmount: number; amount: number; amountAfterCost: number }
-  profitLoss: { amount: number; amountAfterCost: number; ratePct: number; rateAfterCostPct: number }
-  dailyProfitLoss: { amount: number; ratePct: number }
-  cost: { commission: number; tax: number }
+  lastPrice: N
+  averagePurchasePrice: N
+  marketValue: { amount: N; amountAfterCost: N }
+  profitLoss: { amount: N; amountAfterCost: N; ratePct: N; rateAfterCostPct: N }
+  dailyProfitLoss: { amount: N; ratePct: N }
 }
 
 export interface AccountSummary {
@@ -56,6 +55,7 @@ export interface ConditionalOrder {
 }
 
 export interface OcoRequest {
+  preview_token?: string
   market: Market
   symbol: string
   quantity: number
@@ -69,19 +69,25 @@ export interface OcoRequest {
 
 export interface OcoResponse {
   dry_run: boolean
+  preview_token?: string
+  preview_expires_at?: number
   payload: {
+    type: 'OCO'
+    orderType: 'LIMIT'
+    symbol: string
+    clientOrderId: string
     quantity: string
     expireDate: string
-    first: { triggerPrice: string; orderPrice: string }
-    second: { triggerPrice: string; orderPrice: string }
+    first: { orderSide: 'SELL'; triggerPrice: string; orderPrice: string }
+    second: { orderSide: 'SELL'; triggerPrice: string; orderPrice: string }
   }
-  checks: { current_price: number; sellable_quantity: number; order_value: number; take_profit_pct: number; stop_loss_pct: number }
+  checks: { current_price: number; sellable_quantity: number; order_value: number; largest_order_value?: number; take_profit_pct: number; stop_loss_pct: number }
   result?: { conditionalOrderId: string }
 }
 
 export const accountApi = {
-  summary: () => api<AccountSummary>('/account/summary'),
-  conditionalOrders: (status: 'OPEN' | 'CLOSED') => api<{ items: ConditionalOrder[] }>(`/account/conditional-orders?status=${status}`),
+  summary: (signal?: AbortSignal) => api<unknown>('/account/summary', { cache: 'no-store', signal }).then(accountSummary),
+  conditionalOrders: (status: 'OPEN' | 'CLOSED', signal?: AbortSignal) => api<{ items: ConditionalOrder[] }>(`/account/conditional-orders?status=${status}`, { cache: 'no-store', signal }).then(r => ({ items: orderRows(r, 'conditionalOrderId') })),
   oco: (req: OcoRequest) => api<OcoResponse>('/account/conditional-orders/oco', { method: 'POST', json: req }),
   cancelConditional: (id: string) => api<{ ok: true }>(`/account/conditional-orders/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 }
