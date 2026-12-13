@@ -2292,7 +2292,8 @@ impl KiwoomClient {
         };
 
         let ord_no = first_str(&v, &["ord_no", "order_no", "odno"])
-            .unwrap_or(cid)
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| ApiError::bad_gateway("kiwoom_order_unconfirmed", "주문 접수 번호가 없습니다."))?
             .to_string();
         Ok(json!({
             "orderId": ord_no,

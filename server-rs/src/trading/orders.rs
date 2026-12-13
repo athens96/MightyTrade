@@ -5,18 +5,18 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+use super::dispatch::{self, Kind};
 use crate::account::toss_account::{account_client, HIGH_VALUE_KRW};
 use crate::auth::otp;
 use crate::errors::{ApiError, ApiResult};
+use crate::integrations::broker::BrokerClient;
 use crate::market::extras::{market_status, normalize};
 use crate::market::models::Market;
 use crate::state::AppState;
-use crate::storage::find_where;
 use crate::trading::ticks::{fmt_price, round_price};
-use crate::users::repository::{self as users, now_iso};
+use crate::users::repository as users;
 
-static ORDER_ID_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^[A-Za-z0-9\-_=+/]{1,128}$").unwrap());
+static ORDER_ID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[A-Za-z0-9\-_=+/]{1,128}$").unwrap());
 
 pub fn kst_today() -> String {
     let kst = FixedOffset::east_opt(9 * 3600).unwrap();
@@ -24,12 +24,10 @@ pub fn kst_today() -> String {
 }
 
 pub fn today_order_count(state: &AppState, uid: &str) -> usize {
-    let today = kst_today();
-    find_where(state.store.as_ref(), "orders", |o| {
-        o.get("user_id").and_then(|v| v.as_str()) == Some(uid)
-            && o.get("date").and_then(|v| v.as_str()) == Some(today.as_str())
-    })
-    .len()
+    state
+        .store
+        .order_count(uid, &kst_today())
+        .unwrap_or(state.config.trading_max_orders_per_day)
 }
 
 pub fn trading_status(state: &AppState, user: &Value) -> Value {
@@ -86,8 +84,18 @@ pub fn check_order_value(state: &AppState, market: Market, value: f64) -> ApiRes
         Market::KR => state.config.trading_max_order_krw,
         Market::US => state.config.trading_max_order_usd,
     };
+    if !value.is_finite() || !cap.is_finite() || cap <= 0.0 || value <= 0.0 {
+        return Err(ApiError::bad_request(
+            "invalid_order_value",
+            "주문 금액 또는 한도를 확인할 수 없습니다.",
+        ));
+    }
     if value > cap {
-        let unit = if market == Market::KR { "원" } else { "달러" };
+        let unit = if market == Market::KR {
+            "원"
+        } else {
+            "달러"
+        };
         return Err(ApiError::bad_request(
             "order_value_limit",
             format!("주문 1건 한도({cap:.0}{unit})를 넘습니다"),
@@ -96,23 +104,32 @@ pub fn check_order_value(state: &AppState, market: Market, value: f64) -> ApiRes
     Ok(())
 }
 
+pub(super) fn daily_limit_error(state: &AppState) -> ApiError {
+    ApiError::too_many_requests(
+        "daily_order_limit",
+        format!(
+            "오늘 주문 한도({}건)에 도달했습니다",
+            state.config.trading_max_orders_per_day
+        ),
+    )
+}
+
 pub fn check_limits(state: &AppState, uid: &str, market: Market, value: f64) -> ApiResult<()> {
     if today_order_count(state, uid) >= state.config.trading_max_orders_per_day {
-        return Err(ApiError::too_many_requests(
-            "daily_order_limit",
-            format!(
-                "오늘 주문 한도({}건)에 도달했습니다",
-                state.config.trading_max_orders_per_day
-            ),
-        ));
+        return Err(daily_limit_error(state));
     }
     check_order_value(state, market, value)
 }
 
 fn parse_pos_num(v: Option<&Value>, name: &str) -> ApiResult<f64> {
     let f = v
-        .and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
-        .ok_or_else(|| ApiError::bad_request("invalid_number", format!("{name}: 숫자를 입력하세요")))?;
+        .and_then(|x| {
+            x.as_f64()
+                .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
+        })
+        .ok_or_else(|| {
+            ApiError::bad_request("invalid_number", format!("{name}: 숫자를 입력하세요"))
+        })?;
     if !f.is_finite() || f <= 0.0 {
         return Err(ApiError::bad_request(
             "invalid_number",
@@ -120,6 +137,46 @@ fn parse_pos_num(v: Option<&Value>, name: &str) -> ApiResult<f64> {
         ));
     }
     Ok(f)
+}
+
+pub(crate) fn valid_quantity(qty: f64) -> ApiResult<i64> {
+    if !qty.is_finite() || !(1.0..=9_007_199_254_740_991.0).contains(&qty) || qty.fract() != 0.0 {
+        return Err(ApiError::bad_request(
+            "invalid_quantity",
+            "수량은 1주 이상의 정수여야 합니다.",
+        ));
+    }
+    Ok(qty as i64)
+}
+
+pub(crate) async fn reference_price(
+    client: &BrokerClient,
+    market: Market,
+    symbol: &str,
+) -> ApiResult<f64> {
+    let params = HashMap::from([("symbols".to_owned(), symbol.to_owned())]);
+    let data = client
+        .request("GET", "/api/v1/prices", Some(&params), None, None)
+        .await?;
+    let rows = data
+        .as_ref()
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let missing = || {
+        ApiError::bad_request(
+            "invalid_reference_price",
+            "주문 종목의 현재가와 통화를 확인할 수 없습니다.",
+        )
+    };
+    let [row] = rows else {
+        return Err(missing());
+    };
+    let currency = if market == Market::KR { "KRW" } else { "USD" };
+    if row["symbol"] != symbol || (!row["currency"].is_null() && row["currency"] != currency) {
+        return Err(missing());
+    }
+    parse_pos_num(row.get("lastPrice"), "현재가").map_err(|_| missing())
 }
 
 pub async fn build_order(state: &AppState, uid: &str, body: &Value) -> ApiResult<Value> {
@@ -165,38 +222,24 @@ pub async fn build_order(state: &AppState, uid: &str, body: &Value) -> ApiResult
         ));
     }
 
-    let qty_f = parse_pos_num(body.get("quantity"), "수량")?;
-    if (qty_f - qty_f.trunc()).abs() > 1e-9 {
-        return Err(ApiError::bad_request(
-            "invalid_quantity",
-            "수량은 정수여야 합니다",
-        ));
-    }
-    let qty = qty_f as i64;
+    let qty = valid_quantity(parse_pos_num(body.get("quantity"), "수량")?)?;
 
     let price = if order_type == "LIMIT" {
         let raw = parse_pos_num(body.get("price"), "가격")?;
-        Some(round_price(m, raw, if side == "BUY" { "down" } else { "up" }))
+        Some(round_price(
+            m,
+            raw,
+            if side == "BUY" { "down" } else { "up" },
+        ))
     } else {
         None
     };
 
     let (client, seq) = account_client(state, uid)?;
-    let mut p_sym = HashMap::new();
-    p_sym.insert("symbols".to_string(), symbol.clone());
-    let prices = client
-        .request("GET", "/api/v1/prices", Some(&p_sym), None, None)
-        .await?
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
-    let current = prices
-        .first()
-        .and_then(|r| r.get("lastPrice"))
-        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-        .ok_or_else(|| ApiError::not_found("stock_not_found", &symbol))?;
-
+    let current = reference_price(&client, market, &symbol).await?;
     let est_price = price.unwrap_or(current);
     let value = (qty as f64) * est_price;
+    check_order_value(state, market, value)?;
     let mut problems: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
@@ -234,8 +277,11 @@ pub async fn build_order(state: &AppState, uid: &str, body: &Value) -> ApiResult
                 .unwrap_or_else(|| json!({})),
             "",
         );
-        let cash = bp.get("cashBuyingPower").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        if value > cash {
+        let cash = bp
+            .get("cashBuyingPower")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        if !cash.is_finite() || value > cash {
             problems.push(format!(
                 "매수 가능 금액({cash:.2} {currency})이 부족합니다 (필요 약 {value:.2})"
             ));
@@ -247,12 +293,21 @@ pub async fn build_order(state: &AppState, uid: &str, body: &Value) -> ApiResult
         let mut ps = HashMap::new();
         ps.insert("symbol".to_string(), symbol.clone());
         let sellable = client
-            .request("GET", "/api/v1/sellable-quantity", Some(&ps), None, Some(seq))
+            .request(
+                "GET",
+                "/api/v1/sellable-quantity",
+                Some(&ps),
+                None,
+                Some(seq),
+            )
             .await?
             .and_then(|v| v.get("sellableQuantity").cloned())
-            .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .and_then(|v| {
+                v.as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            })
             .unwrap_or(0.0);
-        if (qty as f64) > sellable {
+        if !sellable.is_finite() || (qty as f64) > sellable {
             problems.push(format!("매도 가능 수량({sellable}주)보다 많습니다"));
         }
     }
@@ -269,7 +324,10 @@ pub async fn build_order(state: &AppState, uid: &str, body: &Value) -> ApiResult
     let session_status = match market_status(state, uid, m).await {
         Ok(st) => {
             if !st.get("open").and_then(|v| v.as_bool()).unwrap_or(false) {
-                let lbl = st.get("label").and_then(|v| v.as_str()).unwrap_or("장 마감");
+                let lbl = st
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("장 마감");
                 warnings.push(format!(
                     "현재 {lbl} — 주문이 거부되거나 다음 거래 시간에 처리될 수 있습니다"
                 ));
@@ -331,36 +389,7 @@ pub async fn build_order(state: &AppState, uid: &str, body: &Value) -> ApiResult
 }
 
 pub async fn submit(state: &AppState, built: &Value, uid: &str, source: &str) -> ApiResult<Value> {
-    let market = Market::parse(built["market"].as_str().unwrap_or(""))?;
-    let est_val = built["checks"]["estimated_value"].as_f64().unwrap_or(0.0);
-    check_limits(state, uid, market, est_val)?;
-    let (client, seq) = account_client(state, uid)?;
-    let payload = &built["payload"];
-    let result = normalize(
-        client
-            .request("POST", "/api/v1/orders", None, Some(payload), Some(seq))
-            .await?
-            .unwrap_or_else(|| json!({})),
-        "",
-    );
-    let cid = payload["clientOrderId"].as_str().unwrap_or("");
-    state.store.put(
-        "orders",
-        cid,
-        json!({
-            "user_id": uid,
-            "kind": "order",
-            "source": source,
-            "market": built["market"],
-            "symbol": payload["symbol"],
-            "side": payload["side"],
-            "payload": payload,
-            "result": result,
-            "date": kst_today(),
-            "created_at": now_iso(),
-        }),
-    );
-    Ok(result)
+    dispatch::send(state, uid, source, Kind::Order, built, None).await
 }
 
 pub async fn list_orders(
@@ -378,7 +407,8 @@ pub async fn list_orders(
     }
     if status == "CLOSED" {
         let kst = FixedOffset::east_opt(9 * 3600).unwrap();
-        let from_date = (Utc::now().with_timezone(&kst).date_naive() - Duration::days(30)).to_string();
+        let from_date =
+            (Utc::now().with_timezone(&kst).date_naive() - Duration::days(30)).to_string();
         params.insert("from".to_string(), from_date);
     }
 
@@ -392,11 +422,17 @@ pub async fn list_orders(
             .request("GET", "/api/v1/orders", Some(&params), None, Some(seq))
             .await?
             .unwrap_or_else(|| json!({}));
-        let norm = normalize(r.get("orders").cloned().unwrap_or_else(|| json!([])), "orders");
+        let norm = normalize(
+            r.get("orders").cloned().unwrap_or_else(|| json!([])),
+            "orders",
+        );
         if let Some(arr) = norm.as_array() {
             out.extend(arr.iter().cloned());
         }
-        cursor = r.get("nextCursor").and_then(|v| v.as_str()).map(|s| s.to_string());
+        cursor = r
+            .get("nextCursor")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         let has_next = r.get("hasNext").and_then(|v| v.as_bool()).unwrap_or(false);
         if status == "OPEN" || !has_next || cursor.is_none() {
             break;
@@ -417,7 +453,13 @@ pub async fn get_order(state: &AppState, uid: &str, order_id: &str) -> ApiResult
     let (client, seq) = account_client(state, uid)?;
     Ok(normalize(
         client
-            .request("GET", &format!("/api/v1/orders/{order_id}"), None, None, Some(seq))
+            .request(
+                "GET",
+                &format!("/api/v1/orders/{order_id}"),
+                None,
+                None,
+                Some(seq),
+            )
             .await?
             .unwrap_or_else(|| json!({})),
         "",
@@ -444,14 +486,27 @@ pub async fn cancel(state: &AppState, uid: &str, order_id: &str) -> ApiResult<Va
 
 pub async fn modify(state: &AppState, uid: &str, order_id: &str, body: &Value) -> ApiResult<Value> {
     check_order_id(order_id)?;
+    let account = dispatch::account_stamp(state, uid);
     let current = get_order(state, uid, order_id).await?;
-    let m = if current.get("currency").and_then(|v| v.as_str()) == Some("KRW") {
-        "KR"
-    } else {
-        "US"
+    let invalid = || {
+        ApiError::bad_request(
+            "invalid_original_order",
+            "원주문의 종목, 통화 또는 수량을 확인할 수 없습니다.",
+        )
+    };
+    let m = match current["currency"].as_str() {
+        Some("KRW") => "KR",
+        Some("USD") => "US",
+        _ => return Err(invalid()),
     };
     let market = Market::parse(m)?;
-    let symbol = current.get("symbol").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let symbol = current["symbol"]
+        .as_str()
+        .filter(|s| market.validate_symbol(s))
+        .ok_or_else(invalid)?;
+    if current["orderId"] != order_id {
+        return Err(invalid());
+    }
     let order_type = body
         .get("order_type")
         .and_then(|v| v.as_str())
@@ -474,30 +529,21 @@ pub async fn modify(state: &AppState, uid: &str, order_id: &str, body: &Value) -
     }
     let qty = if m == "KR" {
         let qv = body.get("quantity").or_else(|| current.get("quantity"));
-        let q = parse_pos_num(qv, "수량")?;
-        if (q - q.trunc()).abs() > 1e-9 {
-            return Err(ApiError::bad_request(
-                "invalid_quantity",
-                "수량은 정수여야 합니다",
-            ));
-        }
+        let q = valid_quantity(parse_pos_num(qv, "수량")?)?;
         payload
             .as_object_mut()
             .unwrap()
-            .insert("quantity".to_string(), json!((q as i64).to_string()));
-        q
+            .insert("quantity".to_string(), json!(q.to_string()));
+        q as f64
     } else {
-        current
-            .get("quantity")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0)
+        valid_quantity(parse_pos_num(current.get("quantity"), "원주문 수량")?)? as f64
     };
 
     let (client, seq) = account_client(state, uid)?;
     if market == Market::KR {
-        if let (Some(px), Some(ref sym)) = (price, &symbol) {
+        if let Some(px) = price {
             let mut pl = HashMap::new();
-            pl.insert("symbol".to_string(), sym.clone());
+            pl.insert("symbol".to_string(), symbol.to_owned());
             let lim = normalize(
                 client
                     .request("GET", "/api/v1/price-limits", Some(&pl), None, None)
@@ -520,29 +566,17 @@ pub async fn modify(state: &AppState, uid: &str, order_id: &str, body: &Value) -
         }
     }
 
-    let mut est_price = price;
-    if est_price.is_none() {
-        if let Some(ref sym) = symbol {
-            let mut ps = HashMap::new();
-            ps.insert("symbols".to_string(), sym.clone());
-            if let Ok(Some(Value::Array(rows))) =
-                client.request("GET", "/api/v1/prices", Some(&ps), None, None).await
-            {
-                if let Some(lp) = rows.first().and_then(|r| r.get("lastPrice")).and_then(|v| {
-                    v.as_f64()
-                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                }) {
-                    est_price = Some(lp);
-                }
-            }
-        }
-        if est_price.is_none() {
-            est_price = current.get("price").and_then(|v| v.as_f64());
-        }
+    let est_price = match price {
+        Some(px) => px,
+        None => reference_price(&client, market, symbol).await?,
+    };
+    check_order_value(state, market, qty * est_price)?;
+    if dispatch::account_stamp(state, uid) != account {
+        return Err(dispatch::changed_account());
     }
-    if qty > 0.0 && est_price.unwrap_or(0.0) > 0.0 {
-        check_order_value(state, market, qty * est_price.unwrap())?;
-    }
+    let user =
+        users::get_user(state, uid).ok_or_else(|| ApiError::code_only(403, "trading_locked"))?;
+    require_unlocked(state, &user)?;
 
     Ok(normalize(
         client

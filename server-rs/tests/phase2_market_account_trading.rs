@@ -62,11 +62,16 @@ impl TossHttpOverride for FakeToss {
                 }]
             }))),
             ("GET", "/api/v1/buying-power") => {
-                let cur = params.and_then(|p| p.get("currency")).map(|s| s.as_str()).unwrap_or("KRW");
+                let cur = params
+                    .and_then(|p| p.get("currency"))
+                    .map(|s| s.as_str())
+                    .unwrap_or("KRW");
                 let amt = if cur == "KRW" { "10000000" } else { "5000.50" };
                 Ok(Some(json!({ "cashBuyingPower": amt })))
             }
-            ("GET", "/api/v1/prices") => Ok(Some(json!([{ "symbol": "005930", "lastPrice": "70000" }]))),
+            ("GET", "/api/v1/prices") => {
+                Ok(Some(json!([{ "symbol": "005930", "lastPrice": "70000" }])))
+            }
             ("GET", "/api/v1/price-limits") => Ok(Some(json!({
                 "upperLimitPrice": "91000",
                 "lowerLimitPrice": "49000"
@@ -82,7 +87,9 @@ impl TossHttpOverride for FakeToss {
                 "conditionalOrderId": "oco-1",
                 "status": "OPEN"
             }))),
-            ("POST", "/api/v1/orders/ord-1/cancel") => Ok(Some(json!({ "orderId": "ord-1", "status": "CANCELLED" }))),
+            ("POST", "/api/v1/orders/ord-1/cancel") => {
+                Ok(Some(json!({ "orderId": "ord-1", "status": "CANCELLED" })))
+            }
             _ => Ok(Some(json!({}))),
         }
     }
@@ -129,7 +136,8 @@ impl Client {
                         if v.is_empty() || s.contains("Max-Age=0") {
                             self.cookies.remove(k.trim());
                         } else {
-                            self.cookies.insert(k.trim().to_string(), v.trim().to_string());
+                            self.cookies
+                                .insert(k.trim().to_string(), v.trim().to_string());
                         }
                     }
                 }
@@ -153,9 +161,15 @@ async fn market_account_and_trading_safety_rails() {
     let app = build_router(state.clone());
 
     let mut c = Client::new(app);
+    let (st, _) = c.req("GET", "/api/trading/submissions", None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
     // Admin logs in directly (auto-approved)
     let (st, r) = c
-        .req("POST", "/api/auth/google", Some(json!({ "credential": "admin" })))
+        .req(
+            "POST",
+            "/api/auth/google",
+            Some(json!({ "credential": "admin" })),
+        )
         .await;
     assert_eq!(st, StatusCode::OK);
     let uid = r["user"]["id"].as_str().unwrap().to_string();
@@ -171,24 +185,46 @@ async fn market_account_and_trading_safety_rails() {
 
     // 1. Market mock endpoints
     let (st, cdl) = c
-        .req("GET", "/api/market/candles?market=KR&symbol=005930&interval=1d&limit=50", None)
+        .req(
+            "GET",
+            "/api/market/candles?market=KR&symbol=005930&interval=1d&limit=50",
+            None,
+        )
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(cdl["candles"].as_array().unwrap().len(), 50);
 
     let (st, qts) = c
-        .req("GET", "/api/market/quotes?market=US&symbols=AAPL,NVDA", None)
+        .req(
+            "GET",
+            "/api/market/quotes?market=US&symbols=AAPL,NVDA",
+            None,
+        )
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(qts["items"].as_array().unwrap().len(), 2);
     for item in qts["items"].as_array().unwrap() {
-        assert!(item["open"].as_f64().is_some_and(|v| v > 0.0), "open missing: {item}");
-        assert!(item["high"].as_f64().is_some_and(|v| v > 0.0), "high missing: {item}");
-        assert!(item["low"].as_f64().is_some_and(|v| v > 0.0), "low missing: {item}");
-        assert!(item["prev_close"].as_f64().is_some_and(|v| v > 0.0), "prev_close missing: {item}");
+        assert!(
+            item["open"].as_f64().is_some_and(|v| v > 0.0),
+            "open missing: {item}"
+        );
+        assert!(
+            item["high"].as_f64().is_some_and(|v| v > 0.0),
+            "high missing: {item}"
+        );
+        assert!(
+            item["low"].as_f64().is_some_and(|v| v > 0.0),
+            "low missing: {item}"
+        );
+        assert!(
+            item["prev_close"].as_f64().is_some_and(|v| v > 0.0),
+            "prev_close missing: {item}"
+        );
     }
 
-    let (st, srch) = c.req("GET", "/api/market/search?market=KR&q=삼성", None).await;
+    let (st, srch) = c
+        .req("GET", "/api/market/search?market=KR&q=삼성", None)
+        .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(srch["items"][0]["symbol"], "005930");
 
@@ -214,15 +250,24 @@ async fn market_account_and_trading_safety_rails() {
         "quantity": 5,
         "price": 70040
     });
-    let (st, dry) = c.req("POST", "/api/trading/orders", Some(order_body.clone())).await;
+    let (st, dry) = c
+        .req("POST", "/api/trading/orders", Some(order_body.clone()))
+        .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(dry["dry_run"], true);
     assert_eq!(dry["payload"]["price"], "70000"); // BUY rounds down to KRX 100 KRW tick
 
     // Sending dry_run=false while locked -> 403 trading_locked
     let mut live_body = order_body.clone();
-    live_body.as_object_mut().unwrap().insert("dry_run".to_string(), json!(false));
-    let (st, locked) = c.req("POST", "/api/trading/orders", Some(live_body.clone())).await;
+    assert!(dry["preview_token"].is_string());
+    live_body["preview_token"] = dry["preview_token"].clone();
+    live_body
+        .as_object_mut()
+        .unwrap()
+        .insert("dry_run".to_string(), json!(false));
+    let (st, locked) = c
+        .req("POST", "/api/trading/orders", Some(live_body.clone()))
+        .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(locked["error"], "trading_locked");
 
@@ -237,13 +282,48 @@ async fn market_account_and_trading_safety_rails() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(unl["unlocked"], true);
 
-    let (st, sent) = c.req("POST", "/api/trading/orders", Some(live_body)).await;
+    let mut changed = live_body.clone();
+    changed["quantity"] = json!(6);
+    let (st, stale) = c.req("POST", "/api/trading/orders", Some(changed)).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(stale["error"], "order_preview_changed");
+    let (st, sent) = c
+        .req("POST", "/api/trading/orders", Some(live_body.clone()))
+        .await;
     assert_eq!(st, StatusCode::OK, "live order failed: {sent}");
     assert_eq!(sent["dry_run"], false);
     assert_eq!(sent["result"]["orderId"], "ord-1");
+    assert_eq!(
+        sent["payload"]["clientOrderId"],
+        dry["payload"]["clientOrderId"]
+    );
+    let (st, duplicate) = c
+        .req("POST", "/api/trading/orders", Some(live_body.clone()))
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(duplicate["error"], "order_already_submitted");
+    assert_eq!(
+        fake_toss
+            .calls
+            .lock()
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p == "/api/v1/orders")
+            .count(),
+        1
+    );
+    let (_, before_switch) = c
+        .req("POST", "/api/trading/orders", Some(order_body.clone()))
+        .await;
+    credentials::save_toss(&state, &uid, "new-fixture", "new-fixture", Some(54321));
+    live_body["preview_token"] = before_switch["preview_token"].clone();
+    let (st, switched) = c.req("POST", "/api/trading/orders", Some(live_body)).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(switched["error"], "account_changed");
 
     // Cancel works even without unlock
-    let (st, can) = c.req("POST", "/api/trading/orders/ord-1/cancel", None).await;
+    let (st, can) = c
+        .req("POST", "/api/trading/orders/ord-1/cancel", None)
+        .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(can["result"]["status"], "CANCELLED");
 
@@ -264,4 +344,29 @@ async fn market_account_and_trading_safety_rails() {
     assert_eq!(st, StatusCode::OK, "oco dry_run failed: {oco}");
     assert_eq!(oco["dry_run"], true);
     assert_eq!(oco["payload"]["type"], "OCO");
+    assert!(oco["preview_token"].is_string());
+
+    state.store.put(
+        "orders",
+        "other",
+        json!({"user_id":"other", "symbol":"OTHER", "submission":"unconfirmed"}),
+    );
+    let (st, records) = c.req("GET", "/api/trading/submissions", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let list = records["items"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["status"], "accepted");
+    assert_eq!(list[0]["quantity"], 5);
+    assert_eq!(list[0]["symbol"], "005930");
+    assert_eq!(list[0]["broker_order_id"], "ord-1");
+    for field in [
+        "user_id",
+        "payload",
+        "clientOrderId",
+        "preview_token",
+        "result",
+        "account_seq",
+    ] {
+        assert!(list[0].get(field).is_none());
+    }
 }

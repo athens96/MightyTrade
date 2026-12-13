@@ -11,7 +11,10 @@ use crate::errors::{ApiError, ApiResult};
 use crate::market::models::Market;
 use crate::state::AppState;
 use crate::trading::orders as trading;
-use crate::users::repository::now_iso;
+use crate::trading::{
+    dispatch::{self, Kind},
+    preview,
+};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -39,7 +42,10 @@ async fn list_conditional(
     AuthUser(user): AuthUser,
     Query(q): Query<StatusQuery>,
 ) -> ApiResult<Json<Value>> {
-    let st = q.status.unwrap_or_else(|| "OPEN".to_string()).to_uppercase();
+    let st = q
+        .status
+        .unwrap_or_else(|| "OPEN".to_string())
+        .to_uppercase();
     if st != "OPEN" && st != "CLOSED" {
         return Err(ApiError::code_only(400, "invalid_status"));
     }
@@ -56,10 +62,13 @@ async fn create_oco(
 ) -> ApiResult<Json<Value>> {
     let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
     let uid = user["id"].as_str().unwrap_or("").to_string();
-    let built = toss_account::build_oco(&state, &uid, &body).await?;
-    if body.get("dry_run").and_then(|v| v.as_bool()) != Some(false) {
+    let account = dispatch::account_stamp(&state, &uid);
+    let mut built = toss_account::build_oco(&state, &uid, &body).await?;
+    if preview::prepare(&state, &uid, Kind::Oco, &account, &body, &mut built)? {
         return Ok(Json(json!({
             "dry_run": true,
+            "preview_token": built["preview_token"],
+            "preview_expires_at": built["preview_expires_at"],
             "payload": built["payload"],
             "checks": built["checks"],
         })));
@@ -70,25 +79,9 @@ async fn create_oco(
     let market = Market::parse(built["market"].as_str().unwrap_or(""))?;
     let order_value = built["checks"]["order_value"].as_f64().unwrap_or(0.0);
     trading::check_limits(&state, &uid, market, order_value)?;
+    built["_account"] = json!(account);
     let result = toss_account::submit_oco(&state, &uid, &built).await?;
     let p = &built["payload"];
-    let cid = p["clientOrderId"].as_str().unwrap_or("");
-    state.store.put(
-        "orders",
-        cid,
-        json!({
-            "user_id": uid,
-            "kind": "conditional_oco",
-            "source": "manual_oco",
-            "market": built["market"],
-            "symbol": p["symbol"],
-            "side": "SELL",
-            "payload": p,
-            "result": result,
-            "date": trading::kst_today(),
-            "created_at": now_iso(),
-        }),
-    );
     Ok(Json(json!({
         "dry_run": false,
         "payload": p,

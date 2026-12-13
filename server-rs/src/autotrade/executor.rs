@@ -16,6 +16,7 @@ use crate::quant::market_timing;
 use crate::quant::strategies::{get_spec, Strategy};
 use crate::state::AppState;
 use crate::trading::orders as trading;
+use crate::trading::dispatch::{self, Kind};
 use crate::trading::ticks::{fmt_price, round_price};
 use crate::users::repository::now_iso;
 
@@ -1208,37 +1209,10 @@ pub async fn send_conditional(
         "expireDate": expire_date,
         "first": { "orderSide": side, "triggerPrice": fmt_price(m, trigger) },
     });
-    let (client, seq) = account_client(state, uid)?;
-    let result = normalize(
-        client
-            .request(
-                "POST",
-                "/api/v1/conditional-orders",
-                None,
-                Some(&payload),
-                Some(seq),
-            )
-            .await?
-            .unwrap_or_else(|| json!({})),
-        "",
-    );
-    state.store.put(
-        "orders",
-        cid,
-        json!({
-            "user_id": uid,
-            "kind": "conditional_single",
-            "source": format!("bot:{bid}"),
-            "market": m,
-            "symbol": sym,
-            "side": side,
-            "payload": payload,
-            "result": result,
-            "date": trading::kst_today(),
-            "created_at": now_iso(),
-        }),
-    );
-    Ok(result)
+    let built = json!({
+        "market": m, "payload": payload, "checks": { "estimated_value": (qty as f64) * level },
+    });
+    dispatch::send(state, uid, &format!("bot:{bid}"), Kind::Conditional, &built, None).await
 }
 
 pub async fn cancel_protection_conditionals(state: &AppState, bot: &mut Value) {
@@ -1308,6 +1282,7 @@ pub async fn sync_live_protection(
     let m = bot["market"].as_str().unwrap_or("KR").to_string();
     let sym = bot["symbol"].as_str().unwrap_or("").to_string();
     let market = Market::parse(&m)?;
+    let account_stamp = dispatch::account_stamp(state, &uid);
     let (client, seq) = account_client(state, &uid)?;
 
     let current = match current_opt {
@@ -1433,29 +1408,12 @@ pub async fn sync_live_protection(
             if high_val {
                 payload["confirmHighValueOrder"] = json!(true);
             }
-            let res = normalize(
-                client
-                    .request("POST", "/api/v1/conditional-orders", None, Some(&payload), Some(seq))
-                    .await?
-                    .unwrap_or_else(|| json!({})),
-                "",
-            );
-            state.store.put(
-                "orders",
-                &cid,
-                json!({
-                    "user_id": uid,
-                    "kind": "conditional_oco",
-                    "source": format!("bot:{bot_id}"),
-                    "market": m,
-                    "symbol": sym,
-                    "side": "SELL",
-                    "payload": payload,
-                    "result": res,
-                    "date": trading::kst_today(),
-                    "created_at": now_iso(),
-                }),
-            );
+            let built = json!({
+                "market": m, "payload": payload, "checks": { "order_value": (qty as f64) * current },
+            });
+            let res = dispatch::send(
+                state, &uid, &format!("bot:{bot_id}"), Kind::Oco, &built, Some(&account_stamp),
+            ).await?;
             bot["state"]["live"]["pending"].as_array_mut().unwrap().push(json!({
                 "kind": "conditional",
                 "role": "protection",

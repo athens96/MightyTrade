@@ -8,7 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::NamedTempFile;
 
-use super::{validate_name, LockGuard, Record, Store};
+use super::{validate_name, LockGuard, OrderReservation, Record, Store};
+
+fn count_in(map: &Map<String, Value>, user: &str, date: &str) -> usize {
+    map.values()
+        .filter(|v| v["user_id"] == user && v["date"] == date && v["submission"] != "rejected")
+        .count()
+}
 
 struct FileLockGuard {
     file: File,
@@ -94,9 +100,77 @@ impl JsonFileStore {
         tmp.write_all(body.as_bytes()).expect("write temp json");
         tmp.persist(&path).expect("atomic persist json");
     }
+
+    fn read_orders(&self) -> Result<Map<String, Value>, String> {
+        match fs::read(self.path("orders")) {
+            Ok(data) => serde_json::from_slice(&data).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn write_orders(&self, map: Map<String, Value>) -> Result<(), String> {
+        let mut tmp = NamedTempFile::new_in(&self.dir).map_err(|e| e.to_string())?;
+        serde_json::to_writer(&mut tmp, &map).map_err(|e| e.to_string())?;
+        tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+        tmp.persist(self.path("orders"))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 impl Store for JsonFileStore {
+    fn recent_orders(&self, user: &str, limit: usize) -> Result<Vec<Record>, String> {
+        let _guard = self.acquire("orders");
+        let mut rows: Vec<_> = self
+            .read_orders()?
+            .into_values()
+            .filter(|v| v["user_id"] == user)
+            .collect();
+        rows.sort_by(|a, b| {
+            b["created_at"]
+                .as_str()
+                .cmp(&a["created_at"].as_str())
+                .then_with(|| b["id"].as_str().cmp(&a["id"].as_str()))
+        });
+        rows.truncate(limit);
+        Ok(rows)
+    }
+
+    fn order_count(&self, user: &str, date: &str) -> Result<usize, String> {
+        let _guard = self.acquire("orders");
+        Ok(count_in(&self.read_orders()?, user, date))
+    }
+
+    fn reserve_order(&self, order: &Record, limit: usize) -> Result<OrderReservation, String> {
+        let _guard = self.acquire("orders");
+        let mut map = self.read_orders()?;
+        let id = order["id"].as_str().ok_or("missing order id")?;
+        if let Some(prior) = map.get(id) {
+            return Ok(OrderReservation::Existing(prior.clone()));
+        }
+        let user = order["user_id"].as_str().ok_or("missing user")?;
+        let day = order["date"].as_str().ok_or("missing date")?;
+        if count_in(&map, user, day) >= limit {
+            return Ok(OrderReservation::DailyLimit);
+        }
+        map.insert(id.to_owned(), order.clone());
+        self.write_orders(map)?;
+        Ok(OrderReservation::Reserved)
+    }
+
+    fn settle_order(&self, order: &Record) -> Result<(), String> {
+        let _guard = self.acquire("orders");
+        let mut map = self.read_orders()?;
+        let id = order["id"].as_str().ok_or("missing order id")?;
+        let prior = map.get(id).ok_or("unknown reservation")?;
+        if prior["user_id"] != order["user_id"] || prior["submission"] != "pending" {
+            return Err("order reservation is no longer pending".into());
+        }
+        map.insert(id.to_owned(), order.clone());
+        self.write_orders(map)
+    }
+
     fn get(&self, collection: &str, id: &str) -> Option<Record> {
         let _g = self.acquire(collection);
         self.read_map(collection).get(id).cloned()

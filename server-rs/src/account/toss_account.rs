@@ -10,6 +10,8 @@ use crate::integrations::broker::BrokerClient;
 use crate::market::extras::normalize;
 use crate::market::models::Market;
 use crate::state::AppState;
+use crate::trading::dispatch::{self, Kind};
+use crate::trading::orders::{check_order_value, reference_price, valid_quantity};
 use crate::trading::ticks::{fmt_price, round_price};
 use crate::users::credentials::{self, BrokerKind};
 
@@ -52,7 +54,13 @@ pub async fn summary(state: &AppState, user_id: &str) -> ApiResult<Value> {
         params.insert("currency".to_string(), cur.to_string());
         let r = normalize(
             client
-                .request("GET", "/api/v1/buying-power", Some(&params), None, Some(seq))
+                .request(
+                    "GET",
+                    "/api/v1/buying-power",
+                    Some(&params),
+                    None,
+                    Some(seq),
+                )
                 .await?
                 .unwrap_or_else(|| json!({})),
             "",
@@ -90,7 +98,13 @@ pub async fn conditional_orders(
             params.insert("cursor".to_string(), c.clone());
         }
         let r = client
-            .request("GET", "/api/v1/conditional-orders", Some(&params), None, Some(seq))
+            .request(
+                "GET",
+                "/api/v1/conditional-orders",
+                Some(&params),
+                None,
+                Some(seq),
+            )
             .await?
             .unwrap_or_else(|| json!({}));
         let norm = normalize(
@@ -139,7 +153,9 @@ fn nested_num(body: &Value, path: &str) -> ApiResult<f64> {
     let v = cur
         .as_f64()
         .or_else(|| cur.as_str().and_then(|s| s.parse().ok()))
-        .ok_or_else(|| ApiError::bad_request("invalid_number", format!("{path}: 숫자를 입력하세요")))?;
+        .ok_or_else(|| {
+            ApiError::bad_request("invalid_number", format!("{path}: 숫자를 입력하세요"))
+        })?;
     if !v.is_finite() || v <= 0.0 {
         return Err(ApiError::bad_request(
             "invalid_number",
@@ -161,21 +177,23 @@ pub async fn build_oco(state: &AppState, user_id: &str, body: &Value) -> ApiResu
     if !market.validate_symbol(&symbol) {
         return Err(ApiError::code_only(400, "invalid_symbol"));
     }
-    let qty_f = nested_num(body, "quantity")?;
-    if (qty_f - qty_f.trunc()).abs() > 1e-9 {
-        return Err(ApiError::bad_request(
-            "invalid_quantity",
-            "수량은 정수여야 합니다",
-        ));
-    }
-    let qty = qty_f as i64;
+    let qty = valid_quantity(nested_num(body, "quantity")?)?;
 
     let tp_trigger = round_price(m, nested_num(body, "take_profit.trigger")?, "nearest");
     let tp_price = round_price(m, nested_num(body, "take_profit.price")?, "nearest");
     let sl_trigger = round_price(m, nested_num(body, "stop_loss.trigger")?, "nearest");
     let sl_price = round_price(m, nested_num(body, "stop_loss.price")?, "down");
 
-    let today = Utc::now().date_naive();
+    if [tp_trigger, tp_price, sl_trigger, sl_price]
+        .iter()
+        .any(|p| !p.is_finite() || *p <= 0.0)
+    {
+        return Err(ApiError::bad_request(
+            "invalid_price",
+            "호가 단위에 맞춘 가격이 0보다 커야 합니다.",
+        ));
+    }
+    let today = market.local_date(Utc::now());
     let exp_str = body
         .get("expire_date")
         .and_then(|v| v.as_str())
@@ -192,26 +210,23 @@ pub async fn build_oco(state: &AppState, user_id: &str, body: &Value) -> ApiResu
     }
 
     let (client, seq) = account_client(state, user_id)?;
-    let mut ps = HashMap::new();
-    ps.insert("symbols".to_string(), symbol.clone());
-    let prices = client
-        .request("GET", "/api/v1/prices", Some(&ps), None, None)
-        .await?
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
-    let current = prices
-        .first()
-        .and_then(|r| r.get("lastPrice"))
-        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-        .ok_or_else(|| ApiError::not_found("stock_not_found", &symbol))?;
-
+    let current = reference_price(&client, market, &symbol).await?;
     let mut sq = HashMap::new();
     sq.insert("symbol".to_string(), symbol.clone());
     let sellable = client
-        .request("GET", "/api/v1/sellable-quantity", Some(&sq), None, Some(seq))
+        .request(
+            "GET",
+            "/api/v1/sellable-quantity",
+            Some(&sq),
+            None,
+            Some(seq),
+        )
         .await?
         .and_then(|v| v.get("sellableQuantity").cloned())
-        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
         .unwrap_or(0.0);
 
     let mut problems = Vec::new();
@@ -220,7 +235,7 @@ pub async fn build_oco(state: &AppState, user_id: &str, body: &Value) -> ApiResu
             "익절 감시가({tp_trigger}) > 현재가({current}) > 손절 감시가({sl_trigger}) 순서여야 합니다"
         ));
     }
-    if (qty as f64) > sellable {
+    if !sellable.is_finite() || (qty as f64) > sellable {
         problems.push(format!("매도 가능 수량({sellable}주)보다 많습니다"));
     }
     if sl_price > sl_trigger {
@@ -231,7 +246,14 @@ pub async fn build_oco(state: &AppState, user_id: &str, body: &Value) -> ApiResu
     }
 
     let value = (qty as f64) * current;
-    let high_value = market == Market::KR && value >= HIGH_VALUE_KRW;
+    let largest = (qty as f64)
+        * current
+            .max(tp_price)
+            .max(tp_trigger)
+            .max(sl_price)
+            .max(sl_trigger);
+    check_order_value(state, market, largest)?;
+    let high_value = market == Market::KR && largest >= HIGH_VALUE_KRW;
     if high_value
         && !body
             .get("confirm_high_value")
@@ -276,6 +298,7 @@ pub async fn build_oco(state: &AppState, user_id: &str, body: &Value) -> ApiResu
             "current_price": current,
             "sellable_quantity": sellable,
             "order_value": value,
+            "largest_order_value": largest,
             "take_profit_pct": (tp_trigger / current - 1.0) * 100.0,
             "stop_loss_pct": (sl_trigger / current - 1.0) * 100.0,
             "rounded": {
@@ -288,18 +311,13 @@ pub async fn build_oco(state: &AppState, user_id: &str, body: &Value) -> ApiResu
 }
 
 pub async fn submit_oco(state: &AppState, user_id: &str, built: &Value) -> ApiResult<Value> {
-    let (client, seq) = account_client(state, user_id)?;
-    Ok(normalize(
-        client
-            .request(
-                "POST",
-                "/api/v1/conditional-orders",
-                None,
-                Some(&built["payload"]),
-                Some(seq),
-            )
-            .await?
-            .unwrap_or_else(|| json!({})),
-        "",
-    ))
+    dispatch::send(
+        state,
+        user_id,
+        "manual_oco",
+        Kind::Oco,
+        built,
+        built["_account"].as_str(),
+    )
+    .await
 }

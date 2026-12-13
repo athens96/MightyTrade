@@ -1,6 +1,6 @@
 use fs2::FileExt;
 use parking_lot::{Mutex, MutexGuard};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -8,7 +8,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{validate_name, LockGuard, Record, Store};
+use super::{validate_name, LockGuard, OrderReservation, Record, Store};
+
+fn count_on(conn: &Connection, user: &str, day: &str) -> Result<usize, String> {
+    conn.query_row(
+        "SELECT count(*) FROM records WHERE collection = 'orders'
+         AND json_extract(data, '$.user_id') = ?1 AND json_extract(data, '$.date') = ?2
+         AND coalesce(json_extract(data, '$.submission'), 'accepted') <> 'rejected'",
+        params![user, day],
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS records (
@@ -67,6 +78,72 @@ impl SqliteStore {
 }
 
 impl Store for SqliteStore {
+    fn recent_orders(&self, user: &str, limit: usize) -> Result<Vec<Record>, String> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT data FROM records WHERE collection = 'orders' AND json_extract(data, '$.user_id') = ?1
+             ORDER BY json_extract(data, '$.created_at') DESC, id DESC LIMIT ?2",
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user, limit], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.map(|r| {
+            serde_json::from_str(&r.map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+        })
+        .collect()
+    }
+
+    fn order_count(&self, user: &str, date: &str) -> Result<usize, String> {
+        count_on(&self.conn.lock(), user, date)
+    }
+
+    fn reserve_order(&self, order: &Record, limit: usize) -> Result<OrderReservation, String> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let id = order["id"].as_str().ok_or("missing order id")?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT data FROM records WHERE collection = 'orders' AND id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(data) = existing {
+            return serde_json::from_str(&data)
+                .map(OrderReservation::Existing)
+                .map_err(|e| e.to_string());
+        }
+        let user = order["user_id"].as_str().ok_or("missing user")?;
+        let day = order["date"].as_str().ok_or("missing date")?;
+        if count_on(&tx, user, day)? >= limit {
+            return Ok(OrderReservation::DailyLimit);
+        }
+        tx.execute(
+            "INSERT INTO records(collection, id, data) VALUES ('orders', ?1, ?2)",
+            params![id, order.to_string()],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(OrderReservation::Reserved)
+    }
+
+    fn settle_order(&self, order: &Record) -> Result<(), String> {
+        let id = order["id"].as_str().ok_or("missing order id")?;
+        let user = order["user_id"].as_str().ok_or("missing user")?;
+        let rows = self.conn.lock().execute(
+            "UPDATE records SET data = ?1 WHERE collection = 'orders' AND id = ?2
+             AND json_extract(data, '$.user_id') = ?3 AND json_extract(data, '$.submission') = 'pending'",
+            params![order.to_string(), id, user],
+        ).map_err(|e| e.to_string())?;
+        if rows != 1 {
+            return Err("order reservation is no longer pending".into());
+        }
+        Ok(())
+    }
+
     fn get(&self, collection: &str, id: &str) -> Option<Record> {
         validate_name(collection).expect("valid collection");
         let conn = self.conn.lock();
