@@ -110,9 +110,20 @@ function matches(row: { market?: Market; symbol: string } | null, market: Market
   return row?.market === market && row.symbol === symbol.trim().toUpperCase()
 }
 
+const knownFeed = (name: string) => name === 'mock' || name === 'toss' || name === 'kiwoom'
+const unixTime = (n?: number) => n != null && Number.isSafeInteger(n) && n > 0 && n < 1e11
+
+function validCandle(row: Candle, i: number, candles: Candle[]) {
+  return !!row && unixTime(row.time) && (!i || row.time > candles[i - 1].time)
+    && [row.open, row.high, row.low, row.close, row.volume].every(Number.isFinite)
+    && row.low > 0 && row.low <= Math.min(row.open, row.close) && row.high >= Math.max(row.open, row.close)
+    && row.volume >= 0
+}
+
 function usableQuote(q: WatchQuote, market: Market, symbol: string): boolean {
   return matches(q, market, symbol) && !q.error && q.currency === (market === 'KR' ? 'KRW' : 'USD')
-    && q.price != null && Number.isFinite(q.price) && q.price > 0
+    && q.price != null && Number.isFinite(q.price) && q.price > 0 && unixTime(q.time)
+    && (q.reported_time == null || (unixTime(q.reported_time) && q.reported_time === q.time))
 }
 
 export const marketApi = {
@@ -138,8 +149,9 @@ export const marketApi = {
       `/market/candles?${new URLSearchParams({ market, symbol, interval, limit: String(limit) })}`,
       { cache: 'no-store', signal },
     )
-    if (!matches(data, market, symbol) || data.interval !== interval || !Array.isArray(data.candles)) {
-      throw new Error('차트의 종목이나 조회 주기가 일치하지 않습니다.')
+    if (!matches(data, market, symbol) || data.interval !== interval || !knownFeed(data.provider)
+      || !Array.isArray(data.candles) || !data.candles.every(validCandle)) {
+      throw new Error('종목, 조회 주기 또는 차트 가격을 확인할 수 없습니다.')
     }
     return data
   },
@@ -148,6 +160,7 @@ export const marketApi = {
     const { items, provider } = await api<{ items: WatchQuote[]; provider: string }>(
       `/market/quotes?${new URLSearchParams({ market, symbols: symbols.join(',') })}`, { cache: 'no-store' },
     )
+    if (!Array.isArray(items) || !knownFeed(provider)) throw new Error('종목 목록의 시세 출처를 확인할 수 없습니다.')
     const received = new Map<string, WatchQuote | null>()
     for (const q of items) {
       if (q?.symbol) received.set(q.symbol, received.has(q.symbol) ? null : q)
@@ -162,7 +175,7 @@ export const marketApi = {
   },
   quote: async (market: Market, symbol: string, signal?: AbortSignal) => {
     const result = await api<{ quote: Quote; provider: string }>(`/market/quote?${new URLSearchParams({ market, symbol })}`, { cache: 'no-store', signal })
-    if (!usableQuote(result.quote, market, symbol)) throw new Error('현재가의 종목, 통화 또는 가격을 확인할 수 없습니다.')
+    if (!knownFeed(result.provider) || !usableQuote(result.quote, market, symbol)) throw new Error('현재가의 종목, 통화 또는 가격을 확인할 수 없습니다.')
     return { quote: { ...result.quote, provider: result.provider, receivedAt: Date.now() } }
   },
   search: (market: Market, q: string, signal?: AbortSignal) =>

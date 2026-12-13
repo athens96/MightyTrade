@@ -123,6 +123,7 @@ export function seedQuoteFromWatch(
     symbol,
     provider: row.provider,
     receivedAt: row.receivedAt,
+    reported_time: row.reported_time,
     name: row.name,
     price: row.price,
     change: row.change ?? 0,
@@ -153,6 +154,7 @@ export function mergeRealtimeTick(
   if (tick.currency !== currency) return base
   const eventMs = tradeMillis(tick.timestamp)
   const time = Math.floor((eventMs ?? nowMs) / 1000)
+  const reported_time = eventMs === null ? undefined : time
   if (base && ((eventMs !== null && time < base.time) || (base.receivedAt && nowMs < base.receivedAt))) return base
   const px = tick.price
   if (!base) {
@@ -163,13 +165,13 @@ export function mergeRealtimeTick(
       price: px,
       change: 0,
       change_pct: 0,
-      currency, time, receivedAt: nowMs,
+      currency, time, reported_time, receivedAt: nowMs,
     }
   }
   const prev = base.prev_close && base.prev_close > 0 ? base.prev_close : null
   return {
     ...base,
-    time, receivedAt: nowMs,
+    time, reported_time, receivedAt: nowMs,
     price: px,
     change: prev ? px - prev : 0,
     change_pct: prev ? (px / prev - 1) * 100 : 0,

@@ -491,7 +491,7 @@ pub async fn orderbook(state: &AppState, user_id: &str, market: Market, symbol: 
     p1.insert("symbol".to_string(), symbol.to_string());
     let book = normalize(
         client
-            .request("GET", "/api/v1/orderbook", Some(&p1), None, None)
+            .market_data(market, "/api/v1/orderbook", p1)
             .await?
             .unwrap_or_else(|| json!({})),
         "",
@@ -501,7 +501,7 @@ pub async fn orderbook(state: &AppState, user_id: &str, market: Market, symbol: 
     p2.insert("count".to_string(), "30".to_string());
     // Keep a valid book usable when the separate recent-trades endpoint is missing.
     let trades = client
-        .request("GET", "/api/v1/trades", Some(&p2), None, None)
+        .market_data(market, "/api/v1/trades", p2)
         .await.ok().flatten().map(|v| normalize(v, ""));
     super::depth::snapshot(market, symbol, client.kind().as_str(), book, trades)
 }

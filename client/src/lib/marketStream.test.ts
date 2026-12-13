@@ -45,6 +45,16 @@ describe('호가와 차트의 종목·시점 구분', () => {
     expect(mergeRealtimeTick(q, { ...event, timestamp: '2026-12-11T15:35:00Z' }, 'US', 'AAPL', q.time * 1000 + 120000)?.time).toBe(seconds('2026-12-11T15:35:00Z'))
   })
 
+  it('원본 시각과 수신 시각을 구분하고 시각이 불완전한 체결에 예전 날짜를 붙이지 않는다', () => {
+    const received = Date.parse('2026-12-11T15:35:02Z')
+    const seed = seedQuoteFromWatch('US', 'AAPL', { ...q, reported_time: q.time })
+    expect(seed?.reported_time).toBe(q.time)
+    expect(mergeRealtimeTick(seed, { ...event, timestamp: '153500' }, 'US', 'AAPL', received)?.reported_time).toBeUndefined()
+    const trade = mergeRealtimeTick(seed, { ...event, timestamp: '2026-12-11T15:35:00Z' }, 'US', 'AAPL', received)
+    expect(trade?.reported_time).toBe(received / 1000 - 2)
+    expect(trade?.receivedAt).toBe(received)
+  })
+
   it('조회 결과가 다른 종목이거나 출처가 불분명하면 화면에 쓰지 않는다', () => {
     const result = { provider: 'toss', market: 'US', symbol: 'AAPL', orderbook: { asks: [event], bids: [] },
       trades: [event, { ...event, symbol: 'TSLA' }, { ...event, volume: 0 }] }

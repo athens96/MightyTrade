@@ -20,6 +20,22 @@ describe('요청한 시장과 종목에 맞는 자료만 표시', () => {
     mockResponse({ quote: stock, provider: 'mock' })
     await expect(marketApi.quote('US', 'AAPL')).resolves.toMatchObject({ quote: { ...stock, provider: 'mock' } })
   })
+  it('출처와 시각을 검사하고 잘못된 봉이나 순서가 뒤집힌 봉을 차트에 보내지 않는다', async () => {
+    const bar = { time: 1000, open: 110, high: 115, low: 99, close: 104, volume: 330 }
+    const frame = { market: 'US', symbol: 'AAPL', interval: '1d', provider: 'toss' }
+    for (const candles of [[{ ...bar, high: 50 }], [{ ...bar, volume: -2 }], [bar, bar], [bar, { ...bar, time: 800 }]]) {
+      mockResponse({ ...frame, candles })
+      await expect(marketApi.candles('US', 'AAPL', '1d')).rejects.toThrow()
+    }
+    mockResponse({ ...frame, candles: [bar] })
+    await expect(marketApi.candles('US', 'AAPL', '1d')).resolves.toHaveProperty('provider', 'toss')
+    mockResponse({ quote: stock, provider: 'unknown' })
+    await expect(marketApi.quote('US', 'AAPL')).rejects.toThrow()
+    mockResponse({ quote: { ...stock, time: 0 }, provider: 'toss' })
+    await expect(marketApi.quote('US', 'AAPL')).rejects.toThrow()
+    mockResponse({ quote: { ...stock, reported_time: 'yesterday' }, provider: 'toss' })
+    await expect(marketApi.quote('US', 'AAPL')).rejects.toThrow()
+  })
   it('일괄 조회에서 누락, 다른 시장, 중복, 요청 밖 응답을 신뢰하지 않는다', async () => {
     mockResponse({ provider: 'mock', items: [
       stock, { ...stock, symbol: 'B' }, { ...stock, symbol: 'C', market: 'KR' },

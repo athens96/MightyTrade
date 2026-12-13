@@ -319,6 +319,7 @@ async fn mismatched_or_invalid_prices_cannot_be_order_references() {
     for quotes in [
         json!([{"symbol":"QQQ","lastPrice":100}]),
         json!([{"symbol":"SPY","currency":"KRW","lastPrice":110}]),
+        json!([{"symbol":"SPY","market":"KR","lastPrice":110}]),
         json!([{"symbol":"SPY","lastPrice":"NaN"}]),
         json!([{"symbol":"SPY","lastPrice":0}]),
     ] {

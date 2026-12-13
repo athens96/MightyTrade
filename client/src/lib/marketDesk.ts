@@ -83,6 +83,17 @@ export function quoteTime(ms?: number | null) {
   })
 }
 
+const reportedClock = new Intl.DateTimeFormat('ko-KR', {
+  timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
+  hourCycle: 'h23', hour: '2-digit', minute: '2-digit', second: '2-digit',
+})
+
+export function reportedTime(quote?: WatchQuote | null) {
+  const seconds = quote?.reported_time
+  if (quote?.provider === 'mock' || !seconds || !Number.isSafeInteger(seconds) || seconds <= 0 || seconds >= 1e11) return null
+  return reportedClock.format(seconds * 1000)
+}
+
 export interface DeskRow {
   stock: DeskItem
   price: number | null
@@ -93,11 +104,23 @@ export interface DeskRow {
   inBatch: boolean
 }
 
-export function deskRows(stocks: DeskItem[], quotes: Record<string, WatchQuote>, now: number, ttl: number): DeskRow[] {
+export function delayedSource(q: WatchQuote | null | undefined, now: number, marketOpen: boolean) {
+  if (!q?.reported_time || q.provider === 'mock') return false
+  const age = now - q.reported_time * 1000
+  return age < -60_000 || (marketOpen && age > 300_000)
+}
+
+export function staleQuote(q: WatchQuote | undefined, now: number, ttl: number, marketOpen: boolean, failed: boolean) {
+  return priceOf(q) !== null && (failed || !q?.receivedAt || now - q.receivedAt > ttl
+    || q.receivedAt > now + 3000 || delayedSource(q, now, marketOpen))
+}
+
+export function deskRows(stocks: DeskItem[], quotes: Record<string, WatchQuote>, now: number, ttl: number,
+  marketOpen = false, failed = false): DeskRow[] {
   return stocks.map((stock, i) => {
     const q = quotes[stock.symbol]
     const price = priceOf(q)
-    const stale = price !== null && (!q.receivedAt || now - q.receivedAt > ttl || q.receivedAt > now + 3000)
+    const stale = staleQuote(q, now, ttl, marketOpen, failed)
     const change = stale ? null : changeOf(q)
     return {
       stock: stock.name === stock.symbol && q?.name ? { ...stock, name: q.name } : stock,

@@ -41,6 +41,21 @@ impl Market {
         }
     }
 
+    pub fn currency(self) -> &'static str {
+        match self {
+            Market::KR => "KRW",
+            Market::US => "USD",
+        }
+    }
+
+    /// Some topic-bound records omit the identifiers. When supplied, all must match.
+    pub fn accepts_record(self, row: &serde_json::Value, symbol: &str) -> bool {
+        row.is_object()
+            && (row["symbol"].is_null() || row["symbol"].as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case(symbol)))
+            && (row["market"].is_null() || row["market"] == self.as_str())
+            && (row["currency"].is_null() || row["currency"] == self.currency())
+    }
+
     pub fn validate_symbol(&self, symbol: &str) -> bool {
         match self {
             Market::KR => KR_SYMBOL_RE.is_match(symbol),
@@ -108,6 +123,18 @@ pub struct Candle {
     pub volume: f64,
 }
 
+impl Candle {
+    pub fn valid_prices(&self) -> bool {
+        [self.open, self.high, self.low, self.close].iter().all(|v| v.is_finite() && *v > 0.0)
+            && self.low <= self.open.min(self.close)
+            && self.high >= self.open.max(self.close)
+    }
+
+    pub fn valid(&self) -> bool {
+        self.valid_prices() && self.volume.is_finite() && self.volume >= 0.0
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Quote {
     pub market: String,
@@ -119,6 +146,9 @@ pub struct Quote {
     pub change_pct: f64,
     pub currency: String,
     pub time: i64,
+    /// Present only when the broker supplied an absolute time, never for a server receipt timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_time: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]

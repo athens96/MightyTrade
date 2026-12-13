@@ -289,6 +289,23 @@ pub fn is_kr_symbol(sym: &str) -> bool {
     sym.len() == 6 && sym.chars().all(|c| c.is_ascii_digit())
 }
 
+fn verify_stock_code(row: &Value, expected: &str, domestic: bool) -> ApiResult<()> {
+    if row["stk_cd"].is_null() {
+        return Ok(());
+    }
+    let code = row["stk_cd"].as_str().unwrap_or("").trim();
+    if code.eq_ignore_ascii_case(expected)
+        || (domestic && expected.len() == 6 && code.len() == 7
+            && code.starts_with(['A', 'J', 'Q']) && code[1..].eq_ignore_ascii_case(expected))
+    {
+        return Ok(());
+    }
+    Err(ApiError::bad_gateway(
+        "kiwoom_symbol_mismatch",
+        "키움증권에서 받은 종목 코드가 요청한 종목과 다릅니다.",
+    ))
+}
+
 pub fn guess_us_exch(symbol: &str) -> &'static str {
     const AMEX_ETFS: &[&str] = &[
         "SPY", "VOO", "VTI", "SCHD", "JEPI", "JEPQ", "GLD", "SLV", "DBC", "XLE", "XLF", "XLK",
@@ -1127,6 +1144,12 @@ impl KiwoomClient {
     ) -> ApiResult<Option<Value>> {
         let p = |k: &str| params.and_then(|m| m.get(k)).map(|s| s.as_str()).unwrap_or("");
 
+        let domestic = |symbol: &str| match p("market") {
+            "KR" => true,
+            "US" => false,
+            _ => is_kr_symbol(symbol),
+        };
+
         if method == "GET" && path == "/api/v1/prices" {
             let mut seen = HashSet::new();
             let syms: Vec<&str> = p("symbols")
@@ -1135,13 +1158,13 @@ impl KiwoomClient {
                 .filter(|s| !s.is_empty() && seen.insert(*s))
                 .collect();
             if syms.len() == 1 {
-                let row = self.fetch_price(syms[0]).await?;
+                let row = self.fetch_price(syms[0], domestic(syms[0])).await?;
                 return Ok(Some(Value::Array(vec![row])));
             }
             let mut rows = Vec::with_capacity(syms.len());
             let mut fatal_err: Option<ApiError> = None;
             for sym in syms {
-                match self.fetch_price(sym).await {
+                match self.fetch_price(sym, domestic(sym)).await {
                     Ok(row) => rows.push(row),
                     Err(e) => {
                         if is_fatal_kiwoom_err(&e) {
@@ -1164,7 +1187,7 @@ impl KiwoomClient {
             let interval = p("interval");
             let before = params.and_then(|m| m.get("before")).map(|s| s.as_str());
             let count = p("count").parse::<usize>().unwrap_or(200);
-            return Ok(Some(self.fetch_candles(sym, interval, count, before).await?));
+            return Ok(Some(self.fetch_candles(sym, interval, count, before, domestic(sym)).await?));
         }
 
         if method == "GET" && path == "/api/v1/stocks/all" {
@@ -1183,13 +1206,13 @@ impl KiwoomClient {
 
         if method == "GET" && path == "/api/v1/orderbook" {
             let sym = p("symbol");
-            return Ok(Some(self.fetch_orderbook(sym).await?));
+            return Ok(Some(self.fetch_orderbook(sym, domestic(sym)).await?));
         }
 
         if method == "GET" && path == "/api/v1/trades" {
             let sym = p("symbol");
             let count = p("count").parse::<usize>().unwrap_or(30);
-            return Ok(Some(Value::Array(self.fetch_trades(sym, count).await?)));
+            return Ok(Some(Value::Array(self.fetch_trades(sym, count, domestic(sym)).await?)));
         }
 
         if method == "GET" && path.starts_with("/api/v1/market-calendar/") {
@@ -1289,13 +1312,15 @@ impl KiwoomClient {
         ))
     }
 
-    async fn fetch_price(&self, sym: &str) -> ApiResult<Value> {
-        if is_kr_symbol(sym) {
+    async fn fetch_price(&self, sym: &str, domestic: bool) -> ApiResult<Value> {
+        if domestic {
             let (v, _, _) = self
                 .tr_post("/api/dostk/stkinfo", "ka10001", &json!({ "stk_cd": sym }), "N", "")
                 .await?;
+            verify_stock_code(&v, sym, true)?;
             let px = parse_kiwoom_abs(v.get("cur_prc"))
                 .or_else(|| parse_kiwoom_abs(v.get("stck_prpr")))
+                .filter(|p| *p > 0.0)
                 .ok_or_else(|| ApiError::not_found("stock_not_found", sym))?;
             let prev = parse_kiwoom_abs(v.get("base_pric"))
                 .filter(|x| *x > 0.0)
@@ -1356,10 +1381,9 @@ impl KiwoomClient {
                     .await;
                 match res {
                     Ok((v, _, _)) => {
-                        let px = parse_kiwoom_abs(v.get("cur_prc"))
-                            .filter(|p| *p > 0.0)
-                            .or_else(|| parse_kiwoom_abs(v.get("base_close_pric")).filter(|p| *p > 0.0))
-                            .or_else(|| parse_kiwoom_abs(v.get("pre_open_pric")).filter(|p| *p > 0.0));
+                        verify_stock_code(&v, sym, false)?;
+                        // The previous close or premarket opening price cannot authorize an order.
+                        let px = parse_kiwoom_abs(v.get("cur_prc")).filter(|p| *p > 0.0);
                         if let Some(p) = px {
                             let prev = parse_kiwoom_abs(v.get("base_close_pric"))
                                 .filter(|x| *x > 0.0)
@@ -1422,6 +1446,7 @@ impl KiwoomClient {
         interval: &str,
         count: usize,
         before: Option<&str>,
+        kr_sym: bool,
     ) -> ApiResult<Value> {
         let kst = FixedOffset::east_opt(9 * 3600).unwrap();
         let now_kst = Utc::now().with_timezone(&kst);
@@ -1433,7 +1458,7 @@ impl KiwoomClient {
             .filter(|s| s.len() == 8 && s.chars().all(|c| c.is_ascii_digit()))
             .unwrap_or_else(|| now_kst.format("%Y%m%d").to_string());
 
-        let (v, cont_yn, next_key) = if is_kr_symbol(sym) {
+        let (v, cont_yn, next_key) = if kr_sym {
             if interval == "1m" {
                 let (c_yn, n_key) = match cont_token {
                     Some(k) => ("Y", k),
@@ -1555,10 +1580,11 @@ impl KiwoomClient {
             ],
         );
 
-        let kr_sym = is_kr_symbol(sym);
+        verify_stock_code(&v, sym, kr_sym)?;
         let mut candles = Vec::with_capacity(raw_rows.len().min(count));
         let mut oldest_dt: Option<String> = None;
         for r in raw_rows.iter().take(count) {
+            verify_stock_code(r, sym, kr_sym)?;
             let ts = if interval == "1m" {
                 let combined = first_str(r, &["cntr_tm", "dt_tm", "timestamp"]).map(|s| s.to_string()).or_else(|| {
                     let d = first_str(r, &["stck_bsop_date", "bus_dt", "dt"])?;
@@ -1608,7 +1634,7 @@ impl KiwoomClient {
             }
         }
 
-        let next_before = if !is_kr_symbol(sym) || interval == "1m" {
+        let next_before = if !kr_sym || interval == "1m" {
             if cont_yn == "Y" && !next_key.is_empty() {
                 Value::String(format!("CONT:{next_key}"))
             } else {
@@ -1632,6 +1658,7 @@ impl KiwoomClient {
         };
 
         Ok(json!({
+            "market": if kr_sym { "KR" } else { "US" }, "symbol":sym,
             "candles": candles,
             "nextBefore": next_before,
         }))
@@ -1713,16 +1740,17 @@ impl KiwoomClient {
         let (v, _, _) = self
             .tr_post("/api/dostk/stkinfo", "ka10001", &json!({ "stk_cd": sym }), "N", "")
             .await?;
+        verify_stock_code(&v, sym, true)?;
         Ok(json!({
             "upperLimitPrice": parse_kiwoom_abs(v.get("upl_pric")),
             "lowerLimitPrice": parse_kiwoom_abs(v.get("lst_pric")),
         }))
     }
 
-    async fn fetch_orderbook(&self, sym: &str) -> ApiResult<Value> {
-        if !is_kr_symbol(sym) {
+    async fn fetch_orderbook(&self, sym: &str, domestic: bool) -> ApiResult<Value> {
+        if !domestic {
             let exch = self.resolve_us_exch(sym).await;
-            let Ok((v, _, _)) = self
+            let (v, _, _) = self
                 .tr_post(
                     "/api/us/mrkcond",
                     "usa20101",
@@ -1730,10 +1758,8 @@ impl KiwoomClient {
                     "N",
                     "",
                 )
-                .await
-            else {
-                return Ok(json!({ "asks": [], "bids": [], "totalAskVolume": 0, "totalBidVolume": 0 }));
-            };
+                .await?;
+            verify_stock_code(&v, sym, false)?;
             let mut asks = Vec::new();
             let mut bids = Vec::new();
             for i in 1..=10 {
@@ -1781,6 +1807,7 @@ impl KiwoomClient {
             .tr_post("/api/dostk/mrkcond", "ka10004", &json!({ "stk_cd": sym }), "N", "")
             .await?;
 
+        verify_stock_code(&v, sym, true)?;
         let ask_keys = [
             ("sel_fpr_bid", "sel_fpr_req"),
             ("sel_2th_pre_bid", "sel_2th_pre_req"),
@@ -1838,8 +1865,8 @@ impl KiwoomClient {
         }))
     }
 
-    async fn fetch_trades(&self, sym: &str, count: usize) -> ApiResult<Vec<Value>> {
-        if !is_kr_symbol(sym) {
+    async fn fetch_trades(&self, sym: &str, count: usize, domestic: bool) -> ApiResult<Vec<Value>> {
+        if !domestic {
             let exch = self.resolve_us_exch(sym).await;
             let Ok((v, _, _)) = self
                 .tr_post(
@@ -1853,9 +1880,11 @@ impl KiwoomClient {
             else {
                 return Ok(vec![]);
             };
+            verify_stock_code(&v, sym, false)?;
             let rows = first_arr(&v, &["result_list", "output"]);
             let mut out = Vec::with_capacity(rows.len().min(count));
             for r in rows.iter().take(count) {
+                verify_stock_code(r, sym, false)?;
                 // Daily accumulated quantity and price change are not individual prints.
                 let Some(tm) = first_str(r, &["cntr_tm", "tm"]) else { continue };
                 if tm.len() != 6 || chrono::NaiveTime::parse_from_str(tm, "%H%M%S").is_err() {
@@ -1871,9 +1900,11 @@ impl KiwoomClient {
         let (v, _, _) = self
             .tr_post("/api/dostk/stkinfo", "ka10003", &json!({ "stk_cd": sym }), "N", "")
             .await?;
+        verify_stock_code(&v, sym, true)?;
         let rows = first_arr(&v, &["cntr_infr", "output"]);
         let mut out = Vec::with_capacity(rows.len().min(count));
         for r in rows.iter().take(count) {
+            verify_stock_code(r, sym, true)?;
             let raw_px = parse_kiwoom_signed(r.get("cur_prc")).unwrap_or(0.0);
             let px = raw_px.abs();
             let raw_vol = parse_kiwoom_signed(r.get("cntr_trde_qty").or_else(|| r.get("trde_qty"))).unwrap_or(0.0);

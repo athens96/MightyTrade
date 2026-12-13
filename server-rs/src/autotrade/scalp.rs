@@ -329,21 +329,21 @@ async fn score_candidates(state: &AppState, bot: &Value, cfg: &ScalpCfg) -> ApiR
             tp.insert("symbol".to_string(), cand.symbol.clone());
             tp.insert("count".to_string(), "30".to_string());
             if let Ok(Some(Value::Array(arr))) = client
-                .request("GET", "/api/v1/trades", Some(&tp), None, None)
+                .market_data(market, "/api/v1/trades", tp)
                 .await
             {
                 trades_vec = arr.into_iter().filter(|row| {
-                    market::depth::compatible(row, market, &cand.symbol)
+                    market.accepts_record(row, &cand.symbol)
                 }).collect();
             }
             let mut bp = HashMap::new();
             bp.insert("symbol".to_string(), cand.symbol.clone());
             if let Ok(Some(v)) = client
-                .request("GET", "/api/v1/orderbook", Some(&bp), None, None)
+                .market_data(market, "/api/v1/orderbook", bp)
                 .await
             {
                 let normalized = normalize(v, "");
-                if market::depth::compatible(&normalized, market, &cand.symbol) {
+                if market.accepts_record(&normalized, &cand.symbol) {
                     book_val = normalized;
                 }
             }

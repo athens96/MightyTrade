@@ -2,7 +2,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use dashmap::DashMap;
 use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex as AsyncMutex;
@@ -23,6 +23,7 @@ const STOCK_DETAIL_BATCH: usize = 200;
 const STOCK_DETAIL_SYNC_LIMIT: usize = 400;
 const STOCK_DETAIL_PACE_MS: u64 = 250;
 const MAX_CANDLE_CACHE: usize = 512;
+const MAX_QUOTE_CACHE: usize = 4096;
 const OHLC_CACHE_TTL: f64 = 300.0;
 const OHLC_NEG_TTL: f64 = 60.0;
 const QUOTE_CACHE_TTL: f64 = 3.0;
@@ -72,21 +73,58 @@ fn to_candle(raw: &Value, base: &str) -> Option<Candle> {
         let v = raw.get(k)?;
         v.as_f64()
             .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+            .filter(|n| n.is_finite())
     };
-    Some(Candle {
+    let bar = Candle {
         time: t,
         open: f("openPrice")?,
         high: f("highPrice")?,
         low: f("lowPrice")?,
         close: f("closePrice")?,
-        volume: f("volume").unwrap_or(0.0),
-    })
+        volume: if raw["volume"].is_null() { 0.0 } else { f("volume")? },
+    };
+    bar.valid().then_some(bar)
 }
 
+fn price_mismatch() -> ApiError {
+    ApiError::bad_gateway("invalid_broker_quote", "증권사 시세의 종목, 시장, 통화 또는 기준 시각이 일치하지 않습니다.")
+}
+
+fn read_candle_page(page: &Value, market: Market, symbol: &str, base: &str) -> ApiResult<Vec<Candle>> {
+    let invalid = || ApiError::bad_gateway("invalid_broker_candles", "종목과 차트 가격 정보를 확인할 수 없습니다.");
+    if !market.accepts_record(page, symbol) {
+        return Err(invalid());
+    }
+    let rows = page["candles"].as_array().ok_or_else(invalid)?;
+    rows.iter().map(|r| {
+        if !market.accepts_record(r, symbol) {
+            return Err(invalid());
+        }
+        to_candle(r, base).ok_or_else(invalid)
+    }).collect()
+}
+
+fn trim_cache<K: Eq + std::hash::Hash + Clone, V>(map: &DashMap<K, (f64, V)>, limit: usize, now: f64) {
+    if map.len() < limit {
+        return;
+    }
+    map.retain(|_, v| v.0 > now);
+    if map.len() >= limit {
+        let oldest = map.iter().min_by(|a, b| a.value().0.total_cmp(&b.value().0)).map(|e| e.key().clone());
+        if let Some(key) = oldest {
+            map.remove(&key);
+        }
+    }
+}
+
+// Both exchanges accept some of the same six-character symbols.
+type InstrumentKey = (String, Market, String);
+type ChartKey = (InstrumentKey, String, usize);
+
 pub struct TossMarketProvider {
-    candle_cache: DashMap<(String, String, String, usize), (f64, Vec<Candle>)>,
-    ohlc_cache: DashMap<(String, String), (f64, Option<DailyOhlc>)>,
-    quote_cache: DashMap<(String, String), (f64, Quote)>,
+    candle_cache: DashMap<ChartKey, (f64, Vec<Candle>)>,
+    ohlc_cache: DashMap<(InstrumentKey, chrono::NaiveDate), (f64, Option<DailyOhlc>)>,
+    quote_cache: DashMap<InstrumentKey, (f64, Quote)>,
     name_cache: DashMap<(Market, String), String>,
     stocks: DashMap<(String, Market), (f64, Vec<Instrument>)>,
     stock_locks: DashMap<(String, Market), Arc<AsyncMutex<()>>>,
@@ -178,11 +216,11 @@ impl TossMarketProvider {
             if sym.is_empty() || out.contains_key(&sym) {
                 continue;
             }
-            if let Some(hit) = self.name_cache.get(&(market, sym.clone())) {
-                out.insert(sym, hit.value().clone());
-            } else if let Some(nm) = wl.get(&sym) {
-                self.remember_name(market, &sym, nm);
+            if let Some(nm) = wl.get(&sym) {
+                // Watchlist labels are user input. Never publish them to the shared name cache.
                 out.insert(sym, nm.clone());
+            } else if let Some(hit) = self.name_cache.get(&(market, sym.clone())) {
+                out.insert(sym, hit.value().clone());
             } else if let Some(nm) = crate::quant::screener::lookup_known_name(market, &sym) {
                 out.insert(sym, nm);
             } else if !missing.contains(&sym) {
@@ -232,6 +270,7 @@ impl TossMarketProvider {
                                     .unwrap_or("")
                                     .trim()
                                     .to_uppercase();
+                                if !chunk.contains(&sym) { continue; }
                                 let nm = r
                                     .get("name")
                                     .and_then(|v| v.as_str())
@@ -282,6 +321,7 @@ impl TossMarketProvider {
         &self,
         state: &AppState,
         user_id: &str,
+        market: Market,
         symbol: &str,
         base: &str,
         needed: usize,
@@ -289,8 +329,7 @@ impl TossMarketProvider {
         let client = state.get_broker_client(user_id)?;
         let scoped_uid = format!("{user_id}:{}", client.kind().as_str());
         let key = (
-            scoped_uid,
-            symbol.to_string(),
+            (scoped_uid, market, symbol.to_string()),
             base.to_string(),
             needed,
         );
@@ -303,6 +342,7 @@ impl TossMarketProvider {
 
         let mut by_time: BTreeMap<i64, Candle> = BTreeMap::new();
         let mut before: Option<String> = None;
+        let mut cursors = HashSet::new();
 
         for _ in 0..MAX_PAGES {
             let remaining = needed.saturating_sub(by_time.len()).max(1);
@@ -314,41 +354,24 @@ impl TossMarketProvider {
                 params.insert("before".to_string(), b.clone());
             }
             let result = client
-                .request("GET", "/api/v1/candles", Some(&params), None, None)
+                .market_data(market, "/api/v1/candles", params)
                 .await?
                 .unwrap_or(Value::Null);
-            let rows = result
-                .get("candles")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            for r in &rows {
-                if let Some(c) = to_candle(r, base) {
-                    by_time.insert(c.time, c);
-                }
+            for candle in read_candle_page(&result, market, symbol, base)? {
+                by_time.entry(candle.time).or_insert(candle);
             }
             before = result
                 .get("nextBefore")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            if before.is_none() || by_time.len() >= needed {
+            if !before.as_ref().is_some_and(|c| !c.is_empty() && cursors.insert(c.clone())) || by_time.len() >= needed {
                 break;
             }
         }
 
         let candles: Vec<Candle> = by_time.into_values().collect();
         let ttl = if base == "1m" { 10.0 } else { 60.0 };
-        self.candle_cache.retain(|_, v| v.0 > now);
-        if self.candle_cache.len() >= MAX_CANDLE_CACHE {
-            if let Some(oldest_k) = self
-                .candle_cache
-                .iter()
-                .min_by(|a, b| a.value().0.total_cmp(&b.value().0))
-                .map(|e| e.key().clone())
-            {
-                self.candle_cache.remove(&oldest_k);
-            }
-        }
+        trim_cache(&self.candle_cache, MAX_CANDLE_CACHE, now);
         self.candle_cache.insert(key, (now + ttl, candles.clone()));
         Ok(candles)
     }
@@ -365,18 +388,18 @@ impl TossMarketProvider {
         Self::check(market, symbol)?;
         let out = match interval {
             Interval::M1 | Interval::D1 => {
-                self.fetch_base(state, user_id, symbol, interval.as_str(), limit)
+                self.fetch_base(state, user_id, market, symbol, interval.as_str(), limit)
                     .await?
             }
             Interval::W1 => {
                 let needed = ((limit + 1) * 5).min(PAGE_SIZE * MAX_PAGES);
-                let daily = self.fetch_base(state, user_id, symbol, "1d", needed).await?;
+                let daily = self.fetch_base(state, user_id, market, symbol, "1d", needed).await?;
                 resample_weekly(&daily)
             }
             _ => {
                 let factor = (interval.seconds() / 60) as usize;
                 let needed = ((limit + 1) * factor).min(PAGE_SIZE * MAX_PAGES);
-                let minutes = self.fetch_base(state, user_id, symbol, "1m", needed).await?;
+                let minutes = self.fetch_base(state, user_id, market, symbol, "1m", needed).await?;
                 resample_intraday(&minutes, interval.seconds())
             }
         };
@@ -403,8 +426,7 @@ impl TossMarketProvider {
         let client = state.get_broker_client(user_id)?;
         let day_key = (start_ts.max(0) / 86400) as usize;
         let key = (
-            format!("{user_id}:{}", client.kind().as_str()),
-            symbol.to_string(),
+            (format!("{user_id}:{}", client.kind().as_str()), market, symbol.to_string()),
             "1d-history".to_string(),
             day_key,
         );
@@ -417,6 +439,7 @@ impl TossMarketProvider {
 
         let mut by_time: BTreeMap<i64, Candle> = BTreeMap::new();
         let mut before: Option<String> = None;
+        let mut cursors = HashSet::new();
 
         for _ in 0..HISTORY_MAX_PAGES {
             let mut params = HashMap::new();
@@ -427,31 +450,25 @@ impl TossMarketProvider {
                 params.insert("before".to_string(), b.clone());
             }
             let result = client
-                .request("GET", "/api/v1/candles", Some(&params), None, None)
+                .market_data(market, "/api/v1/candles", params)
                 .await?
                 .unwrap_or(Value::Null);
-            let rows = result
-                .get("candles")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
             let mut page_min: Option<i64> = None;
-            for r in &rows {
-                if let Some(c) = to_candle(r, "1d") {
-                    page_min = Some(page_min.map_or(c.time, |m| m.min(c.time)));
-                    by_time.insert(c.time, c);
-                }
+            for candle in read_candle_page(&result, market, symbol, "1d")? {
+                page_min = Some(page_min.map_or(candle.time, |m| m.min(candle.time)));
+                by_time.entry(candle.time).or_insert(candle);
             }
             before = result
                 .get("nextBefore")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            if before.is_none() || page_min.is_none() || page_min.unwrap() <= start_ts {
+            if !before.as_ref().is_some_and(|c| !c.is_empty() && cursors.insert(c.clone())) || page_min.is_none_or(|t| t <= start_ts) {
                 break;
             }
         }
 
         let candles: Vec<Candle> = by_time.into_values().collect();
+        trim_cache(&self.candle_cache, MAX_CANDLE_CACHE, now);
         self.candle_cache
             .insert(key, (now + HISTORY_TTL, candles.clone()));
         Ok(candles)
@@ -466,6 +483,17 @@ impl TossMarketProvider {
         symbol: &str,
         p: &Value,
     ) -> ApiResult<Quote> {
+        if p["symbol"].is_null() || !market.accepts_record(p, symbol) {
+            return Err(price_mismatch());
+        }
+        let when = match &p["timestamp"] {
+            Value::Null => Utc::now(),
+            Value::String(s) => parse_ts(s).ok_or_else(price_mismatch)?,
+            _ => return Err(price_mismatch()),
+        };
+        if when.timestamp() <= 0 || when > Utc::now() + chrono::Duration::minutes(1) {
+            return Err(price_mismatch());
+        }
         let price = p
             .get("lastPrice")
             .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
@@ -481,8 +509,15 @@ impl TossMarketProvider {
         let mut high = pos_f("highPrice");
         let mut low = pos_f("lowPrice");
 
-        let cache_key = (format!("{user_id}:{broker_kind}"), symbol.to_string());
+        let instrument = (format!("{user_id}:{broker_kind}"), market, symbol.to_string());
+        let cache_key = (instrument.clone(), market.local_date(when));
         let now = now_secs();
+        if let Some(hit) = self.quote_cache.get(&instrument) {
+            if hit.0 > now && hit.1.time > when.timestamp() {
+                return Ok(hit.1.clone());
+            }
+        }
+        trim_cache(&self.ohlc_cache, MAX_QUOTE_CACHE, now);
         let all_from_price =
             prev_opt.is_some() && open.is_some() && high.is_some() && low.is_some();
 
@@ -509,7 +544,7 @@ impl TossMarketProvider {
             } else {
                 // Only hit 1d candle endpoint once per 5 minutes (60s negative cache on failure)
                 // so frequent watchlist quote polling never triggers broker 429 storms.
-                match self.fetch_base(state, user_id, symbol, "1d", 2).await {
+                match self.fetch_base(state, user_id, market, symbol, "1d", 2).await {
                     Ok(daily) => {
                         let d_prev = if daily.len() >= 2 {
                             Some(daily[daily.len() - 2].close).filter(|x| *x > 0.0)
@@ -585,18 +620,8 @@ impl TossMarketProvider {
         }
 
         let change = price - prev;
-        let ts = p
-            .get("timestamp")
-            .and_then(|v| v.as_str())
-            .and_then(parse_ts)
-            .map(|d| d.timestamp())
-            .unwrap_or_else(|| Utc::now().timestamp());
-        let currency = p
-            .get("currency")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(if market == Market::KR { "KRW" } else { "USD" })
-            .to_string();
+        let ts = when.timestamp();
+        let currency = market.currency().to_string();
 
         let row_name = p
             .get("name")
@@ -622,13 +647,19 @@ impl TossMarketProvider {
             },
             currency,
             time: ts,
+            reported_time: (broker_kind == "toss" && !p["timestamp"].is_null()).then_some(ts),
             open,
             high,
             low,
             prev_close: prev_opt,
         };
-        self.quote_cache
-            .insert(cache_key, (now + QUOTE_CACHE_TTL, quote.clone()));
+        trim_cache(&self.quote_cache, MAX_QUOTE_CACHE, now);
+        let mut slot = self.quote_cache.entry(instrument).or_insert_with(|| (now + QUOTE_CACHE_TTL, quote.clone()));
+        // A newer request may have finished while this one fetched daily candles.
+        if slot.0 > now && slot.1.time > quote.time {
+            return Ok(slot.1.clone());
+        }
+        *slot = (now + QUOTE_CACHE_TTL, quote.clone());
         Ok(quote)
     }
 
@@ -645,13 +676,15 @@ impl TossMarketProvider {
         let mut params = HashMap::new();
         params.insert("symbols".to_string(), symbol.to_string());
         let rows = client
-            .request("GET", "/api/v1/prices", Some(&params), None, None)
+            .market_data(market, "/api/v1/prices", params)
             .await?
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
-        let first = rows
-            .first()
-            .ok_or_else(|| ApiError::not_found("stock_not_found", symbol))?;
+        let first = match rows.as_slice() {
+            [] => return Err(ApiError::not_found("stock_not_found", symbol)),
+            [row] => row,
+            _ => return Err(price_mismatch()),
+        };
         let mut q = self
             .build_quote(state, user_id, bkind, market, symbol, first)
             .await?;
@@ -683,7 +716,7 @@ impl TossMarketProvider {
         for sym in symbols {
             match Self::check(market, sym) {
                 Ok(()) => {
-                    if let Some(hit) = self.quote_cache.get(&(scoped_uid.clone(), sym.clone())) {
+                    if let Some(hit) = self.quote_cache.get(&(scoped_uid.clone(), market, sym.clone())) {
                         if hit.0 > now {
                             out.insert(sym.clone(), Ok(hit.1.clone()));
                             continue;
@@ -699,24 +732,26 @@ impl TossMarketProvider {
         if !to_fetch.is_empty() {
             let mut by_sym: HashMap<String, Value> = HashMap::new();
             let mut fatal_err: Option<ApiError> = None;
+            let mut collect = |rows: Option<Value>, expected: &[String]| {
+                let Some(Value::Array(rows)) = rows else { return };
+                for row in rows {
+                    let Some(symbol) = row["symbol"].as_str() else { continue };
+                    let up = symbol.trim().to_uppercase();
+                    if expected.contains(&up) {
+                        // Keep duplicates unusable. A last-row-wins policy can select a different venue.
+                        by_sym.entry(up).and_modify(|old| *old = Value::Null).or_insert(row);
+                    }
+                }
+            };
 
             for chunk in to_fetch.chunks(PRICE_BATCH_SIZE) {
                 let mut params = HashMap::new();
                 params.insert("symbols".to_string(), chunk.join(","));
                 match client
-                    .request("GET", "/api/v1/prices", Some(&params), None, None)
+                    .market_data(market, "/api/v1/prices", params)
                     .await
                 {
-                    Ok(val) => {
-                        for r in val.and_then(|v| v.as_array().cloned()).unwrap_or_default() {
-                            if let Some(s) = r.get("symbol").and_then(|v| v.as_str()) {
-                                let up = s.trim().to_uppercase();
-                                if !up.is_empty() {
-                                    by_sym.insert(up, r);
-                                }
-                            }
-                        }
-                    }
+                    Ok(val) => collect(val, chunk),
                     Err(e) if is_fatal_quote_batch_err(&e) => {
                         fatal_err = Some(e);
                         break;
@@ -729,19 +764,10 @@ impl TossMarketProvider {
                                 let mut sp = HashMap::new();
                                 sp.insert("symbols".to_string(), sym.clone());
                                 match client
-                                    .request("GET", "/api/v1/prices", Some(&sp), None, None)
+                                    .market_data(market, "/api/v1/prices", sp)
                                     .await
                                 {
-                                    Ok(val) => {
-                                        for r in val.and_then(|v| v.as_array().cloned()).unwrap_or_default() {
-                                            if let Some(s) = r.get("symbol").and_then(|v| v.as_str()) {
-                                                let up = s.trim().to_uppercase();
-                                                if !up.is_empty() {
-                                                    by_sym.insert(up, r);
-                                                }
-                                            }
-                                        }
-                                    }
+                                    Ok(val) => collect(val, std::slice::from_ref(sym)),
                                     Err(se) if is_fatal_quote_batch_err(&se) => {
                                         fatal_err = Some(se);
                                         break;
@@ -752,7 +778,7 @@ impl TossMarketProvider {
                             if fatal_err.is_some() {
                                 break;
                             }
-                        } else if out.is_empty() && by_sym.is_empty() {
+                        } else if out.is_empty() {
                             fatal_err = Some(e);
                         }
                     }
@@ -824,13 +850,15 @@ impl TossMarketProvider {
             let resolved = self
                 .resolve_symbol_names(state, user_id, market, &missing_names)
                 .await;
-            let now_after = now_secs();
             for sym in missing_names {
                 if let Some(nm) = resolved.get(&sym.to_uppercase()) {
                     if let Some(Ok(q)) = out.get_mut(&sym) {
                         q.name = Some(nm.clone());
-                        self.quote_cache
-                            .insert((scoped_uid.clone(), sym.clone()), (now_after + QUOTE_CACHE_TTL, q.clone()));
+                        if let Some(mut slot) = self.quote_cache.get_mut(&(scoped_uid.clone(), market, sym.clone())) {
+                            if slot.1.time == q.time && slot.1.price == q.price {
+                                slot.1.name = q.name.clone();
+                            }
+                        }
                     }
                 }
             }
@@ -1083,10 +1111,10 @@ mod tests {
         state.toss_override = Some(Arc::new(PartialFailToss));
         credentials::save_toss(&state, "u1", "cid", "csec", Some(1));
         let provider = TossMarketProvider::new();
-        let no_previous = provider.build_quote(&state, "u1", "toss", Market::US, "XYZ", &json!({"lastPrice": 35.0})).await.unwrap();
+        let no_previous = provider.build_quote(&state, "u1", "toss", Market::US, "XYZ", &json!({"symbol":"XYZ","lastPrice": 35.0})).await.unwrap();
         assert_eq!(no_previous.prev_close, None);
         for price in [json!(0), json!(-1.0), json!("NaN"), json!("inf")] {
-            assert!(provider.build_quote(&state, "u1", "toss", Market::US, "ZZZ", &json!({"lastPrice": price})).await.is_err());
+            assert!(provider.build_quote(&state, "u1", "toss", Market::US, "ZZZ", &json!({"symbol":"ZZZ","lastPrice": price})).await.is_err());
         }
     }
 
@@ -1108,3 +1136,5 @@ mod tests {
         assert!(out.get("BADSYM").unwrap().is_err());
     }
 }
+#[cfg(test)]
+mod identity_tests;

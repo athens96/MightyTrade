@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::errors::ApiResult;
 use crate::integrations::kiwoom::KiwoomClient;
 use crate::integrations::toss::TossClient;
+use crate::market::models::Market;
 use crate::users::credentials::BrokerKind;
 
 #[derive(Clone)]
@@ -25,6 +26,19 @@ impl BrokerClient {
 
     pub fn is_kiwoom(&self) -> bool {
         matches!(self, Self::Kiwoom(_))
+    }
+
+    /// Only the Kiwoom adapter needs the explicit exchange to choose a domestic or US operation.
+    pub async fn market_data(
+        &self,
+        market: Market,
+        path: &str,
+        mut params: HashMap<String, String>,
+    ) -> ApiResult<Option<Value>> {
+        if self.is_kiwoom() {
+            params.insert("market".into(), market.as_str().into());
+        }
+        self.request("GET", path, Some(&params), None, None).await
     }
 
     pub async fn request(

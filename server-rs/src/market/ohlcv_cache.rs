@@ -110,30 +110,21 @@ impl OhlcvCache {
             let Ok(mut stmt) = tx.prepare_cached(
                 "INSERT OR REPLACE INTO ohlcv_cache
                  (market, symbol, interval, ts, open, high, low, close, volume)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, COALESCE(?9, (
+                    SELECT volume FROM ohlcv_cache
+                    WHERE market = ?1 AND symbol = ?2 AND interval = ?3 AND ts = ?4
+                 ), 0.0))",
             ) else {
                 return 0;
             };
             for c in candles {
-                if !c.open.is_finite()
-                    || !c.high.is_finite()
-                    || !c.low.is_finite()
-                    || !c.close.is_finite()
-                    || c.open <= 0.0
-                    || c.high <= 0.0
-                    || c.low <= 0.0
-                    || c.close <= 0.0
-                {
+                if !c.valid_prices() {
                     continue;
                 }
-                let vol = if c.volume.is_finite() && c.volume >= 0.0 {
-                    c.volume
-                } else {
-                    0.0
-                };
+                let volume = (c.volume.is_finite() && c.volume >= 0.0).then_some(c.volume);
                 if stmt
                     .execute(params![
-                        &mkt, &sym, interval, c.time, c.open, c.high, c.low, c.close, vol
+                        &mkt, &sym, interval, c.time, c.open, c.high, c.low, c.close, volume
                     ])
                     .is_ok()
                 {
@@ -197,7 +188,7 @@ impl OhlcvCache {
         }) else {
             return Vec::new();
         };
-        rows.filter_map(|r| r.ok()).collect()
+        rows.filter_map(|r| r.ok()).filter(Candle::valid).collect()
     }
 
     pub fn load_bars(

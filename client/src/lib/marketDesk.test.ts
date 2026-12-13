@@ -26,6 +26,12 @@ describe('내 종목 등락 지도', () => {
     expect(changeOf({ symbol: 'A', price: 100, prev_close: 0 })).toBeNull()
     expect(signed(-0.001)).toBe('0.00%')
   })
+  it('장중에 원본 시세가 5분 넘게 늦거나 조회가 끊기면 지도 평균에서 뺀다', () => {
+    const quotes = { AAPL: { symbol: 'AAPL', price: 101, prev_close: 100, receivedAt: 401000, reported_time: 100 } }
+    expect(deskRows(all, quotes, 401000, 20000, true)[0].stale).toBe(true)
+    expect(deskRows(all, quotes, 401000, 20000, false)[0].stale).toBe(false)
+    expect(deskRows(all, quotes, 401000, 20000, false, true)[0].stale).toBe(true)
+  })
   it('확인된 종목만 같은 비중으로 평균하고, 정렬해도 원본 순서를 지킨다', () => {
     const rows = deskRows(all, {
       AAPL: { symbol: 'AAPL', price: 100, prev_close: 100, receivedAt: 9000 },

@@ -135,6 +135,18 @@ fn sqlite_ohlcv_cache_persists_and_merges_incrementally() {
     {
         let cache = OhlcvCache::open(dir.path()).unwrap();
         assert_eq!(cache.upsert_candles("KR", "005930", "1d", &batch1), 10);
+        let invalid = [
+            Candle { close: 1.0, ..batch1[0].clone() },
+            Candle { open: 1.0, ..batch1[1].clone() },
+            Candle { high: 1.0, ..batch1[2].clone() },
+        ];
+        assert_eq!(cache.upsert_candles("KR", "005930", "1d", &invalid), 0);
+        let incomplete = Candle { volume: -1.0, ..batch1[1].clone() };
+        assert_eq!(cache.upsert_candles("KR", "005930", "1d", &[incomplete]), 1);
+        let kept = cache.load_candles("KR", "005930", "1d", None);
+        assert_eq!(kept[0].close, 102.0);
+        assert_eq!(kept[1].volume, 100_000.0);
+        assert_eq!(kept[2].high, 107.0);
         assert!(cache.is_fresh("KR", "005930", "1d", 3600));
         assert_eq!(cache.earliest_ts("KR", "005930", "1d"), Some(base_ts));
         assert_eq!(cache.latest_ts("KR", "005930", "1d"), Some(base_ts + 9 * 86400));

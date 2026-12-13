@@ -5,7 +5,7 @@ import { marketApi } from '../api/market'
 import { useMarketResource } from '../hooks/useMarketResource'
 import { useVisibleTime } from '../hooks/useVisibleTime'
 import { applyCurrentPrice } from '../lib/marketStream'
-import { changeOf, signed } from '../lib/marketDesk'
+import { changeOf, delayedSource, reportedTime, signed } from '../lib/marketDesk'
 import { sourceName } from '../lib/researchHub'
 import MarketBar from '../components/dashboard/MarketBar'
 import SidePanel from '../components/dashboard/SidePanel'
@@ -509,12 +509,15 @@ export default function DashboardPage() {
     : ''
 
   const refreshLabel = refreshMs > 0 ? `목록 ${refreshMs / 1000}초` : '목록 꺼짐'
+  const reported = reportedTime(shown)
+  const delayed = delayedSource(shown, now, selectedMarketOpen)
   const latestSelectedAt = Math.max(live.lastTickAt ?? 0, selectedQuoteAt ?? 0) || null
   const liveBadge = useMemo(() => {
     if (!selected) return null
     if (shown?.provider === 'mock' || provider === 'mock') {
       return { tone: 'idle', text: '모의 시세', tip: '화면 연습용으로 만들어진 가격입니다.' }
     }
+    if (delayed) return { tone: 'idle', text: '시세 지연', tip: '증권사 기준 시각이 현재와 다릅니다. 가격을 다시 확인하세요.' }
     if (live.state === 'connected' && live.lastTickAt != null && now - live.lastTickAt < WS_TICK_FRESH_MS) {
       return { tone: 'live', text: '체결 수신', tip: `최근 체결을 ${fmtClock(live.lastTickAt)}에 받았습니다.` }
     }
@@ -525,7 +528,7 @@ export default function DashboardPage() {
       text: stale ? '시세 지연' : `${seconds}초 조회`,
       tip: latestSelectedAt ? `마지막 수신 ${fmtClock(latestSelectedAt)} · 증권사 시세는 지연될 수 있습니다.` : '선택한 종목의 시세를 확인하고 있습니다.',
     }
-  }, [selected, live.state, live.lastTickAt, selectedMarketOpen, latestSelectedAt, now, quoteError, shown?.provider, provider])
+  }, [selected, live.state, live.lastTickAt, selectedMarketOpen, latestSelectedAt, now, quoteError, shown?.provider, provider, delayed])
 
   const shownError = error || quoteError || chartError || watchlistError
 
@@ -806,11 +809,14 @@ export default function DashboardPage() {
           priceLines={chartBotArtifacts.priceLines}
           markers={chartBotArtifacts.markers}
         />
-        <p className="muted small">차트 출처 {sourceName(provider)}{latestSelectedAt && ` · 시세 수신 ${fmtClock(latestSelectedAt)}`}</p>
+        <p className="muted small">
+          차트 출처 {sourceName(provider)}{latestSelectedAt && ` · 시세 수신 ${fmtClock(latestSelectedAt)}`}
+          {reported ? ` · 한국 ${reported} 기준` : shown && shown.provider !== 'mock' && provider !== 'mock' && ' · 원본 시각 미제공'}
+        </p>
         <FeatureGuideBox guide={FEATURE_GUIDES.dashboard} />
       </section>
       {selected && (
-        <SidePanel key={stockId} market={selected.market} symbol={selected.symbol} name={selectedDisplayName} lastPrice={shown?.price ?? null}
+        <SidePanel key={stockId} market={selected.market} symbol={selected.symbol} name={selectedDisplayName} lastPrice={delayed || quoteError ? null : shown?.price ?? null}
           live={live} now={now} mockQuote={shown?.provider === 'mock' || provider === 'mock'} prevClose={prevClose} />
       )}
     </div>

@@ -17,7 +17,7 @@ import TreasuryPanel from '../components/research/TreasuryPanel'
 import { useMarketData } from '../context/MarketDataContext'
 import { useMarketResource } from '../hooks/useMarketResource'
 import { collectMarketBotSymbols } from '../lib/botFunding'
-import { changeOf, deskPath, deskRows, deskSection, deskSections, direction, mergeUniverse, priceOf, quoteTime, signed, stockKey } from '../lib/marketDesk'
+import { changeOf, deskPath, deskRows, deskSection, deskSections, direction, mergeUniverse, priceOf, quoteTime, reportedTime, signed, staleQuote, stockKey } from '../lib/marketDesk'
 import { sourceName } from '../lib/researchHub'
 import '../components/desk/desk.css'
 
@@ -31,6 +31,7 @@ function QuoteStrip({ stock, quote, stale }: { stock: WatchItem; quote?: WatchQu
   const { market, symbol } = stock
   const price = priceOf(quote)
   const change = stale ? null : changeOf(quote)
+  const reported = reportedTime(quote)
   const fmt = priceFormatter(market)
   const show = (p?: number | null) => p != null && p > 0 && Number.isFinite(p) ? fmt(p) : '—'
   const watching = watchlist.some(s => s.market === market && s.symbol === symbol)
@@ -64,6 +65,8 @@ function QuoteStrip({ stock, quote, stale }: { stock: WatchItem; quote?: WatchQu
       <div className="desk-origin">
         <span className={quote?.provider === 'mock' ? 'demo-source' : ''}>{sourceName(quote?.provider)}</span>
         <span title="실제 체결 시각과 다를 수 있습니다.">{quote?.receivedAt ? `한국 ${quoteTime(quote.receivedAt)} 조회` : '시세 확인 중'}</span>
+        {reported ? <span>한국 {reported} 기준</span> :
+          price != null && quote?.provider !== 'mock' && <span>원본 시각 미제공</span>}
         {error && <strong>{error}</strong>}
         {price !== null && !error && change === null && <strong>기준가 없음</strong>}
         <button type="button" disabled={refreshingQuotesByMarket[market]}
@@ -111,7 +114,7 @@ function MacroView() {
 
 export default function MarketDeskPage() {
   const { activeMarket: market, setActiveMarket, watchlist, bots, quotesByMarket, selectedByMarket,
-    setSelectedForMarket, refreshMs, brokerRevision, watchlistError, quotesErrorByMarket } = useMarketData()
+    setSelectedForMarket, refreshMs, brokerRevision, watchlistError, quotesErrorByMarket, overview } = useMarketData()
   const [params] = useSearchParams()
   const navigate = useNavigate()
   const view = deskSection(params.get('view'))
@@ -124,9 +127,11 @@ export default function MarketDeskPage() {
   const quotes = quotesByMarket[market]
   const now = useMemo(() => Math.max(tick, Date.now()), [quotes, tick])
   const ttl = refreshMs ? Math.max(60_000, refreshMs * 3) : 120_000
-  const rows = useMemo(() => deskRows(stocks, quotes, now, ttl), [stocks, quotes, now, ttl])
+  const marketOpen = overview?.status[market]?.open === true
+  const failed = !!quotesErrorByMarket[market]
+  const rows = useMemo(() => deskRows(stocks, quotes, now, ttl, marketOpen, failed), [stocks, quotes, now, ttl, marketOpen, failed])
   const quote = stock ? quotes[stock.symbol] : undefined
-  const stale = priceOf(quote) !== null && (!!quotesErrorByMarket[market] || !quote?.receivedAt || now - quote.receivedAt > ttl)
+  const stale = staleQuote(quote, now, ttl, marketOpen, failed)
   const selectedKey = stock ? stockKey(stock) : market
   useEffect(() => {
     if (!current && fallback) setSelectedForMarket(market, { market, name: fallback.name, symbol: fallback.symbol })

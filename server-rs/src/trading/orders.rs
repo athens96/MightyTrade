@@ -172,8 +172,7 @@ pub(crate) async fn reference_price(
     let [row] = rows else {
         return Err(missing());
     };
-    let currency = if market == Market::KR { "KRW" } else { "USD" };
-    if row["symbol"] != symbol || (!row["currency"].is_null() && row["currency"] != currency) {
+    if row["symbol"] != symbol || !market.accepts_record(row, symbol) {
         return Err(missing());
     }
     parse_pos_num(row.get("lastPrice"), "현재가").map_err(|_| missing())

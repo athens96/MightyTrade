@@ -54,7 +54,7 @@ impl KiwoomHttpOverride for FakeKiwoom {
             .push((is_mock, path.to_string(), api_id.to_string(), body.clone()));
         match api_id {
             "ka10001" => Ok(json!({
-                "stk_cd": "005930",
+                "stk_cd": if body["stk_cd"] == "000111" { json!("005930") } else { body["stk_cd"].clone() },
                 "stk_nm": "삼성전자",
                 "cur_prc": "+72000",
                 "upl_pric": "+93600",
@@ -68,6 +68,9 @@ impl KiwoomHttpOverride for FakeKiwoom {
                     { "stex_tp": "ND", "stk_cd": "AAPL", "stk_nm": "애플", "stk_enm": "APPLE INC", "mkgb": "NASDAQ" },
                     { "stex_tp": "ND", "stk_cd": "NVDA", "stk_nm": "엔비디아", "stk_enm": "NVIDIA CORP", "mkgb": "NASDAQ" }
                 ]
+            })),
+            "usa20100" if body["stk_cd"] == "NOPX" => Ok(json!({
+                "stk_cd":"NOPX", "base_close_pric": "132.5", "cur_prc":"0"
             })),
             "usa20100" => Ok(json!({
                 "stex_tp": "ND",
@@ -343,6 +346,21 @@ async fn kiwoom_rest_account_market_trading_and_conditions_e2e() {
     let (st, srch) = c.req("GET", "/api/market/search?market=KR&q=삼성", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(srch["items"][0]["symbol"], json!("005930"));
+
+    // A broker reply cannot be relabelled as the requested symbol.
+    let (st, _) = c.req("GET", "/api/market/quote?market=KR&symbol=000111", None).await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
+    let (st, _) = c.req("GET", "/api/market/quote?market=US&symbol=NOPX", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "a previous close cannot stand in for a current price");
+    let (st, mixed) = c.req("GET", "/api/market/quote?market=KR&symbol=0123A0", None).await;
+    assert_eq!(st, StatusCode::OK, "an explicit market overrides a digits-only guess: {mixed}");
+    assert_eq!(mixed["quote"]["currency"], "KRW");
+    let (st, mixed) = c.req("GET", "/api/market/candles?market=KR&symbol=0123A0&interval=1d&limit=2", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mixed["candles"][1]["close"], 72000.);
+    let (st, mixed) = c.req("GET", "/api/market/orderbook?market=KR&symbol=0123A0", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mixed["orderbook"]["asks"][0]["price"],72100.);
 
     // 3b. Official Kiwoom US stock candles (usa06012 daily + usa06011 minute), quote (usa20100), orderbook (usa20101), search (usa10099)
     let (st, us_candles) = c.req("GET", "/api/market/candles?market=US&symbol=AAPL&interval=1d&limit=10", None).await;

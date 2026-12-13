@@ -24,6 +24,8 @@ export interface Quote {
   /** Source and local receipt time, populated by the market cache. */
   provider?: string
   receivedAt?: number
+  /** Absolute event timestamp, absent when the feed reports receipt time only. */
+  reported_time?: number
   market: Market
   symbol: string
   name?: string

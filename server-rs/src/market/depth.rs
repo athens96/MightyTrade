@@ -3,14 +3,6 @@ use crate::errors::{ApiError, ApiResult};
 use crate::trading::ticks::round_price;
 use serde_json::{json, Value};
 
-pub(crate) fn compatible(row: &Value, market: Market, symbol: &str) -> bool {
-    let currency = if market == Market::KR { "KRW" } else { "USD" };
-    row.is_object()
-        && (row["symbol"].is_null() || row["symbol"] == symbol)
-        && (row["market"].is_null() || row["market"] == market.as_str())
-        && (row["currency"].is_null() || row["currency"] == currency)
-}
-
 pub(crate) fn has_trade_time(row: &Value) -> bool {
     row["timestamp"].as_str().is_some_and(|s| {
         (s.len() == 6
@@ -36,7 +28,7 @@ pub(super) fn snapshot(
     mut book: Value,
     trades: Option<Value>,
 ) -> ApiResult<Value> {
-    if !compatible(&book, market, symbol)
+    if !market.accepts_record(&book, symbol)
         || !["asks", "bids"].iter().all(|&key| {
             book[key]
                 .as_array()
@@ -48,7 +40,7 @@ pub(super) fn snapshot(
             "종목과 호가 자료를 확인할 수 없습니다.",
         ));
     }
-    book["currency"] = json!(if market == Market::KR { "KRW" } else { "USD" });
+    book["currency"] = json!(market.currency());
     let rows = trades.as_ref().and_then(|v| {
         v.as_array()
             .or_else(|| v["trades"].as_array())
@@ -59,7 +51,7 @@ pub(super) fn snapshot(
         .flatten()
         .take(30)
         .filter(|row| {
-            compatible(row, market, symbol)
+            market.accepts_record(row, symbol)
                 && is_level(row)
                 && has_trade_time(row)
                 && row["volume"].as_f64().is_some_and(|v| v > 0.0)

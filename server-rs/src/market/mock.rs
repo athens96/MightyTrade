@@ -147,6 +147,7 @@ pub fn get_quote(market: Market, symbol: &str) -> Quote {
         change_pct,
         currency: if market == Market::KR { "KRW" } else { "USD" }.to_string(),
         time: last.time,
+        reported_time: None,
         open: Some(last.open),
         high: Some(last.high),
         low: Some(last.low),
