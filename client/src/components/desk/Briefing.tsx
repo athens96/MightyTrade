@@ -122,7 +122,10 @@ export default function Briefing({ options, onSelect }: {
               })}</div>
             </li>)}
           </ol>
-          <p className="desk-note">기사 시각은 한국 시간입니다. 매체가 제공한 종목 분류에 따라 관련성이 낮은 기사도 있을 수 있습니다.</p>
+          <p className="desk-note">
+            기사 시각은 한국 시간입니다. 매체가 제공한 종목 분류에 따라 관련성이 낮은 기사도 있을 수 있습니다.
+            {articles.some(n => !n.href && n.source !== 'mock') && ' 원문이 무료인지 확인할 수 없으면 제목만 표시합니다.'}
+          </p>
         </section>
         <section className="desk-card">
           <h3>다가오는 일정 <small>시장 현지일</small></h3>

@@ -30,12 +30,125 @@ fn title(item: &Value) -> Option<String> {
     )
 }
 
+fn flag(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => match n.as_u64()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        },
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "y" | "yes" | "1" => Some(true),
+            "false" | "n" | "no" | "0" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// Both feeds expose public headlines. An absent access flag says nothing about the
+// full article. Never follow publisher links to test a subscription or fetch a body.
+#[derive(PartialEq)]
+enum Access {
+    Restricted,
+    Headline,
+    Public,
+}
+
+fn article_access(item: &Value, title: &str, publisher: &str, url: &str) -> Access {
+    let restricted = [
+        "isPremium",
+        "premium",
+        "isPaid",
+        "paid",
+        "paidYn",
+        "isPaywalled",
+        "paywall",
+        "isSubscriberOnly",
+        "subscriptionRequired",
+        "requiresSubscription",
+    ];
+    let free = [flag(&item["isAccessibleForFree"]), flag(&item["isFree"])];
+    let access = item["access"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let publisher = publisher.trim().to_ascii_lowercase();
+    let headline = title.trim_start().to_ascii_lowercase();
+    if restricted.iter().any(|key| flag(&item[*key]) == Some(true))
+        || free.contains(&Some(false))
+        || matches!(
+            access.as_str(),
+            "premium"
+                | "paid"
+                | "subscription"
+                | "subscription_only"
+                | "subscriber_only"
+                | "paywall"
+        )
+        || [
+            "[유료]",
+            "[유료기사]",
+            "[구독자 전용]",
+            "[회원 전용]",
+            "[프리미엄]",
+            "[premium]",
+            "[subscribers only]",
+        ]
+        .iter()
+        .any(|tag| headline.starts_with(tag))
+        || matches!(
+            publisher.as_str(),
+            "bloomberg"
+                | "bloomberg news"
+                | "the wall street journal"
+                | "wall street journal"
+                | "wsj"
+                | "barron's"
+                | "financial times"
+                | "yahoo finance premium"
+        )
+    {
+        return Access::Restricted;
+    }
+    if let Ok(parsed) = reqwest::Url::parse(url) {
+        let host = parsed.host_str().unwrap_or_default().trim_end_matches('.');
+        if parsed.path().starts_with("/premium/")
+            || [
+                "bloomberg.com",
+                "wsj.com",
+                "barrons.com",
+                "ft.com",
+                "premium.naver.com",
+            ]
+            .iter()
+            .any(|domain| {
+                host == *domain || host.strip_suffix(domain).is_some_and(|p| p.ends_with('.'))
+            })
+        {
+            return Access::Restricted;
+        }
+    }
+    if free.contains(&Some(true)) || matches!(access.as_str(), "free" | "public") {
+        Access::Public
+    } else {
+        Access::Headline
+    }
+}
+
 fn yahoo_news(data: &Value) -> Option<Vec<Value>> {
     let items = data.get("news")?.as_array()?;
     Some(items.iter().take(12).filter_map(|item| {
         let title = title(item)?;
         let publisher = item.get("publisher").and_then(Value::as_str).unwrap_or("Yahoo Finance");
-        let link = sanitize_http_url(item.get("link").and_then(Value::as_str).unwrap_or(""));
+        let raw = item["link"].as_str().unwrap_or_default();
+        let link = match article_access(item, &title, publisher, raw) {
+            Access::Restricted => return None,
+            Access::Headline => String::new(),
+            Access::Public => sanitize_http_url(raw),
+        };
         let published_at = item.get("providerPublishTime").and_then(Value::as_i64)
             .and_then(|t| DateTime::<Utc>::from_timestamp(t, 0))
             .map(|d| d.to_rfc3339());
@@ -58,6 +171,10 @@ fn naver_news(data: &Value) -> Option<Vec<Value>> {
                 .get("officeName")
                 .and_then(Value::as_str)
                 .unwrap_or("네이버 금융");
+            let url = item["mobileNewsUrl"].as_str().unwrap_or_default();
+            if article_access(item, &title, publisher, url) == Access::Restricted {
+                continue;
+            }
             let office = item.get("officeId").and_then(Value::as_str).unwrap_or("");
             let article = item.get("articleId").and_then(Value::as_str).unwrap_or("");
             let link = if [office, article].iter().all(|id| {
@@ -88,12 +205,13 @@ fn deduplicate(mut items: Vec<Value>) -> Vec<Value> {
     });
     items.retain(|v| {
         let link = v["link"].as_str().unwrap_or("");
-        let key = if link.is_empty() {
-            v["title"].as_str().unwrap_or("")
+        if link.is_empty() {
+            let publisher = v["publisher"].as_str().unwrap_or("");
+            let title = v["title"].as_str().unwrap_or("");
+            seen.insert(format!("{publisher}|{title}"))
         } else {
-            link
-        };
-        seen.insert(key.to_owned())
+            seen.insert(link.to_owned())
+        }
     });
     items.truncate(8);
     items
@@ -160,5 +278,59 @@ mod tests {
     fn empty_feed_is_distinct_from_an_unknown_response() {
         assert!(yahoo_news(&json!({ "news": [] })).unwrap().is_empty());
         assert!(yahoo_news(&json!({ "error": true })).is_none());
+    }
+
+    #[test]
+    fn public_feed_excludes_restricted_stories_before_deduplication() {
+        let feed = json!({"news": [
+            {"title":"Subscribers only", "isPremium":true, "link":"https://example.com/story"},
+            {"title":"Paid story", "isAccessibleForFree":false},
+            {"title":"Restricted", "access":"SUBSCRIPTION_ONLY"},
+            {"title":"Syndicated story", "publisher":"Bloomberg", "link":"https://finance.yahoo.com/news/1"},
+            {"title":"Subscriber link", "link":"https://www.wsj.com/markets/2"},
+            {"title":"Public release", "isAccessibleForFree":true, "link":"https://example.com/story"},
+            {"title":"Premium smartphone sales", "publisher":"Company News", "link":"https://finance.yahoo.com/news/3"}
+        ]});
+        let result = yahoo_news(&feed).unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0]["link"], "https://example.com/story");
+        assert_eq!(result[1]["title"], "Premium smartphone sales");
+        assert_eq!(result[1]["link"], "");
+    }
+
+    #[test]
+    fn naver_skips_subscriber_content_and_preserves_public_news_on_subscriptions() {
+        let feed = json!([{"items":[
+            {"title":"구독 전용", "isPaid":"Y", "articleId":"4", "officeId":"001"},
+            {"title":"[유료] 증권 분석", "articleId":"5", "officeId":"001"},
+            {"title":"회원 전용", "isPaywalled":true, "articleId":"6", "officeId":"001"},
+            {"title":"동영상 유료 구독자 증가", "articleId":"7", "officeId":"001"},
+        ]}]);
+        let result = naver_news(&feed).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(
+            result[0]["link"],
+            "https://n.news.naver.com/mnews/article/001/7"
+        );
+    }
+
+    #[test]
+    fn restrictions_override_free_flags_and_headlines_keep_their_publisher() {
+        let feed = json!({"news":[
+            {"title":"Reports", "publisher":"A", "link":"https://example.org/1"},
+            {"title":"Reports", "publisher":"B", "link":"https://example.org/2"},
+            {"title":"Reports", "publisher":"A", "link":"https://example.org/3"},
+            {"title":"Paid", "isFree":true, "isPremium":1},
+            {"title":"Paid", "isFree":true, "link":"https://finance.yahoo.com/premium/4"},
+            {"title":"Private", "isFree":"false", "access":"PUBLIC"},
+            {"title":"Unsafe", "access":"public", "link":"javascript:example"},
+            {"title":"Public", "isFree":"Y", "link":"https://notwsj.com/public"}
+        ]});
+        let result = deduplicate(yahoo_news(&feed).unwrap());
+        assert_eq!(result.len(), 4);
+        assert_eq!(result[0]["publisher"], "A");
+        assert_eq!(result[1]["publisher"], "B");
+        assert_eq!(result[2]["link"], "");
+        assert_eq!(result[3]["link"], "https://notwsj.com/public");
     }
 }

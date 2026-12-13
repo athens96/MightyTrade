@@ -116,13 +116,13 @@ export function NewsPanel({ data, action, controls }: {
       </div>
       {controls}
       {data.news.length === 0 ? (
-        <p className="muted small">{unavailable ? '뉴스 제공처에 연결하지 못했습니다.' : '최근 수집된 기사가 없습니다.'}</p>
+        <p className="muted small">{unavailable ? '뉴스 제공처에 연결하지 못했습니다.' : '최근 공개된 기사가 없습니다.'}</p>
       ) : (
         <ul className="research-news-list">
           {data.news.map(n => {
             const href = safeHttpUrl(n.link)
             return (
-              <li key={n.link || n.title}>
+              <li key={n.link || n.publisher + '|' + n.title}>
                 {href ? <a href={href} target="_blank" rel="noopener noreferrer">{n.title}</a> : <span>{n.title}</span>}
                 <div className="event-byline">
                   <small className="muted">{n.publisher} · {researchTime(n.published_at)}</small>
@@ -132,6 +132,9 @@ export function NewsPanel({ data, action, controls }: {
             )
           })}
         </ul>
+      )}
+      {data.source !== 'mock' && data.news.some(n => !n.link) && (
+        <small className="research-origin">원문이 무료인지 확인할 수 없으면 제목만 표시합니다.</small>
       )}
     </section>
   )
