@@ -24,20 +24,52 @@ case "$TARGET" in
     ;;
 esac
 
-printf '%s\n' "$NEXT" > VERSION
-python3 - "$NEXT" <<'PY'
-import json, pathlib, re, sys
-ver = sys.argv[1]
-p = pathlib.Path("client/package.json")
-data = json.loads(p.read_text(encoding="utf-8"))
-data["version"] = ver
-p.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+if ! [[ "$NEXT" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+  echo "올바른 버전을 입력하세요. 예: 0.9.0" >&2
+  exit 2
+fi
 
-cargo = pathlib.Path("server-rs/Cargo.toml")
+python3 - "$NEXT" <<'PY'
+import json
+from pathlib import Path
+import re
+import sys
+
+version = sys.argv[1]
+updates = {}
+package = Path("client/package.json")
+metadata = json.loads(package.read_text(encoding="utf-8"))
+metadata["version"] = version
+updates[package] = json.dumps(metadata, indent=2, ensure_ascii=False) + "\n"
+
+lockfile = package.with_name("package-lock.json")
+if lockfile.exists():
+    lock = json.loads(lockfile.read_text(encoding="utf-8"))
+    root = lock.get("packages", {}).get("")
+    if not isinstance(root, dict) or root.get("name") != metadata["name"]:
+        raise SystemExit("package-lock.json에서 클라이언트 패키지를 찾을 수 없습니다.")
+    lock["version"] = root["version"] = version
+    updates[lockfile] = json.dumps(lock, indent=2, ensure_ascii=False) + "\n"
+
+cargo = Path("server-rs/Cargo.toml")
 if cargo.exists():
-    txt = cargo.read_text(encoding="utf-8")
-    txt = re.sub(r'(?m)^version = "[^"]+"', f'version = "{ver}"', txt, count=1)
-    cargo.write_text(txt, encoding="utf-8")
+    for path, header in [
+        (cargo, r'\[package\]'),
+        (cargo.with_name("Cargo.lock"), r'\[\[package\]\]'),
+    ]:
+        if not path.exists():
+            continue
+        content = path.read_text(encoding="utf-8")
+        pattern = rf'(?m)^({header}\nname = "mighty-trade-server"\nversion = ")[^"]+"$'
+        updated, count = re.subn(pattern, lambda m: m[1] + version + '"', content)
+        if count != 1:
+            raise SystemExit(f"{path}에서 서버 버전을 찾을 수 없습니다.")
+        updates[path] = updated
+
+# Check every target before writing any of them.
+updates[Path("VERSION")] = version + "\n"
+for path, content in updates.items():
+    path.write_text(content, encoding="utf-8")
 PY
 
-echo "버전 갱신 완료: $CUR -> $NEXT (VERSION, client/package.json, server-rs/Cargo.toml)"
+echo "버전 갱신 완료: $CUR -> $NEXT (VERSION, 클라이언트·서버 패키지와 잠금 파일)"
