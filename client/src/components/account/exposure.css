@@ -1,0 +1,36 @@
+.exposure-panel {
+  border: 1px solid #293647; background: #10161f; border-radius: 10px; padding: 14px;
+  font-variant-numeric: tabular-nums; min-width: 0; container-type: inline-size; word-break: keep-all; overflow-wrap: anywhere;
+}
+.exposure-panel p { margin: 8px 0 0; line-height: 1.6; }
+.exposure-panel .account-head { flex-wrap: wrap; }
+.exposure-summary, .exposure-key, .exposure-key button, .exposure-presets, .exposure-entry label { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.exposure-panel button { font-size: 12px; min-height: 31px; padding: 5px 9px; }
+.exposure-panel button[aria-pressed=true] { background: #143634; color: #6be6d7; border-color: #33877f; }
+.exposure-panel :focus-visible { outline: 2px solid #6be6d7; outline-offset: 2px; }
+.exposure-summary { margin: 12px 0; gap: 7px 16px; }
+.exposure-summary > b { font-size: 20px; }
+.exposure-summary span { color: #adbed2; margin-right: auto; font-size: 13px; }
+.exposure-track { border-radius: 4px; overflow: hidden; display: flex; height: 12px; }
+.exposure-track i + i { border-left: 2px solid #10161f; }
+.exposure-key { margin-top: 8px; font-size: 12px; }
+.exposure-key button { background: transparent; border: 1px solid #283648; max-width: 100%; }
+.exposure-key button span { max-width: 145px; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.exposure-key i { display: inline-block; height: 9px; width: 9px; border-radius: 2px; }
+.exposure-key > span i { margin: 0 7px 0 5px; }
+.exposure-scenario { display: grid; grid-template-columns: minmax(350px, 1.1fr) minmax(0, 1fr); gap: 14px; margin-top: 14px; }
+.exposure-entry { display: grid; gap: 12px; min-width: 0; align-content: center; }
+.exposure-entry label { min-width: 0; color: #b4c3d6; font-size: 13px; justify-content: space-between; }
+.exposure-entry label b { color: #e1eeff; }
+.exposure-entry select { min-width: 0; max-width: 100%; padding: 6px; font-size: 13px; }
+.exposure-entry input[type=range] { width: 100%; min-width: 0; margin: 0; padding: 0; height: 20px; cursor: pointer; accent-color: #54d4c6; }
+.exposure-presets button { flex: 1; padding-inline: 5px; }
+.exposure-outcome { padding: 15px; border: 1px solid #273443; border-radius: 8px; background: #0c131c; display: flex; flex-direction: column; justify-content: center; gap: 7px; }
+.exposure-outcome strong { font-size: 22px; }
+@container (max-width: 680px) {
+  .exposure-scenario { grid-template-columns: minmax(0,1fr); }
+  .exposure-entry select { width: 100%; }
+  .exposure-summary span { flex-basis: 100%; }
+  .exposure-summary button { width: 100%; }
+  .exposure-presets button { flex: 1 0 25%; }
+}

@@ -7,6 +7,7 @@ import { canSetOco, type OcoHolding } from '../lib/accountSummary'
 import { validSymbol } from '../lib/marketDesk'
 import SubmissionHistory from '../components/trading/SubmissionHistory'
 import OcoDialog from '../components/account/OcoDialog'
+import ExposurePanel from '../components/account/ExposurePanel'
 import { FeatureGuideBox } from '../components/GuideBox'
 import OrdersSection from '../components/trading/OrdersSection'
 import { priceFormatter } from '../components/chart/format'
@@ -156,6 +157,7 @@ function AccountView() {
       )}
 
       {h && <>
+      <ExposurePanel items={h.items} />
       <h4>보유 종목 ({h.items.length})</h4>
       <div className="trades-wrap">
         <table className="trades holdings cards">
@@ -173,7 +175,7 @@ function AccountView() {
             </tr>
           </thead>
           <tbody>
-            {h?.items.map((it) => {
+            {h.items.map((it, index) => {
               const p = afterCost ? it.profitLoss.amountAfterCost : it.profitLoss.amount
               const r = afterCost ? it.profitLoss.rateAfterCostPct : it.profitLoss.ratePct
               const market = it.currency === 'KRW' ? 'KR' : it.currency === 'USD' ? 'US' : null
@@ -184,7 +186,7 @@ function AccountView() {
                 navigate('/desk')
               }
               return (
-                <tr key={`${it.currency}:${it.symbol}`}>
+                <tr key={`${it.currency}:${it.symbol}:${index}`}>
                   <td className="card-title">
                     {market && validSymbol(market, it.symbol)
                       ? <button type="button" className="link" onClick={jump} title="이 종목의 가격, 뉴스, 공시, 재무를 엽니다.">{it.name}</button>
