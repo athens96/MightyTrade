@@ -5,6 +5,7 @@ export const deskSections = [
   { id: 'briefing', name: '관심 뉴스', keywords: '일정 실적 캘린더 헤드라인' },
   { id: 'disclosures', name: '공시·재무', keywords: '전자공시 dart sec 보고서 연간 재무제표' },
   { id: 'compare', name: '종목 비교', keywords: '수익률 변동성 상관관계 낙폭' },
+  { id: 'tools', name: '계산·알림', keywords: '손실 수량 손절 익절 목표가 위험 손익분기 가격 알림 포지션' },
   { id: 'macro', name: '금리·환율', keywords: '거시 미국 국채 장단기 vix 달러' },
 ] as const
 export type DeskSection = typeof deskSections[number]['id']

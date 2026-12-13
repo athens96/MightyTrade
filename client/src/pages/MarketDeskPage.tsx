@@ -8,6 +8,7 @@ import MarketBar from '../components/dashboard/MarketBar'
 import Briefing from '../components/desk/Briefing'
 import MarketMonitor from '../components/desk/MarketMonitor'
 import PriceHistory from '../components/desk/PriceHistory'
+import PositionPlanner from '../components/desk/PositionPlanner'
 import { FilingsPanel, FinancialsPanel } from '../components/research/OfficialPanels'
 import { FundamentalsPanel, MacroPanel, NewsPanel, useStockResearch } from '../components/research/ResearchPanels'
 import TreasuryPanel from '../components/research/TreasuryPanel'
@@ -107,7 +108,7 @@ function MacroView() {
 
 export default function MarketDeskPage() {
   const { activeMarket: market, setActiveMarket, watchlist, bots, quotesByMarket, selectedByMarket,
-    setSelectedForMarket, refreshMs, brokerRevision, watchlistError } = useMarketData()
+    setSelectedForMarket, refreshMs, brokerRevision, watchlistError, quotesErrorByMarket } = useMarketData()
   const [params] = useSearchParams()
   const navigate = useNavigate()
   const view = deskSection(params.get('view'))
@@ -122,7 +123,7 @@ export default function MarketDeskPage() {
   const ttl = refreshMs ? Math.max(60_000, refreshMs * 3) : 120_000
   const rows = useMemo(() => deskRows(stocks, quotes, now, ttl), [stocks, quotes, now, ttl])
   const quote = stock ? quotes[stock.symbol] : undefined
-  const stale = priceOf(quote) !== null && (!quote?.receivedAt || now - quote.receivedAt > ttl)
+  const stale = priceOf(quote) !== null && (!!quotesErrorByMarket[market] || !quote?.receivedAt || now - quote.receivedAt > ttl)
   const selectedKey = stock ? stockKey(stock) : market
   useEffect(() => {
     if (!current && fallback) setSelectedForMarket(market, { market, name: fallback.name, symbol: fallback.symbol })
@@ -170,6 +171,8 @@ export default function MarketDeskPage() {
             </div>
           ) : view === 'compare' ? (
             <PriceHistory key={selectedKey} stock={stock} compare options={stocks} />
+          ) : view === 'tools' ? (
+            <PositionPlanner key={selectedKey} stock={stock} quote={quote} stale={stale} />
           ) : <Summary key={selectedKey} stock={stock} />}
         </div>
       </div>

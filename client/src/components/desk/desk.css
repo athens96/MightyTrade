@@ -242,3 +242,8 @@
   .desk-heading .desk-find { margin-left: auto; }
   .monitor-grid { grid-template-columns: repeat(2, minmax(0,1fr)); }
 }
+@container (max-width: 545px) {
+  .desk-sections { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 0 5px; text-align: center; }
+  .desk-sections a { padding: 8px 1px; }
+  .desk-sections a[aria-current="page"] { background: var(--tint); border-radius: 5px 5px 0 0; }
+}

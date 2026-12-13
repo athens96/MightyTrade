@@ -52,6 +52,7 @@ describe('통합 검색과 이동', () => {
   })
   it('공유할 수 있는 화면 주소를 정해 두고 유효하지 않은 값은 요약으로 연다', () => {
     expect(deskPath(deskSection('compare'))).toBe('/desk?view=compare')
+    expect(deskPath(deskSection('tools'))).toBe('/desk?view=tools')
     expect(deskPath(deskSection('//other'))).toBe('/desk')
   })
 })
