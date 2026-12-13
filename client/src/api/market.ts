@@ -65,6 +65,8 @@ export interface StockResearch {
   sources?: { news: string; fundamentals: string; calendar: string }
   market_date?: string
   fundamentals_at?: string | null
+  news_stale?: boolean
+  news_updated_at?: string
   updated_at: string
   earnings: {
     date_source?: string
@@ -100,6 +102,21 @@ export interface StockResearch {
   }
 }
 
+export interface NewsFeed {
+  market: Market
+  symbol: string | null
+  source: string
+  stale: boolean
+  updated_at: string
+  news: StockResearch['news']
+}
+
+function validNews(items: NewsFeed['news']) {
+  return Array.isArray(items) && items.every(n => n && typeof n.title === 'string' && n.title.trim()
+    && typeof n.link === 'string' && typeof n.publisher === 'string'
+    && (n.published_at === null || typeof n.published_at === 'string'))
+}
+
 export interface OhlcvCacheStats {
   total_bars: number
   total_series: number
@@ -130,9 +147,20 @@ export const marketApi = {
   overview: () => api<{ indices: IndexQuote[]; status: Record<'KR' | 'US', SessionStatus> }>('/market/overview', { cache: 'no-store' }),
   regimes: () => api<{ KR: MarketRegime; US: MarketRegime }>('/market/regimes', { cache: 'no-store' }),
   macro: (signal?: AbortSignal) => api<MacroSnapshot>('/market/macro', { cache: 'no-store', signal }),
+  news: async (market: Market, symbol: string | null, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ market })
+    if (symbol !== null) params.set('symbol', symbol)
+    const data = await api<NewsFeed>(`/market/news?${params}`, { cache: 'no-store', signal })
+    if (data?.market !== market || data.symbol !== (symbol?.trim().toUpperCase() ?? null)
+      || typeof data.source !== 'string' || typeof data.stale !== 'boolean' || !validNews(data.news)
+      || typeof data.updated_at !== 'string' || !Number.isFinite(Date.parse(data.updated_at))) {
+      throw new Error('요청한 시장과 종목의 뉴스를 확인할 수 없습니다.')
+    }
+    return data
+  },
   research: async (market: Market, symbol: string, signal?: AbortSignal) => {
     const data = await api<StockResearch>(`/market/research?${new URLSearchParams({ market, symbol })}`, { cache: 'no-store', signal })
-    if (!matches(data, market, symbol) || !data.earnings || !Array.isArray(data.news)) {
+    if (!matches(data, market, symbol) || !data.earnings || !validNews(data.news)) {
       throw new Error('종목과 기업 정보가 일치하지 않아 표시를 보류했습니다.')
     }
     return data

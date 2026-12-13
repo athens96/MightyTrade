@@ -16,7 +16,7 @@ import StockScreen from '../components/desk/StockScreen'
 import PriceAlerts from '../components/desk/PriceAlerts'
 import PositionPlanner from '../components/desk/PositionPlanner'
 import { FilingsPanel, FinancialsPanel } from '../components/research/OfficialPanels'
-import { FundamentalsPanel, MacroPanel, NewsPanel, useStockResearch } from '../components/research/ResearchPanels'
+import { FundamentalsPanel, MacroPanel, MarketNews, NewsPanel, useStockResearch } from '../components/research/ResearchPanels'
 import EconomyPanel from '../components/research/EconomyPanel'
 import TreasuryPanel from '../components/research/TreasuryPanel'
 import { useMarketData } from '../context/MarketDataContext'
@@ -81,12 +81,13 @@ function QuoteStrip({ stock, quote, stale }: { stock: WatchItem; quote?: WatchQu
 }
 
 function Summary({ stock }: { stock: WatchItem }) {
-  const { data, loading, error, reload } = useStockResearch(stock.market, stock.symbol)
+  const { data, loading, error, reload, news } = useStockResearch(stock.market, stock.symbol)
+  const feed = news.data
   const [day, setDay] = useState<string | null>(null)
   const chart = useRef<HTMLDivElement>(null)
-  const dates = useMemo(() => newsDates(stock.market, data?.news ?? []), [stock.market, data?.news])
+  const dates = useMemo(() => newsDates(stock.market, feed?.news ?? []), [stock.market, feed?.news])
   const selected = dates.some(d => d.day === day) ? day : null
-  const timeline = data && { days: dates, selected, change: setDay, source: data.sources?.news ?? data.source }
+  const timeline = feed && { days: dates, selected, change: setDay, source: feed.source }
   const jumpToChart = () => {
     const plot = chart.current?.querySelector<SVGSVGElement>('.trend-chart svg')
     const destination = plot ?? chart.current?.querySelector<HTMLElement>('.desk-price-chart')
@@ -113,15 +114,14 @@ function Summary({ stock }: { stock: WatchItem }) {
         <button type="button" disabled={loading} onClick={reload}>{loading ? '자료 조회 중…' : '다시 조회'}</button>
         {error && <p role="alert" className="desk-warning">{error}</p>}
       </div>
-      {data && <>
-        <FundamentalsPanel data={data} />
-        <NewsPanel data={selected ? { ...data, news: data.news.filter(n => newsDay(stock.market, n.published_at) === selected) } : data}
-          controls={controls} action={n => {
-            const date = newsDay(stock.market, n.published_at)
-            return date && <EventPrices kind="기사" day={date} market={stock.market} symbol={stock.symbol}
-              title={n.title} source={data.sources?.news ?? data.source} />
-          }} />
-      </>}
+      <NewsPanel {...news} data={selected && feed ? { ...feed, news: feed.news.filter(n => newsDay(stock.market, n.published_at) === selected) } : feed}
+        controls={controls} action={n => {
+          const date = newsDay(stock.market, n.published_at)
+          return date && feed && <EventPrices kind="기사" day={date} market={stock.market} symbol={stock.symbol}
+            title={n.title} source={feed.source} />
+        }} />
+      {(!news.loading || feed) && !feed?.news.length && <MarketNews market={stock.market} />}
+      {data && <FundamentalsPanel data={data} />}
     </div>
   )
 }
@@ -146,7 +146,7 @@ function MacroView() {
 
 export default function MarketDeskPage() {
   const { activeMarket: market, setActiveMarket, watchlist, bots, quotesByMarket, selectedByMarket,
-    setSelectedForMarket, refreshMs, brokerRevision, watchlistError, quotesErrorByMarket, overview } = useMarketData()
+    setSelectedForMarket, refreshMs, brokerRevision, watchlistReady, watchlistError, quotesErrorByMarket, overview } = useMarketData()
   const [params] = useSearchParams()
   const navigate = useNavigate()
   const view = deskSection(params.get('view'))
@@ -156,6 +156,7 @@ export default function MarketDeskPage() {
   const current = selectedByMarket[market]
   const fallback = stocks[0]
   const stock = current ?? fallback ?? null
+  const options = useMemo(() => stock ? [stock, ...stocks.filter(s => s.symbol !== stock.symbol)] : [], [stock, stocks])
   const quotes = quotesByMarket[market]
   const now = useMemo(() => Math.max(tick, Date.now()), [quotes, tick])
   const ttl = refreshMs ? Math.max(60_000, refreshMs * 3) : 120_000
@@ -193,23 +194,24 @@ export default function MarketDeskPage() {
         </div>
         <div className="desk-detail" key={brokerRevision}>
           {watchlistError && <p className="desk-warning">{watchlistError}</p>}
-          {stock && <QuoteStrip stock={stock} quote={quote} stale={stale} />}
+          {view !== 'briefing' && stock && <QuoteStrip stock={stock} quote={quote} stale={stale} />}
           <nav className="desk-sections" aria-label="마켓 데스크 메뉴">
             {deskSections.map(s => <Link key={s.id} to={deskPath(s.id)} aria-current={view === s.id ? 'page' : undefined}>{s.name}</Link>)}
           </nav>
           {view === 'macro' ? <MacroView /> : view === 'tools' ? <>
             <PriceAlerts stock={stock} />
             {stock && <PositionPlanner key={selectedKey} stock={stock} quote={quote} stale={stale} />}
-          </> : !stock ? (
+          </> : view === 'briefing' ? (
+            !stock && !watchlistReady && !watchlistError ? <p role="status" className="desk-note">관심종목을 확인하는 중…</p> :
+              <Briefing key={market} market={market} options={options} onSelect={select} />
+          ) : !stock ? (
             <div className="desk-empty desk-card">
               <h3>{market === 'KR' ? '국내' : '미국'} 종목을 골라 주세요</h3>
               <p>관심종목에 추가하면 다음에도 바로 볼 수 있습니다.</p>
               <button type="button" className="desk-primary" onClick={openSearch}>종목 찾기</button>
             </div>
           ) : view === 'screen' ? (
-            <StockScreen key={market} market={market} options={[stock, ...stocks.filter(s => s.symbol !== stock.symbol)]} openStock={select} />
-          ) : view === 'briefing' ? (
-            <Briefing key={market} options={[stock, ...stocks.filter(s => s.symbol !== stock.symbol)]} onSelect={select} />
+            <StockScreen key={market} market={market} options={options} openStock={select} />
           ) : view === 'disclosures' ? (
             <div className="desk-disclosures" key={selectedKey}>
               <FilingsPanel market={market} symbol={stock.symbol} />

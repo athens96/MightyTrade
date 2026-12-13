@@ -35,6 +35,10 @@ describe('관심종목 공시와 기사 날짜 전후', () => {
     expect(sameEnvironment('mock', 'toss')).toBe(false)
     expect(sameEnvironment('sec', 'mock')).toBe(false)
     expect(sameEnvironment('naver', 'kiwoom')).toBe(true)
+    for (const provider of ['google_news', 'yahoo_rss']) {
+      expect(sameEnvironment(provider, 'toss')).toBe(true)
+      expect(sameEnvironment(provider, 'mock')).toBe(false)
+    }
     expect(sameEnvironment('unavailable', 'toss')).toBe(false)
   })
 

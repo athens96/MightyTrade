@@ -1,6 +1,7 @@
 import { useCallback, type ReactNode } from 'react'
-import { marketApi, type MacroSnapshot, type StockResearch } from '../../api/market'
+import { marketApi, type MacroSnapshot, type NewsFeed, type StockResearch } from '../../api/market'
 import type { Market } from '../../api/types'
+import { useNewsRefresh } from '../../hooks/useNewsRefresh'
 import { useMarketResource } from '../../hooks/useMarketResource'
 import { earningsDdayBadge, formatRatio, formatSignedPct, macroMovement, macroTone, researchTime, safeHttpUrl, sourceName } from '../../lib/researchHub'
 import { compact, priceFormatter } from '../chart/format'
@@ -102,20 +103,28 @@ export function FundamentalsPanel({ data }: { data: StockResearch }) {
   )
 }
 
-export function NewsPanel({ data, action, controls }: {
+export function NewsPanel({ data, loading, error, reload, heading = '관련 뉴스', action, controls }: {
   controls?: ReactNode
-  data: StockResearch
-  action?: (item: StockResearch['news'][number]) => ReactNode
+  data: NewsFeed | null
+  loading: boolean
+  error: string
+  reload: () => void
+  heading?: string
+  action?: (item: NewsFeed['news'][number]) => ReactNode
 }) {
-  const unavailable = data.sources?.news === 'unavailable'
+  const unavailable = data?.source === 'unavailable'
   return (
-    <section className="research-card">
+    <section className="research-card" aria-busy={loading}>
       <div className="research-card-head">
-        <b>관련 뉴스</b>
-        <span className="muted small">{sourceName(data.sources?.news ?? data.source)}{!unavailable && ` · ${data.news.length}건`}</span>
+        <b>{heading}</b>
+        {data && <span className="muted small">{sourceName(data.source)}{!unavailable && ` · ${data.news.length}건`}</span>}
+        {loading ? <small role="status">뉴스 조회 중…</small> :
+          <button type="button" className="small" onClick={reload}>{error || !data?.news.length ? '뉴스 다시 시도' : '뉴스 새로고침'}</button>}
       </div>
+      {error && <p className="error small" role="alert">뉴스를 불러오지 못했습니다.{!!data?.news.length && ' 이전 기사를 표시합니다.'}</p>}
+      {data?.stale && <p className="research-late small">갱신이 늦어져 {researchTime(data.updated_at)}에 받은 기사를 표시합니다.</p>}
       {controls}
-      {data.news.length === 0 ? (
+      {data && (data.news.length === 0 ? (
         <p className="muted small">{unavailable ? '뉴스 제공처에 연결하지 못했습니다.' : '최근 공개된 기사가 없습니다.'}</p>
       ) : (
         <ul className="research-news-list">
@@ -132,23 +141,46 @@ export function NewsPanel({ data, action, controls }: {
             )
           })}
         </ul>
-      )}
-      {data.source !== 'mock' && data.news.some(n => !n.link) && (
+      ))}
+      {data && data.source !== 'mock' && data.news.some(n => !n.link) && (
         <small className="research-origin">원문이 무료인지 확인할 수 없으면 제목만 표시합니다.</small>
       )}
     </section>
   )
 }
 
+export function MarketNews({ market }: { market: Market }) {
+  const load = useCallback((signal: AbortSignal) => marketApi.news(market, null, signal), [market])
+  const reading = useMarketResource(market, load)
+  useNewsRefresh(reading, !!reading.data?.stale || reading.data?.source === 'unavailable')
+  const { data, loading, error, reload } = reading
+  return <NewsPanel data={data} loading={loading} error={error} reload={reload} heading={market === 'KR' ? '국내 시장 주요 뉴스' : '미국 시장 주요 뉴스'} />
+}
+
 export function useStockResearch(market: Market, symbol: string) {
+  const key = symbol ? `${market}:${symbol}` : null
+  const loadNews = useCallback((signal: AbortSignal) => marketApi.news(market, symbol, signal), [market, symbol])
   const load = useCallback((signal: AbortSignal) => marketApi.research(market, symbol, signal), [market, symbol])
-  return useMarketResource(symbol ? `${market}:${symbol}` : null, load)
+  const news = useMarketResource(key, loadNews)
+  useNewsRefresh(news, !!news.data?.stale || news.data?.source === 'unavailable')
+  const details = useMarketResource(key, load)
+  const { data } = details
+  // The combined response also carries headlines, including on older servers.
+  const feed = news.data ?? (data?.news.length ? {
+    market, symbol, source: data.sources?.news ?? data.source, news: data.news,
+    updated_at: data.news_updated_at ?? data.updated_at, stale: !!data.news_stale,
+  } : null)
+  return {
+    ...details,
+    news: { data: feed, loading: news.loading, error: news.error, reload: news.reload },
+    reload: () => { details.reload(); news.reload() },
+  }
 }
 
 export default function Research({ market, symbol }: { market: Market; symbol: string }) {
-  const { data, error, loading, reload } = useStockResearch(market, symbol)
+  const { data, error, loading, reload, news } = useStockResearch(market, symbol)
   return (
-    <div className="research-hub" aria-busy={loading}>
+    <div className="research-hub">
       <div className="research-card-head">
         <span className="muted small">
           {data && `${data.source === 'mock' ? '모의 자료 · ' : ''}${researchTime(data.updated_at)} 조회 (한국)`}
@@ -159,10 +191,11 @@ export default function Research({ market, symbol }: { market: Market; symbol: s
         </button>
       </div>
       {error && <p role="alert" className="error small">{error}{data && ' 이전 자료를 표시합니다.'}</p>}
+      <NewsPanel {...news} />
+      {(!news.loading || news.data) && !news.data?.news.length && <MarketNews market={market} />}
       {data && <>
         <MacroPanel snapshot={data.macro} />
         <FundamentalsPanel data={data} />
-        <NewsPanel data={data} />
         <small className="muted">저장된 일봉 {data.cache.cached_bars_1d.toLocaleString('ko-KR')}개{data.cache.latest_date && ` · 최근 ${data.cache.latest_date}`}</small>
       </>}
     </div>

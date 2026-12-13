@@ -11,7 +11,7 @@ export function newsDay(market: Market, timestamp?: string | null) {
 
 export function sameEnvironment(source: string, provider: string) {
   if (source === 'mock') return provider === 'mock'
-  return ['toss', 'kiwoom'].includes(provider) && ['sec', 'dart', 'yahoo', 'naver', 'naver+yahoo'].includes(source)
+  return ['toss', 'kiwoom'].includes(provider) && ['sec', 'dart', 'yahoo', 'yahoo_rss', 'google_news', 'naver', 'naver+yahoo'].includes(source)
 }
 
 export function newsDates(market: Market, items: { published_at: string | null }[]) {

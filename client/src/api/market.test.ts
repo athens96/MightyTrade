@@ -6,6 +6,23 @@ const stock = { market: 'US', symbol: 'AAPL', price: 140, currency: 'USD', time:
 afterEach(() => vi.unstubAllGlobals())
 
 describe('요청한 시장과 종목에 맞는 자료만 표시', () => {
+  it('무료 제목을 링크 없이 보존하고 전체 시장 요청과 종목 요청을 분리한다', async () => {
+    const news = [{ title: '공개 제목', publisher: '뉴스', link: '', published_at: null }]
+    const feed = { market: 'US', symbol: 'AAPL', source: 'yahoo', stale: false, updated_at: '2026-12-11T20:00:00Z', news }
+    const signal = new AbortController().signal
+    mockResponse(feed)
+    await expect(marketApi.news('US', 'AAPL', signal)).resolves.toEqual(feed)
+    expect(fetch).toHaveBeenCalledWith('/api/market/news?market=US&symbol=AAPL', expect.objectContaining({ signal, cache: 'no-store' }))
+    await expect(marketApi.news('US', 'NVDA')).rejects.toThrow()
+    await expect(marketApi.news('US', null)).rejects.toThrow()
+    mockResponse({ ...feed, symbol: null })
+    await expect(marketApi.news('US', null)).resolves.toHaveProperty('news', news)
+    expect(fetch).toHaveBeenCalledWith('/api/market/news?market=US', expect.anything())
+    await expect(marketApi.news('KR', null)).rejects.toThrow()
+    await expect(marketApi.news('US', 'AAPL')).rejects.toThrow()
+    mockResponse({ ...feed, news: [{ ...news[0], title: null }] })
+    await expect(marketApi.news('US', 'AAPL')).rejects.toThrow()
+  })
   it('다른 종목의 재무·뉴스와 다른 주기의 차트를 거부한다', async () => {
     mockResponse({ market: 'US', symbol: 'AAPL', earnings: {}, news: [] })
     await expect(marketApi.research('US', 'SPY')).rejects.toThrow()

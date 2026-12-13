@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { combineHeadlines, upcoming, type BriefingRecord } from './briefing'
+import { combineHeadlines, loadHeadlines, upcoming, type BriefingRecord, type HeadlineBatch } from './briefing'
 import { loadInPairs } from './deskRequests'
 
 function story(symbol: string, link: string, published_at: string | null, date = '2026-02-05'): BriefingRecord {
@@ -23,6 +23,38 @@ describe('관심종목 브리핑', () => {
     expect(merged[0].title).toBe('B 뉴스')
     expect(merged[1].title).toBe('C 뉴스')
     expect(merged[2].href).toBeNull()
+  })
+  it('느린 종목을 기다리지 않고 기사를 표시하며 실패·0건·이전 자료를 구분한다', async () => {
+    const stocks = ['AAPL', 'NVDA', 'MSFT', 'QQQ'].map(symbol => story(symbol, '', null).stock)
+    const updates: HeadlineBatch[] = []
+    let resume!: () => void
+    const pending = new Promise<void>(resolve => { resume = resolve })
+    const result = await loadHeadlines(stocks, new AbortController().signal, batch => {
+      updates.push(batch)
+      if (batch.completed === 1) resume()
+    }, async ({ market, symbol }) => {
+      if (symbol === 'AAPL') await pending
+      if (symbol === 'MSFT') throw new Error('no connection')
+      return {
+        symbol, market, updated_at: '2026-12-11T19:00:00Z', source: 'yahoo', stale: symbol === 'NVDA',
+        news: symbol === 'QQQ' ? [] : story(symbol, '', null).news,
+      }
+    })
+    expect(updates[0].news.map(n => n.title)).toEqual(['NVDA 뉴스'])
+    expect(result.news).toHaveLength(2)
+    expect(result.completed).toBe(4)
+    expect(result.failed).toEqual(['MSFT'])
+    expect(result.empty).toEqual(['QQQ'])
+    expect(result.stale).toEqual(['NVDA'])
+  })
+  it('종목 선택이 바뀌면 뒤늦은 기사로 기존 화면을 덮지 않는다', async () => {
+    const controller = new AbortController()
+    const updates: HeadlineBatch[] = []
+    await expect(loadHeadlines([story('A', '', null).stock], controller.signal, b => updates.push(b), async stock => {
+      controller.abort()
+      return { ...stock, updated_at: '2026-12-11T19:00:00Z', source: 'yahoo', news: [], stale: false }
+    })).rejects.toThrow()
+    expect(updates).toEqual([])
   })
   it('각 시장의 오늘 이후만 표시하고 오래된 일정은 구분한다', () => {
     const a = story('A', '', null, '2026-02-02')

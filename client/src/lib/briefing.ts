@@ -1,5 +1,6 @@
 import type { WatchItem } from '../api/types'
-import type { StockResearch } from '../api/market'
+import type { NewsFeed, StockResearch } from '../api/market'
+import { loadInPairs } from './deskRequests'
 import { safeHttpUrl } from './researchHub'
 
 export interface BriefingRecord {
@@ -51,7 +52,9 @@ function fingerprint(href: string | null, title: string, publisher: string) {
   return url.href
 }
 
-export function combineHeadlines(records: BriefingRecord[]) {
+type HeadlineRecord = Pick<BriefingRecord, 'stock' | 'news' | 'newsSource'>
+
+export function combineHeadlines(records: HeadlineRecord[]) {
   const seen = new Map<string, Headline>()
   for (const { stock, news, newsSource } of records) {
     for (const item of news) {
@@ -68,6 +71,38 @@ export function combineHeadlines(records: BriefingRecord[]) {
     }
   }
   return Array.from(seen.values()).sort((a, b) => b.time - a.time)
+}
+
+export interface HeadlineBatch {
+  news: Headline[]
+  completed: number
+  failed: string[]
+  empty: string[]
+  stale: string[]
+}
+
+export async function loadHeadlines(
+  stocks: WatchItem[],
+  signal: AbortSignal,
+  publish: (batch: HeadlineBatch) => void,
+  get: (stock: WatchItem, signal: AbortSignal) => Promise<NewsFeed>,
+): Promise<HeadlineBatch> {
+  const rows: { stock: WatchItem; feed: NewsFeed | null }[] = []
+  const snapshot = (): HeadlineBatch => ({
+    completed: rows.length,
+    failed: rows.filter(r => !r.feed || r.feed.source === 'unavailable').map(r => r.stock.symbol),
+    empty: rows.filter(r => r.feed && r.feed.source !== 'unavailable' && !r.feed.news.length).map(r => r.stock.symbol),
+    stale: rows.filter(r => r.feed?.stale).map(r => r.stock.symbol),
+    news: combineHeadlines(rows.flatMap(({ stock, feed }) =>
+      feed ? [{ stock, news: feed.news, newsSource: feed.source }] : [])),
+  })
+  await loadInPairs(stocks, signal, async stock => {
+    const feed = await get(stock, signal).catch(() => null)
+    signal.throwIfAborted()
+    rows.push({ stock, feed })
+    if (rows.length < stocks.length) publish(snapshot())
+  })
+  return snapshot()
 }
 
 export function upcoming(records: BriefingRecord[]) {
