@@ -107,7 +107,7 @@ export default function SidePanel({ market, symbol, name, lastPrice, live, now, 
         <button className={tab === 'order' ? 'active' : ''} title="호가창을 보면서 안전하게 매수·매도 주문을 넣습니다" onClick={() => { if (tab !== 'order') setPicked(null); setTab('order') }}>주문</button>
         <button className={tab === 'flow' ? 'active' : ''} title="최근 20일간 개인·외국인·기관이 얼마나 사고팔았는지 확인합니다 (국내 종목 전용)" onClick={() => setTab('flow')}>수급</button>
         <button className={tab === 'research' ? 'active' : ''} title="거시 시장 온도(VIX·환율·금리), 실적발표일, 재무 성장률, 종목 최신 뉴스를 한곳에서 봅니다" onClick={() => setTab('research')}>리서치</button>
-        <button className={tab === 'committee' ? 'active' : ''} title="기술적·재무·뉴스/거시·리스크 4인 분석가와 강세/약세 찬반 토론으로 1클릭 종목 진단을 받습니다" onClick={() => setTab('committee')}>🏛️ AI 위원회</button>
+        <button className={tab === 'committee' ? 'active' : ''} title="주가 흐름, 재무, 뉴스와 시장 상황, 위험을 무료로 점검합니다." onClick={() => setTab('committee')}>종목 진단</button>
         <div className="spacer" />
         {tab === 'book' && !simulation && <span className={`stream-state ${state}`}><i className="dot" aria-hidden />{STATE_LABEL[state]}</span>}
       </div>

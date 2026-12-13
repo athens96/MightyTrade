@@ -54,9 +54,7 @@ pub fn router() -> Router<AppState> {
         .route("/me/notifications/test", post(test_notifications))
         .route(
             "/me/llm",
-            get(get_llm_credentials)
-                .put(put_llm_credentials)
-                .delete(delete_llm_credentials),
+            get(get_llm_credentials).delete(delete_llm_credentials),
         )
         .route(
             "/me/requests",
@@ -480,33 +478,13 @@ async fn get_llm_credentials(
     Json(credentials::llm_public_view(&state, uid))
 }
 
-async fn put_llm_credentials(
-    State(state): State<AppState>,
-    AuthUser(user): AuthUser,
-    body: Option<Json<Value>>,
-) -> ApiResult<Json<Value>> {
-    let uid = user["id"].as_str().unwrap_or("");
-    let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
-    let provider = credentials::LlmProvider::parse(
-        body.get("provider").and_then(|v| v.as_str()).unwrap_or(""),
-    )?;
-    let api_key = body.get("api_key").and_then(|v| v.as_str());
-    let model = body.get("model").and_then(|v| v.as_str());
-    let set_active = body
-        .get("set_active")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let view = credentials::save_llm(&state, uid, provider, api_key, model, set_active)?;
-    Ok(Json(view))
-}
-
 async fn delete_llm_credentials(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     axum::extract::Query(q): axum::extract::Query<LlmProviderQuery>,
 ) -> ApiResult<Json<Value>> {
     let uid = user["id"].as_str().unwrap_or("");
-    let prov = match q.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let prov = match q.provider.as_deref() {
         Some(p) => Some(credentials::LlmProvider::parse(p)?),
         None => None,
     };

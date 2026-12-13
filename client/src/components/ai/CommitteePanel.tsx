@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { researchTime } from '../../lib/researchHub'
 import { aiApi, type CommitteeOrderContext, type CommitteeReport } from '../../api/ai'
 import type { Market } from '../../api/types'
 
@@ -32,12 +32,16 @@ const VERDICT_STYLE: Record<string, { border: string; badge: string }> = {
   AVOID: { border: '#f85149', badge: 'fail' },
 }
 
-export default function CommitteePanel({ market, symbol, orderContext, compact = false, autoRun = false }: Props) {
+export default function CommitteePanel(props: Props) {
+  const { market, symbol, orderContext } = props
+  return <StockCheck key={JSON.stringify([market, symbol, orderContext])} {...props} />
+}
+
+function StockCheck({ market, symbol, orderContext, compact = false, autoRun = false }: Props) {
   const [report, setReport] = useState<CommitteeReport | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
-  const [forceQuant, setForceQuant] = useState(false)
-  const keyRef = useRef(`${market}:${symbol}`)
+  const autoStarted = useRef(false)
 
   const run = async (forceRefresh = false) => {
     setLoading(true)
@@ -46,29 +50,26 @@ export default function CommitteePanel({ market, symbol, orderContext, compact =
       const r = await aiApi.diagnose({
         market,
         symbol,
-        mode: forceQuant ? 'quant' : 'auto',
         force_refresh: forceRefresh,
         order_context: orderContext,
       })
+      if (r.engine !== 'quant_committee' || r.market !== market || r.symbol !== symbol.trim().toUpperCase()) {
+        throw new Error('선택한 종목의 무료 진단 결과를 확인할 수 없습니다.')
+      }
       setReport(r)
     } catch (e) {
-      setError((e as Error).message || 'AI 투자위원회 진단에 실패했습니다.')
+      setError((e as Error).message || '종목을 진단하지 못했습니다.')
     } finally {
       setLoading(false)
     }
   }
 
   useEffect(() => {
-    const nextKey = `${market}:${symbol}`
-    if (keyRef.current !== nextKey) {
-      keyRef.current = nextKey
-      setReport(null)
-      setError('')
+    if (autoRun && !autoStarted.current) {
+      autoStarted.current = true
+      void run()
     }
-    if (autoRun) {
-      void run(false)
-    }
-  }, [market, symbol, autoRun])
+  }, [autoRun])
 
   const vStyle = VERDICT_STYLE[report?.verdict ?? 'HOLD'] ?? VERDICT_STYLE.HOLD
 
@@ -79,34 +80,22 @@ export default function CommitteePanel({ market, symbol, orderContext, compact =
           type="button"
           className="primary small"
           disabled={loading}
-          title="기술적·재무·뉴스/거시·리스크 4개 관점 분석가와 강세/약세 찬반 토론을 실행해 종합 진단 리포트를 받습니다"
+          title="주가 흐름, 재무, 뉴스와 시장 상황, 위험을 정해진 기준으로 계산합니다."
           onClick={() => void run(false)}
         >
-          {loading ? '🏛️ 위원회 토론 중…' : report ? '🏛️ 다시 진단' : '🏛️ AI 투자위원회 소집'}
+          {loading ? '계산 중…' : report ? '다시 진단' : '무료 종목 진단'}
         </button>
         {report && (
           <button
             type="button"
             className="small"
             disabled={loading}
-            title="15분 캐시를 무시하고 최신 시세·뉴스로 위원회를 새로 소집합니다"
+            title="15분 동안 저장한 결과를 쓰지 않고 다시 계산합니다."
             onClick={() => void run(true)}
           >
             ↻ 새로고침
           </button>
         )}
-        <label
-          className="check small"
-          style={{ marginLeft: 'auto' }}
-          title="켜면 내 LLM API 키를 호출하지 않고 무료 퀀트 규칙 엔진만으로 즉시 분석합니다"
-        >
-          <input
-            type="checkbox"
-            checked={forceQuant}
-            onChange={(e) => setForceQuant(e.target.checked)}
-          />
-          <span>무료 퀀트 엔진만</span>
-        </label>
       </div>
 
       {!report && !loading && !error && (
@@ -115,12 +104,10 @@ export default function CommitteePanel({ market, symbol, orderContext, compact =
           style={{ padding: compact ? '8px 10px' : '10px 12px' }}
         >
           <p className="small" style={{ margin: '0 0 6px' }}>
-            <b>4명의 전문 분석가(기술적 · 재무 · 뉴스/거시 · 리스크)</b>가 데이터를 점검하고,
-            <b>강세론 vs 약세론 찬반 토론</b>을 거쳐 최종 의견을 정리해 드립니다.
+            <b>주가 흐름, 재무, 뉴스와 시장 상황, 위험</b>을 점검하고 긍정적인 점과 주의할 점을 함께 보여 줍니다.
           </p>
           <p className="muted small" style={{ margin: 0 }}>
-            API 키가 없어도 무료 퀀트 엔진으로 즉시 동작합니다. 심층 AI 토론을 쓰려면{' '}
-            <Link to="/settings">설정 → AI 투자위원회 API 키</Link>에서 OpenAI·Claude·Gemini 키를 등록하세요.
+            외부 AI 키 없이 마이티 트레이드에서 계산합니다. 진단을 눌러도 주문은 전송되지 않습니다.
           </p>
         </div>
       )}
@@ -129,7 +116,6 @@ export default function CommitteePanel({ market, symbol, orderContext, compact =
 
       {report && (
         <>
-          {/* Final Chair Verdict */}
           <div
             className="research-card"
             style={{
@@ -139,14 +125,16 @@ export default function CommitteePanel({ market, symbol, orderContext, compact =
           >
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginBottom: 4 }}>
               <span className={`risk-audit-badge ${vStyle.badge}`}>
-                최종 판정 · {report.verdict_label}
+                종합 의견 · {report.verdict_label}
               </span>
-              <span className="small">
-                확신도 <b>{report.confidence_pct}%</b>
-              </span>
+              {report.score != null && (
+                <span className="small" title="주가 흐름 30%, 재무 25%, 뉴스와 시장 상황 20%, 위험 관리 25%를 반영합니다. 수익 확률을 뜻하지 않습니다.">
+                  종합 <b>{report.score}점</b>
+                </span>
+              )}
               <span className="muted small" style={{ marginLeft: 'auto' }}>
-                {report.engine.startsWith('llm:') ? `🤖 ${report.engine_label}` : '📐 퀀트 기본 엔진'}
-                {report.cached ? ' · 캐시' : ''}
+                {report.simulated ? '모의 자료' : '자체 계산'} · {researchTime(report.generated_at)}
+                {report.cached ? ' · 이전 결과' : ''}
               </span>
             </div>
             <p className="small" style={{ margin: '4px 0' }}>
@@ -155,20 +143,16 @@ export default function CommitteePanel({ market, symbol, orderContext, compact =
             <p className="small" style={{ margin: '4px 0' }}>{report.summary_ko}</p>
             {report.action_plan_ko && (
               <p className="small muted" style={{ margin: '4px 0' }}>
-                <b>실전 제안:</b> {report.action_plan_ko}
+                <b>참고 사항</b> {report.action_plan_ko}
               </p>
             )}
             {report.watch_points?.length > 0 && (
               <div className="small muted" style={{ marginTop: 4 }}>
-                <b>핵심 관찰 포인트:</b> {report.watch_points.join(' · ')}
+                <b>확인할 내용</b> {report.watch_points.join(' · ')}
               </div>
-            )}
-            {report.fallback_note && (
-              <p className="warn small" style={{ margin: '6px 0 0' }}>{report.fallback_note}</p>
             )}
           </div>
 
-          {/* 4 Specialist Analysts */}
           <div
             style={{
               display: 'grid',
@@ -193,7 +177,6 @@ export default function CommitteePanel({ market, symbol, orderContext, compact =
             ))}
           </div>
 
-          {/* Bull vs Bear Debate */}
           <div
             style={{
               display: 'grid',
@@ -202,7 +185,7 @@ export default function CommitteePanel({ market, symbol, orderContext, compact =
             }}
           >
             <div className="research-card" style={{ borderLeft: '3px solid #2ea043', padding: '8px 10px', margin: 0 }}>
-              <b className="small up">{report.debate.bull?.title || '🐂 강세론 (매수 찬성)'}</b>
+              <b className="small up">{report.debate.bull?.title || '긍정적으로 볼 점'}</b>
               <ul className="small" style={{ margin: '4px 0 0', paddingLeft: 16 }}>
                 {(report.debate.bull?.points ?? []).map((p, idx) => (
                   <li key={idx}>{p}</li>
@@ -210,7 +193,7 @@ export default function CommitteePanel({ market, symbol, orderContext, compact =
               </ul>
             </div>
             <div className="research-card" style={{ borderLeft: '3px solid #f85149', padding: '8px 10px', margin: 0 }}>
-              <b className="small down">{report.debate.bear?.title || '🐻 약세론 (매수 반대 · 반박)'}</b>
+              <b className="small down">{report.debate.bear?.title || '주의할 점'}</b>
               <ul className="small" style={{ margin: '4px 0 0', paddingLeft: 16 }}>
                 {(report.debate.bear?.points ?? []).map((p, idx) => (
                   <li key={idx}>{p}</li>

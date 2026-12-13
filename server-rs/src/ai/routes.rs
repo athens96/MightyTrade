@@ -22,8 +22,7 @@ async fn diagnose_stock(
     let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
     let market = Market::parse(body.get("market").and_then(|v| v.as_str()).unwrap_or("KR"))?;
     let symbol = body.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
-    let mode = body.get("mode").and_then(|v| v.as_str());
-    let provider = body.get("provider").and_then(|v| v.as_str());
+    // Earlier clients can still send mode/provider. Neither can enable a remote engine.
     let order_context = body.get("order_context").filter(|v| !v.is_null()).cloned();
     let force_refresh = body
         .get("force_refresh")
@@ -35,8 +34,6 @@ async fn diagnose_stock(
         uid,
         market,
         symbol,
-        mode,
-        provider,
         order_context,
         force_refresh,
     )

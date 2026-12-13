@@ -93,9 +93,9 @@ export default function McpDeskPanel() {
         </span>
       </div>
       <p className="muted small" style={{ marginTop: 6 }}>
-        Claude Desktop · ChatGPT · Gemini(Antigravity)에 마이티 트레이드를 MCP로 연결하면, 별도 LLM API 비용 없이
-        자연어로 <b>시세 진단·종목 발굴·백테스트·18종 전략 토너먼트·6-Gate 검열·모의 봇 생성</b>을 직접 실행할 수 있습니다.
-        보안 원칙상 <b>실거래 직접 주문은 영구 차단</b>되며 반자동 제안 승인도 반드시 사용자 OTP가 필요합니다.
+        외부 앱에서 마이티 트레이드의 <b>시세 조회, 종목 검색, 백테스트와 모의 봇</b>을 이용할 때만 연결하세요.
+        무료 종목 진단은 이 연결 없이도 쓸 수 있습니다. 외부 앱에는 해당 앱의 이용 조건이 적용됩니다.
+        MCP로는 실거래 직접 주문을 보낼 수 없고, 반자동 주문 승인에는 OTP가 필요합니다.
       </p>
 
       <form onSubmit={issue} style={{ marginTop: 10 }}>

@@ -234,7 +234,7 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
   const [otp, setOtp] = useState('')
   const [targetMode, setTargetMode] = useState<BotMode>('semi')
   const [approveOtp, setApproveOtp] = useState('')
-  const [showAiCheck, setShowAiCheck] = useState(false)
+  const [showStockCheck, setShowStockCheck] = useState(false)
   const [whSecret, setWhSecret] = useState('')
   const [whCopied, setWhCopied] = useState('')
   const [confirmLive, setConfirmLive] = useState(false)
@@ -261,7 +261,7 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
     setEvaluation(null)
     setError('')
     setConfirmLive(false)
-    setShowAiCheck(false)
+    setShowStockCheck(false)
     setWhSecret('')
     setWhCopied('')
     setLedgerTab(isRealMode(bot.mode) ? 'real' : 'virtual')
@@ -688,15 +688,15 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
             {s.pending_approval.orders.length > 0 && (
               <button
                 type="button"
-                className={showAiCheck ? 'active' : ''}
-                title="실거래 1클릭 승인 전, 4인 전문 분석가 + 강세/약세 찬반 토론으로 이 주문을 최종 점검합니다"
-                onClick={() => setShowAiCheck((v) => !v)}
+                className={showStockCheck ? 'active' : ''}
+                title="승인 대기 중인 첫 종목의 주가 흐름과 위험을 무료로 점검합니다. 이 버튼으로 주문이 전송되지는 않습니다."
+                onClick={() => setShowStockCheck((v) => !v)}
               >
-                {showAiCheck ? '🏛️ AI 점검 닫기' : '🏛️ AI 투자위원회 최종 점검'}
+                {showStockCheck ? '종목 점검 닫기' : '주문 전 무료 점검'}
               </button>
             )}
           </div>
-          {showAiCheck && s.pending_approval.orders[0] && (
+          {showStockCheck && s.pending_approval.orders[0] && (
             <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
               <CommitteePanel
                 market={bot.market}

@@ -10,7 +10,7 @@ use mighty_trade_server::config::Config;
 use mighty_trade_server::errors::ApiResult;
 use mighty_trade_server::integrations::toss::TossHttpOverride;
 use mighty_trade_server::state::AppState;
-use mighty_trade_server::users::credentials::{self, LlmProvider};
+use mighty_trade_server::users::credentials;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -151,80 +151,99 @@ fn setup_test_app() -> (tempfile::TempDir, AppState, axum::Router) {
 }
 
 #[tokio::test]
-async fn byok_llm_keys_are_encrypted_at_rest_masked_on_read_and_deletable() {
+async fn paid_provider_registration_is_disabled() {
     let (_dir, state, app) = setup_test_app();
     let mut c = Client::new(app);
     let uid = c.login_as("admin").await;
+    let before = state.store.get(credentials::CREDENTIALS, &uid);
+    for provider in ["openai", "anthropic", "gemini"] {
+        let (status, response) = c.req("PUT", "/api/users/me/llm", Some(json!({
+            "provider": provider, "api_key": "test-key-must-not-be-saved", "set_active": true
+        }))).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert!(!response.to_string().contains("test-key-must-not-be-saved"));
+        assert_eq!(state.store.get(credentials::CREDENTIALS, &uid), before);
+    }
+}
 
-    let openai_secret = "sk-proj-super-secret-openai-token-987654";
-    let gemini_secret = "AIzaSySuperSecretGeminiKey1234567890";
+#[tokio::test]
+async fn previous_credentials_are_inactive_and_removable_only_by_the_owner() {
+    let (_dir, state, app) = setup_test_app();
+    let mut owner = Client::new(app.clone());
+    let mut other = Client::new(app);
+    let uid = owner.login_as("alice").await;
+    other.login_as("bob").await;
 
-    // Initially unconfigured
-    let (st, v0) = c.req("GET", "/api/users/me/llm", None).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(v0["configured"], json!(false));
+    credentials::save_toss(&state, &uid, "test_cid", "test_csec", None);
+    let broker = state.store.get(credentials::CREDENTIALS, &uid).unwrap();
+    let mut seeded = broker.clone();
+    let ciphertext = state.crypto.encrypt("inactive-fixture-key");
+    seeded["llm"] = json!({
+        "active_provider": "gemini",
+        "providers": {
+            "openai": {"api_key_enc": ciphertext, "api_key_masked":"****-key"},
+            "gemini": {"api_key_enc": ciphertext}
+        }
+    });
+    state.store.put(credentials::CREDENTIALS, &uid, seeded.clone());
 
-    // Save OpenAI key
-    let (st, v1) = c
-        .req(
-            "PUT",
-            "/api/users/me/llm",
-            Some(json!({
-                "provider": "openai",
-                "api_key": openai_secret,
-                "model": "gpt-4o-mini",
-                "set_active": true,
-            })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(v1["configured"], json!(true));
-    assert_eq!(v1["active_provider"], json!("openai"));
-    assert!(!v1.to_string().contains(openai_secret), "plaintext key must never leak in API response");
+    let (status, view) = owner.req("GET", "/api/users/me/llm", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(view["active_provider"].is_null());
+    assert_eq!(view["configured"], true);
+    assert_eq!(view["providers"]["openai"]["configured"], true);
+    assert!(!view.to_string().contains("inactive-fixture-key"));
+    assert!(!view.to_string().contains(&ciphertext));
+    assert!(!view.to_string().contains("****-key"));
+    let (_, other_view) = other.req("GET", "/api/users/me/llm", None).await;
+    assert_eq!(other_view["configured"], false);
+    other.req("DELETE", "/api/users/me/llm", None).await;
+    let (status, _) = owner.req("DELETE", "/api/users/me/llm?provider=", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(state.store.get(credentials::CREDENTIALS, &uid).unwrap(), seeded);
 
-    // Save Gemini key and make it active
-    let (st, v2) = c
-        .req(
-            "PUT",
-            "/api/users/me/llm",
-            Some(json!({
-                "provider": "gemini",
-                "api_key": gemini_secret,
-                "model": "gemini-2.0-flash",
-                "set_active": true,
-            })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(v2["active_provider"], json!("gemini"));
-    assert!(!v2.to_string().contains(gemini_secret));
+    let (status, remaining) = owner.req("DELETE", "/api/users/me/llm?provider=gemini", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(remaining["providers"]["openai"]["configured"], true);
+    assert_eq!(remaining["providers"]["gemini"]["configured"], false);
+    assert!(remaining["active_provider"].is_null());
+    let (status, empty) = owner.req("DELETE", "/api/users/me/llm", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(empty["configured"], false);
+    assert_eq!(state.store.get(credentials::CREDENTIALS, &uid).unwrap(), broker);
+}
 
-    // Verify raw store does NOT store plaintext keys
-    let raw = state.store.get("broker_credentials", &uid).unwrap();
-    let raw_str = raw.to_string();
-    assert!(!raw_str.contains(openai_secret), "OpenAI key must be encrypted at rest");
-    assert!(!raw_str.contains(gemini_secret), "Gemini key must be encrypted at rest");
-
-    // Verify runtime decryption recovers exact secrets
-    let rt_openai = credentials::get_llm(&state, &uid, Some(LlmProvider::OpenAi)).unwrap();
-    assert_eq!(rt_openai.api_key, openai_secret);
-    assert_eq!(rt_openai.model, "gpt-4o-mini");
-
-    let rt_active = credentials::get_llm(&state, &uid, None).unwrap();
-    assert_eq!(rt_active.provider, LlmProvider::Gemini);
-    assert_eq!(rt_active.api_key, gemini_secret);
-
-    // Delete Gemini -> active_provider cleanly falls back to OpenAI
-    let (st, v3) = c.req("DELETE", "/api/users/me/llm?provider=gemini", None).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(v3["configured"], json!(true));
-    assert_eq!(v3["active_provider"], json!("openai"));
-
-    // Delete all LLM keys
-    let (st, v4) = c.req("DELETE", "/api/users/me/llm", None).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(v4["configured"], json!(false));
-    assert!(credentials::get_llm(&state, &uid, None).is_none());
+#[tokio::test]
+async fn old_clients_and_saved_keys_cannot_enable_external_models() {
+    let (_dir, state, app) = setup_test_app();
+    let mut c = Client::new(app);
+    let uid = c.login_as("alice").await;
+    let seeded = json!({"llm": {
+        "active_provider":"openai",
+        "providers":{"openai":{"api_key_enc": state.crypto.encrypt("inactive-fixture-key")}}
+    }});
+    state.store.put(credentials::CREDENTIALS, &uid, seeded);
+    let before = state.store.get(credentials::CREDENTIALS, &uid);
+    for mut request in [
+        json!({}),
+        json!({"mode":"auto"}),
+        json!({"mode":"llm","provider":"openai"}),
+        json!({"mode":"llm","provider":"anthropic"}),
+        json!({"mode":"llm","provider":"gemini"}),
+    ] {
+        request["market"] = json!("US");
+        request["symbol"] = json!("MSFT");
+        request["force_refresh"] = json!(true);
+        let (status, report) = c.req("POST", "/api/ai/committee/diagnose", Some(request)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(report["engine"], "quant_committee");
+        assert_eq!(report["simulated"], true);
+        assert!(report["fallback_note"].is_null());
+        assert!(report["score"].as_i64().is_some_and(|s| (0..=100).contains(&s)));
+        assert_eq!(report["analysts"].as_array().unwrap().len(), 4);
+        assert!(!report.to_string().contains("inactive-fixture-key"));
+        assert_eq!(state.store.get(credentials::CREDENTIALS, &uid), before);
+    }
 }
 
 #[tokio::test]
@@ -233,7 +252,7 @@ async fn ai_committee_diagnose_returns_four_analysts_debate_verdict_and_caches()
     let mut c = Client::new(app);
     let _uid = c.login_as("admin").await;
 
-    // 1. Standard diagnosis (quant fallback, zero cost, deterministic structure)
+    // 1. Standard diagnosis (quantitative rules, deterministic structure)
     let (st, r1) = c
         .req(
             "POST",
