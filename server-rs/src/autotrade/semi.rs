@@ -532,7 +532,7 @@ pub async fn approve_proposal(
                 let built = json!({
                     "market": m,
                     "payload": payload,
-                    "checks": { "estimated_value": (qty as f64) * px },
+                    "checks": intraday::order_checks(bot, qty as f64 * px),
                 });
                 let r = trading::submit(state, &built, &uid, &format!("bot:{bot_id}")).await?;
                 bot["state"][&sk]["pending"].as_array_mut().unwrap().push(json!({
@@ -569,7 +569,7 @@ pub async fn approve_proposal(
                 let built = json!({
                     "market": m,
                     "payload": payload,
-                    "checks": { "estimated_value": (qty as f64) * sig_px.max(1.0) },
+                    "checks": intraday::order_checks(bot, qty as f64 * sig_px.max(1.0)),
                 });
                 let r = trading::submit(state, &built, &uid, &format!("bot:{bot_id}")).await?;
                 bot["state"][&sk]["pending"].as_array_mut().unwrap().push(json!({

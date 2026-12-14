@@ -230,9 +230,27 @@ pub async fn send(
         "date":orders::kst_today(), "created_at":users::now_iso(), "submission":"pending",
         "estimated_value":value,
     });
+    // A polling bot may issue a different clientOrderId on the next tick. Reserve
+    // the entry scope atomically with the ID, even across a restart or a second worker.
+    // The scope spans a market session (including US trades across midnight in Korea).
+    if side == "BUY" && source.starts_with("bot:") && built["checks"]["intraday"] == true {
+        let session_date = market.local_date(chrono::Utc::now());
+        let scope = json!([
+            uid,
+            source,
+            market.as_str(),
+            session_date,
+            payload["symbol"]
+        ]);
+        record["entry_guard"] = json!(format!(
+            "{:x}",
+            Sha256::digest(scope.to_string().as_bytes())
+        ));
+    }
     let limit = state.config.trading_max_orders_per_day;
     match state.store.reserve_order(&record, limit) {
         Ok(OrderReservation::Reserved) => (),
+        Ok(OrderReservation::UnresolvedEntry) => return Err(unknown()),
         Ok(OrderReservation::DailyLimit) => return Err(orders::daily_limit_error(state)),
         Ok(OrderReservation::Existing(prior)) => return Err(duplicate(&prior, &record)),
         Err(_) => {

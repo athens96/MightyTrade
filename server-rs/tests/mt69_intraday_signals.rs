@@ -1,4 +1,5 @@
-//! Synthetic broker clock and prices only. Any order request fails the test immediately.
+//! Synthetic broker clock and prices only. The read-only fixture rejects any order.
+//! The dispatch tests use a separate in-memory recorder that never makes network requests.
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use mighty_trade_server::autotrade::{bots, executor, multi_daytrade, semi};
@@ -409,5 +410,184 @@ async fn red_to_green_needs_the_previous_regular_close_not_an_earlier_or_later_p
                 "multi={multi} gap={gap}"
             );
         }
+    }
+}
+
+// The signal is selected before the buying power read. Change the price at that
+// boundary to ensure dispatch rechecks the condition with a second quote.
+struct Recorder {
+    feed: Arc<Feed>,
+    price_after_check: AtomicI64,
+    sent: std::sync::Mutex<Vec<Value>>,
+    acknowledge: bool,
+    previous_canceled: std::sync::atomic::AtomicBool,
+}
+#[async_trait]
+impl TossHttpOverride for Recorder {
+    async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        params: Option<&HashMap<String, String>>,
+        body: Option<&Value>,
+        seq: Option<i64>,
+    ) -> ApiResult<Option<Value>> {
+        match (method, path) {
+            ("GET", "/api/v1/buying-power") => {
+                self.feed.set(self.price_after_check.load(Ordering::SeqCst));
+                Ok(Some(json!({"cashBuyingPower":"1000000"})))
+            }
+            ("GET", "/api/v1/orders/test-order") => Ok(Some(json!({
+                "orderId":"test-order", "status": if self.previous_canceled.load(Ordering::SeqCst) { "CANCELED" } else { "OPEN" }, "filledQuantity":"0"
+            }))),
+            ("POST", "/api/v1/orders/test-order/cancel") => {
+                Err(mighty_trade_server::errors::ApiError::bad_gateway(
+                    "timeout",
+                    "simulated cancel timeout",
+                ))
+            }
+            ("GET", "/api/v1/sellable-quantity") => Ok(Some(json!({"sellableQuantity":"20"}))),
+            ("POST", "/api/v1/orders") => {
+                let payload = body.unwrap();
+                assert_eq!(payload["symbol"], SYMBOL);
+                assert_eq!(payload["orderType"], "MARKET");
+                assert_eq!(payload["clientOrderId"].as_str().unwrap().len(), 32);
+                self.sent.lock().unwrap().push(payload.clone());
+                if self.acknowledge {
+                    Ok(Some(
+                        json!({"orderId":"test-order","clientOrderId":payload["clientOrderId"]}),
+                    ))
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => self.feed.request(method, path, params, body, seq).await,
+        }
+    }
+}
+fn record_orders(
+    state: &mut AppState,
+    feed: &Arc<Feed>,
+    new_price: i64,
+    acknowledge: bool,
+) -> Arc<Recorder> {
+    let recorder = Arc::new(Recorder {
+        feed: feed.clone(),
+        price_after_check: new_price.into(),
+        sent: std::sync::Mutex::new(Vec::new()),
+        acknowledge,
+        previous_canceled: false.into(),
+    });
+    state.toss_override = Some(recorder.clone());
+    recorder
+}
+
+#[tokio::test]
+async fn selected_breakout_must_still_hold_at_submission_and_pending_is_not_duplicated() {
+    let Fixture {
+        mut state,
+        feed,
+        _dir,
+    } = fixture(2, 10600);
+    let recorder = record_orders(&mut state, &feed, 10100, true);
+    let mut b = bot(true);
+    b["mode"] = json!("live");
+    assert_eq!(feed.multi(&state, &mut b).await["entries"], 0);
+    let checked = &b["state"]["live"]["last_candidates"][0];
+    assert_eq!(checked["signal"], "watch");
+    assert_eq!(checked["price"], 10100.);
+    assert_eq!(checked["qualified"], false);
+    assert!(checked["signal_reason"]
+        .as_str()
+        .unwrap()
+        .contains("주문 직전"));
+    assert!(recorder.sent.lock().unwrap().is_empty());
+    feed.set(10600);
+    recorder.price_after_check.store(10800, Ordering::SeqCst);
+    assert_eq!(feed.multi(&state, &mut b).await["entries"], 1);
+    assert_eq!(b["state"]["live"]["pending"][0]["signal_price"], 10800.);
+    assert_eq!(b["state"]["live"]["last_candidates"][0]["price"], 10800.);
+    assert_eq!(feed.multi(&state, &mut b).await["entries"], 0);
+    assert_eq!(recorder.sent.lock().unwrap().len(), 1);
+    assert_eq!(b["state"]["live"]["last_candidates"][0]["signal"], "watch");
+    assert!(b["state"]["paper"]["entry_sample_date"].is_null());
+}
+
+#[tokio::test]
+async fn an_unconfirmed_breakout_must_not_resend_on_the_next_quote() {
+    let Fixture {
+        mut state,
+        feed,
+        _dir,
+    } = fixture(2, 10600);
+    let recorder = record_orders(&mut state, &feed, 10600, false);
+    let mut b = bot(true);
+    b["mode"] = json!("live");
+    for _ in 0..2 {
+        let _ = multi_daytrade::run_step(
+            &state,
+            &mut b,
+            &feed.today(),
+            Utc::now(),
+            feed.start,
+            feed.end(),
+            false,
+        )
+        .await;
+        b = bots::get(&state, UID, "testbot").unwrap();
+    }
+    assert_eq!(recorder.sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn closing_waits_for_the_outstanding_sell_and_flattens_once_after_cancellation() {
+    for multi in [true, false] {
+        let Fixture {
+            mut state,
+            feed,
+            _dir,
+        } = fixture(2, 10100);
+        let recorder = record_orders(&mut state, &feed, 10100, true);
+        let mut b = bot(multi);
+        hold(&mut b, multi);
+        b["state"]["live"] = b["state"]["paper"].clone();
+        b["mode"] = json!("live");
+        b["state"]["live"]["pending"] = json!([{
+            "id":"test-order","kind":"order","side":"SELL","symbol":SYMBOL,"qty":10,
+            "synced":0.,"date":feed.today()
+        }]);
+        for (index, expected_sends) in [0, 1, 1].into_iter().enumerate() {
+            recorder
+                .previous_canceled
+                .store(index == 1, Ordering::SeqCst);
+            let now = feed.end() - Duration::minutes(10);
+            if multi {
+                multi_daytrade::run_step(
+                    &state,
+                    &mut b,
+                    &feed.today(),
+                    now,
+                    feed.start,
+                    feed.end(),
+                    false,
+                )
+                .await
+                .unwrap();
+            } else {
+                executor::run_intraday(&state, &mut b, &feed.today(), now, feed.start, feed.end())
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                recorder.sent.lock().unwrap().len(),
+                expected_sends,
+                "multi={multi}, tick={index}"
+            );
+            assert_eq!(b["state"]["live"]["pending"].as_array().unwrap().len(), 1);
+            if index == 0 {
+                assert!(b["state"]["live"]["intraday_closed_date"].is_null());
+            }
+        }
+        assert_eq!(recorder.sent.lock().unwrap()[0]["side"], "SELL");
     }
 }

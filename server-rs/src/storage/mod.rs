@@ -11,6 +11,7 @@ pub enum OrderReservation {
     Reserved,
     Existing(Record),
     DailyLimit,
+    UnresolvedEntry,
 }
 
 /// RAII cross-process + cross-thread named lock guard.
@@ -24,7 +25,7 @@ pub trait Store: Send + Sync {
     fn lock(&self, name: &str) -> Box<dyn LockGuard>;
 
     /// A pending order consumes a daily slot before any request reaches a broker.
-    /// Keep the ID check, daily count and insert in one local transaction.
+    /// Keep the ID and unresolved entry checks, daily count and insert in one local transaction.
     fn reserve_order(&self, order: &Record, limit: usize) -> Result<OrderReservation, String>;
     fn settle_order(&self, order: &Record) -> Result<(), String>;
     fn order_count(&self, user: &str, date: &str) -> Result<usize, String>;

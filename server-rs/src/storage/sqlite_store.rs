@@ -118,6 +118,20 @@ impl Store for SqliteStore {
         }
         let user = order["user_id"].as_str().ok_or("missing user")?;
         let day = order["date"].as_str().ok_or("missing date")?;
+        if let Some(key) = order["entry_guard"].as_str() {
+            let unresolved: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM records WHERE collection = 'orders'
+                     AND json_extract(data, '$.entry_guard') = ?1
+                     AND json_extract(data, '$.submission') IN ('pending', 'unconfirmed'))",
+                    [key],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if unresolved {
+                return Ok(OrderReservation::UnresolvedEntry);
+            }
+        }
         if count_on(&tx, user, day)? >= limit {
             return Ok(OrderReservation::DailyLimit);
         }

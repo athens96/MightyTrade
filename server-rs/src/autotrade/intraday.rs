@@ -20,6 +20,11 @@ pub(super) fn strategy_step(bot: &Value) -> Option<i64> {
     Interval::parse(tf).ok().map(|i| i.seconds())
 }
 
+/// Private dispatch metadata, never part of the order payload sent to the broker.
+pub(super) fn order_checks(bot: &Value, estimated_value: f64) -> Value {
+    serde_json::json!({"estimated_value": estimated_value, "intraday": strategy_step(bot).is_some()})
+}
+
 /// Actual regular session from the broker calendar. All timestamps are UTC seconds.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Session {

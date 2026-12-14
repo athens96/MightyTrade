@@ -1234,7 +1234,7 @@ async fn send_market(
     let built = json!({
         "market": m,
         "payload": payload,
-        "checks": { "estimated_value": (qty as f64) * est_price },
+        "checks": intraday::order_checks(bot, qty as f64 * est_price),
     });
     trading::submit(state, &built, uid, &format!("bot:{bid}")).await
 }
@@ -1264,7 +1264,7 @@ async fn send_limit(
     let built = json!({
         "market": m,
         "payload": payload,
-        "checks": { "estimated_value": (qty as f64) * px },
+        "checks": intraday::order_checks(bot, qty as f64 * px),
     });
     trading::submit(state, &built, uid, &format!("bot:{bid}")).await
 }
@@ -1295,7 +1295,7 @@ pub async fn send_conditional(
         "first": { "orderSide": side, "triggerPrice": fmt_price(m, trigger) },
     });
     let built = json!({
-        "market": m, "payload": payload, "checks": { "estimated_value": (qty as f64) * level },
+        "market": m, "payload": payload, "checks": intraday::order_checks(bot, qty as f64 * level),
     });
     dispatch::send(state, uid, &format!("bot:{bid}"), Kind::Conditional, &built, None).await
 }
@@ -2221,9 +2221,18 @@ pub async fn run_intraday(
                     * bot["state"]["paper"].get("last_price").and_then(|v| v.as_f64()).unwrap_or(0.0);
             record_day_equity(&mut bot["state"]["paper"], today, eq);
         } else {
-            let _ = reconcile_live(state, bot, today).await;
-            if bot["state"]["live"]["pending"].as_array().is_some_and(|a| !a.is_empty()) {
-                let _ = cancel_live_pending(state, bot).await;
+            reconcile_live(state, bot, today).await?;
+            if let Some(n) = bot["state"]["live"]["pending"]
+                .as_array()
+                .map(Vec::len)
+                .filter(|&n| n > 0)
+            {
+                if cancel_live_pending(state, bot).await? < n {
+                    // A failed cancellation can still be filled. Do not lose the local order or
+                    // submit a second sell against the same position on this tick.
+                    bots::save(state, bot);
+                    return Ok(json!({ "skipped": "waiting_for_close_orders" }));
+                }
                 bot["state"]["live"]["pending"] = json!([]);
             }
             let pq = bot["state"]["live"]["position"]["qty"].as_f64().unwrap_or(0.0);

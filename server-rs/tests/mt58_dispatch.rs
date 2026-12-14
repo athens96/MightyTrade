@@ -405,3 +405,90 @@ async fn toss_does_not_replay_orders_on_expired_token_or_rate_limit() {
     }
     server.abort();
 }
+
+fn intraday_entry(id: &str) -> Value {
+    let mut built = order(id);
+    built["checks"]["intraday"] = json!(true);
+    built
+}
+
+#[tokio::test]
+async fn one_unresolved_bot_entry_blocks_new_ids_but_not_sells_or_other_instruments() {
+    for backend in ["json", "sqlite"] {
+        let (_tmp, state, broker) = fixture(10, Reply::Unknown, backend);
+        let first = intraday_entry(CID);
+        let second = intraday_entry(SECOND);
+        for built in [&first, &second] {
+            let error = orders::submit(&state, built, UID, SOURCE)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "order_unconfirmed");
+        }
+        assert_eq!(broker.sent.load(Ordering::SeqCst), 1);
+        assert_eq!(orders::today_order_count(&state, UID), 1);
+        assert!(state.store.get("orders", SECOND).is_none());
+        for (id, side, sym, source) in [
+            (32, "SELL", "SPY", SOURCE),
+            (33, "BUY", "QQQ", SOURCE),
+            (34, "BUY", "SPY", "bot:other"),
+        ] {
+            let mut free = intraday_entry(&format!("{id:032x}"));
+            free["payload"]["side"] = json!(side);
+            free["payload"]["symbol"] = json!(sym);
+            let _ = orders::submit(&state, &free, UID, source).await;
+        }
+        assert_eq!(broker.sent.load(Ordering::SeqCst), 4);
+    }
+}
+
+#[tokio::test]
+async fn racing_entries_with_different_ids_share_the_guard_until_submission_is_confirmed() {
+    for backend in ["json", "sqlite"] {
+        let (_tmp, state, broker) = fixture(5, Reply::Accepted, backend);
+        let a = intraday_entry(CID);
+        let b = intraday_entry(SECOND);
+        let (first, other) = tokio::join!(
+            orders::submit(&state, &a, UID, SOURCE),
+            orders::submit(&state, &b, UID, SOURCE)
+        );
+        assert_eq!(broker.sent.load(Ordering::SeqCst), 1);
+        assert_ne!(first.is_ok(), other.is_ok());
+        let fresh = intraday_entry("75663344998877665544332211001124");
+        orders::submit(&state, &fresh, UID, SOURCE).await.unwrap();
+        assert_eq!(broker.sent.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[tokio::test]
+async fn unresolved_entry_survives_a_server_restart_and_a_new_order_size() {
+    for backend in ["sqlite", "json"] {
+        let (_tmp, state, broker) = fixture(3, Reply::Empty, backend);
+        let first = intraday_entry(CID);
+        let _ = orders::submit(&state, &first, UID, SOURCE).await;
+        let config = (*state.config).clone();
+        drop(state);
+        let mut restarted = AppState::new(config).unwrap();
+        restarted.toss_override = Some(broker.clone());
+        let mut later = intraday_entry(SECOND);
+        later["payload"]["quantity"] = json!("1");
+        let error = orders::submit(&restarted, &later, UID, SOURCE)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "order_unconfirmed");
+        assert_eq!(broker.sent.load(Ordering::SeqCst), 1);
+        assert_eq!(orders::today_order_count(&restarted, UID), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_definitive_rejection_releases_the_intraday_entry_guard() {
+    for backend in ["sqlite", "json"] {
+        let (_tmp, state, broker) = fixture(1, Reply::Rejected, backend);
+        for id in [CID, SECOND] {
+            let result = orders::submit(&state, &intraday_entry(id), UID, SOURCE).await;
+            assert_eq!(result.unwrap_err().code, "order_invalid");
+        }
+        assert_eq!(broker.sent.load(Ordering::SeqCst), 2);
+        assert_eq!(orders::today_order_count(&state, UID), 0);
+    }
+}

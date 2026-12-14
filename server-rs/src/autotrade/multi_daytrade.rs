@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
 use crate::account::toss_account::account_client;
-use crate::autotrade::intraday::{positive, Session, Trigger};
+use crate::autotrade::intraday::{self, positive, Session, Trigger};
 use crate::autotrade::extractors::{self, ExtractRequest, ExtractedStock};
 use crate::autotrade::{bots, executor, exposure, protections};
 use crate::errors::{ApiError, ApiResult};
@@ -191,6 +191,11 @@ impl MultiCandidateEval {
             applied_k: None,
             noise_ratio: cand.noise_ratio,
         }
+    }
+
+    fn wait(&mut self, reason: impl Into<String>) {
+        self.signal = "watch".into();
+        self.signal_reason = reason.into();
     }
 
     pub fn to_json(&self) -> Value {
@@ -1295,7 +1300,8 @@ pub async fn preview_mut(
         let mut ev = evaluate_symbol_strategy(state, bot, &cfg, today, cand, None, &tick).await;
         if ev.signal == "buy" && stopped_set.contains(&cand.symbol) {
             ev.signal = "skip".to_string();
-            ev.signal_reason = "당일 청산/손절 종목 재진입 차단".to_string();
+            ev.signal_reason =
+                "당일 청산·손절 또는 매수 접수 확인 대기로 추가 매수를 보류했습니다".to_string();
         }
         evals.push(ev);
     }
@@ -1532,9 +1538,29 @@ async fn send_live_order(
     let built = json!({
         "market": m,
         "payload": payload,
-        "checks": { "estimated_value": (qty as f64) * signal_price.max(1.0) },
+        "checks": intraday::order_checks(bot, qty as f64 * signal_price.max(1.0)),
     });
-    let r = trading::submit(state, &built, &uid, &format!("bot:{bot_id}")).await?;
+    let r = match trading::submit(state, &built, &uid, &format!("bot:{bot_id}")).await {
+        Ok(receipt) => receipt,
+        Err(err) => {
+            if side == "BUY"
+                && err.code == "order_unconfirmed"
+                && intraday::strategy_step(bot).is_some()
+            {
+                mark_stopped_today(&mut bot["state"]["live"], today, sym);
+                bots::log(
+                    state,
+                    bot,
+                    "error",
+                    &format!("[멀티단타] {sym} 매수 접수 여부가 확인되지 않아 오늘 이 종목의 추가 매수를 보류합니다. 증권사 주문 내역을 확인하세요."),
+                    "error",
+                    Some(json!({"code":err.code})),
+                ).await;
+                bots::save(state, bot);
+            }
+            return Err(err);
+        }
+    };
     bot["state"]["live"]["pending"].as_array_mut().unwrap().push(json!({
         "kind": "order",
         "id": r["orderId"],
@@ -1609,10 +1635,36 @@ pub async fn run_step(
 
     let c = executor::costs_for(state, &uid, market).await;
 
+    // Track symbols that already have an unsettled live broker order to prevent duplicate submissions
+    let mut pending_sell_syms: HashSet<String> = HashSet::new();
+    let mut pending_buy_syms: HashSet<String> = HashSet::new();
+    if mode == "live" {
+        if let Some(arr) = bot["state"]["live"]["pending"].as_array() {
+            for p in arr {
+                let sym = p.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
+                let side = p.get("side").and_then(|v| v.as_str()).unwrap_or("");
+                if sym.is_empty() {
+                    continue;
+                }
+                if side.eq_ignore_ascii_case("SELL") {
+                    pending_sell_syms.insert(sym.to_string());
+                } else if side.eq_ignore_ascii_case("BUY") {
+                    pending_buy_syms.insert(sym.to_string());
+                }
+            }
+        }
+    }
+
     // 1. Mandatory EOD flatten 10 mins before close for intraday 5m/15m strategies
     if is_intraday && now >= session_end - Duration::minutes(EOD_FLATTEN_MINS) {
         let held = open_positions_vec(&bot["state"][&sk]);
+        let mut awaiting_order = !pending_buy_syms.is_empty();
         for hp in held {
+            if pending_sell_syms.contains(&hp.symbol) {
+                // Wait for the prior sell. A subsequent tick can still close a canceled remainder.
+                awaiting_order = true;
+                continue;
+            }
             let tick = Tick::read(state, &uid, market, &hp.symbol, session).await;
             let (px, _, _) = tick.display(hp.entry_price, 0.0);
             if mode == "paper" {
@@ -1634,8 +1686,9 @@ pub async fn run_step(
                 )
                 .await;
             } else {
-                let seq_n = bump_today_trades(&mut bot["state"]["live"], today);
-                let cid = client_order_id(&bot_id, today, &hp.symbol, "EOD", seq_n);
+                bump_today_trades(&mut bot["state"]["live"], today);
+                // A lost response while waiting for another symbol must not create a new intent.
+                let cid = client_order_id(&bot_id, today, &hp.symbol, "EOD", hp.qty as i64);
                 let _ = send_live_order(
                     state,
                     bot,
@@ -1652,34 +1705,18 @@ pub async fn run_step(
         }
         let (eq, _) = bots::state_equity_and_invested(bot, &sk);
         executor::record_day_equity(&mut bot["state"][&sk], today, eq);
-        bot["state"][&sk]["intraday_closed_date"] = json!(today);
         bot["state"][&sk]["last_run_date"] = json!(today);
+        if awaiting_order {
+            bots::save(state, bot);
+            return Ok(json!({ "skipped": "waiting_for_close_orders" }));
+        }
+        bot["state"][&sk]["intraday_closed_date"] = json!(today);
         bots::save(state, bot);
         return Ok(json!({ "flattened": today }));
     }
 
     let (mt_scale, mt_tag, _) = check_market_timing_info(state, bot, today).await;
     let exit_all_bear = mt_tag == "exit_all:bear";
-
-    // Track symbols that already have an unsettled live broker order to prevent duplicate submissions
-    let mut pending_sell_syms: HashSet<String> = HashSet::new();
-    let mut pending_buy_syms: HashSet<String> = HashSet::new();
-    if mode == "live" {
-        if let Some(arr) = bot["state"]["live"]["pending"].as_array() {
-            for p in arr {
-                let sym = p.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
-                let side = p.get("side").and_then(|v| v.as_str()).unwrap_or("");
-                if sym.is_empty() {
-                    continue;
-                }
-                if side.eq_ignore_ascii_case("SELL") {
-                    pending_sell_syms.insert(sym.to_string());
-                } else if side.eq_ignore_ascii_case("BUY") {
-                    pending_buy_syms.insert(sym.to_string());
-                }
-            }
-        }
-    }
 
     if is_intraday
         && bots::is_real_mode(&mode)
@@ -1840,7 +1877,11 @@ pub async fn run_step(
         let mut ev = evaluate_symbol_strategy(state, bot, &cfg, today, cand, None, &tick).await;
         if ev.signal == "buy" && stopped_set.contains(&cand.symbol) {
             ev.signal = "skip".to_string();
-            ev.signal_reason = "당일 청산/손절 종목 재진입 차단".to_string();
+            ev.signal_reason =
+                "당일 청산·손절 또는 매수 접수 확인 대기로 추가 매수를 보류했습니다".to_string();
+        }
+        if ev.signal == "buy" && pending_buy_syms.contains(&cand.symbol) {
+            ev.wait("이미 접수한 매수의 체결 여부를 확인 중입니다");
         }
         scan_evals.push(ev);
     }
@@ -1855,11 +1896,6 @@ pub async fn run_step(
             .cmp(&rank(&b.signal))
             .then_with(|| b.extract_score.total_cmp(&a.extract_score))
     });
-
-    let mut all_cands_json: Vec<Value> = held_evals.iter().map(|e| e.to_json()).collect();
-    all_cands_json.extend(scan_evals.iter().map(|e| e.to_json()));
-    bot["state"][&sk]["last_candidates"] = Value::Array(all_cands_json);
-    bot["state"][&sk]["last_extract_at"] = json!(now_iso());
 
     let mut entries = 0usize;
     if open_slots > 0 && used_trades < cfg.max_trades_per_day && entry_window_ok && mt_scale > 0.0 {
@@ -1879,7 +1915,7 @@ pub async fn run_step(
             };
 
             for ev in scan_evals
-                .iter()
+                .iter_mut()
                 .filter(|e| {
                     e.signal == "buy"
                         && !held_set.contains(&e.symbol)
@@ -1974,6 +2010,7 @@ pub async fn run_step(
                     let price = if let Some(s) = session {
                         let latest = Tick::read(state, &uid, market, &ev.symbol, Some(s)).await;
                         let Some(quote) = latest.quote else {
+                            ev.wait("주문 직전 현재가를 확인할 수 없어 매수를 보류했습니다");
                             continue;
                         };
                         let Ok(interval) = Interval::parse(spec.timeframe) else {
@@ -1983,13 +2020,23 @@ pub async fn run_step(
                             now: Utc::now().timestamp(),
                             ..s
                         };
+                        ev.price = quote.price;
+                        ev.change_pct = quote.change_pct;
+                        ev.distance_pct = ev.trigger_price.map(|p| (p / quote.price - 1.) * 100.);
                         if !ev
                             .bar_time
                             .is_some_and(|t| active.confirms_entry(&quote, t, interval.seconds()))
-                            || !ev
-                                .price_trigger
-                                .is_some_and(|trigger| trigger.reached(quote.price))
                         {
+                            ev.wait(
+                                "주문 직전 신호 또는 현재가의 유효 시간이 지나 매수를 보류했습니다",
+                            );
+                            continue;
+                        }
+                        if !ev
+                            .price_trigger
+                            .is_some_and(|trigger| trigger.reached(quote.price))
+                        {
+                            ev.wait("주문 직전 가격이 매수 조건을 벗어나 다음 기회를 기다립니다");
                             continue;
                         }
                         quote.price
@@ -2008,17 +2055,43 @@ pub async fn run_step(
                     }
                     let seq_n = bump_today_trades(&mut bot["state"]["live"], today);
                     let cid = client_order_id(&bot_id, today, &ev.symbol, "BUY", seq_n);
-                    if send_live_order(state, bot, &ev.symbol, "BUY", qty, price, &cid, today, &ev.signal_reason)
-                        .await
-                        .is_ok()
+                    match send_live_order(
+                        state,
+                        bot,
+                        &ev.symbol,
+                        "BUY",
+                        qty,
+                        price,
+                        &cid,
+                        today,
+                        &ev.signal_reason,
+                    )
+                    .await
                     {
-                        rem_live_cap = (rem_live_cap - (qty as f64) * unit_cost).max(0.0);
-                        entries += 1;
+                        Ok(_) => {
+                            rem_live_cap = (rem_live_cap - (qty as f64) * unit_cost).max(0.0);
+                            entries += 1;
+                        }
+                        Err(err) if is_intraday => {
+                            if err.code == "order_unconfirmed" {
+                                rem_live_cap = (rem_live_cap - (qty as f64) * unit_cost).max(0.0);
+                                ev.wait("매수 접수가 확인되지 않았습니다. 증권사 주문 내역을 확인하세요");
+                            } else {
+                                ev.wait("매수 주문 처리 중 문제가 생겼습니다. 증권사 주문 내역을 확인하세요");
+                            }
+                        }
+                        Err(_) => {}
                     }
                 }
             }
         }
     }
+
+    // Report the final decision, including a failed price recheck during a long scan.
+    let mut all_cands_json: Vec<Value> = held_evals.iter().map(|e| e.to_json()).collect();
+    all_cands_json.extend(scan_evals.iter().map(|e| e.to_json()));
+    bot["state"][&sk]["last_candidates"] = Value::Array(all_cands_json);
+    bot["state"][&sk]["last_extract_at"] = json!(now_iso());
 
     let (eq, _) = bots::state_equity_and_invested(bot, &sk);
     executor::record_day_equity(&mut bot["state"][&sk], today, eq);

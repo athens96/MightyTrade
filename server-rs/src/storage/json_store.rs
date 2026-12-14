@@ -149,6 +149,17 @@ impl Store for JsonFileStore {
         if let Some(prior) = map.get(id) {
             return Ok(OrderReservation::Existing(prior.clone()));
         }
+        if let Some(key) = order["entry_guard"].as_str() {
+            if map.values().any(|prior| {
+                prior["entry_guard"] == key
+                    && matches!(
+                        prior["submission"].as_str(),
+                        Some("pending" | "unconfirmed")
+                    )
+            }) {
+                return Ok(OrderReservation::UnresolvedEntry);
+            }
+        }
         let user = order["user_id"].as_str().ok_or("missing user")?;
         let day = order["date"].as_str().ok_or("missing date")?;
         if count_in(&map, user, day) >= limit {
