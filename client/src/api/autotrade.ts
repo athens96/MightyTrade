@@ -558,6 +558,7 @@ export interface EntryTimingLeg {
 
 export interface EntryTimingStats {
   included_days: number
+  early_days: number
   symbol_days: number
   no_trade_days: number
   better_days: number

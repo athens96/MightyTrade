@@ -41,12 +41,12 @@ function Leg({ title, leg }: { title: string; leg: EntryTimingLeg }) {
 }
 
 function Results({ summary }: { summary: EntryTimingStats }) {
-  const { baseline, delayed, delta_pp, included_days, no_trade_days, better_days, equal_days, worse_days } = summary
+  const { baseline, delayed, delta_pp, included_days, early_days, no_trade_days, better_days, equal_days, worse_days } = summary
   const bothNegative = (baseline.mean_pct ?? 0) < 0 && (delayed.mean_pct ?? 0) < 0
   return (
     <>
       <div className="et-counts">
-        <b>비교 {included_days}일</b> · 무거래 {no_trade_days}일 포함 · 종목별 관찰 {summary.symbol_days}건
+        <b>비교 {included_days}일</b> · <span title="기존 방식에서 개장 후 30분 안에 한 번이라도 매수한 날입니다.">첫 30분 매수 {early_days}일</span> · 무거래 {no_trade_days}일 포함 · 종목별 관찰 {summary.symbol_days}건
       </div>
       <div className="et-numbers" aria-label="비용을 뺀 하루 평균 수익률">
         <Leg title="기존 매수" leg={baseline} />
@@ -58,6 +58,8 @@ function Results({ summary }: { summary: EntryTimingStats }) {
           <small>{baseline.before_30}회</small>
         </div>
       </div>
+      {early_days === 0 && <p className="et-caution">기존 방식이 첫 30분에 매수한 날이 없어 아직 대기 효과를 판단하기 어렵습니다.</p>}
+      {early_days === 1 && <p className="et-caution">첫 30분에 매수한 날이 하루뿐입니다. 하루 결과로 매수 시각을 정하기에는 이릅니다.</p>}
       {bothNegative && <p className="et-caution">두 방식 모두 하루 평균 손실입니다. 차이는 두 결과 사이의 간격입니다.</p>}
       <div className="et-bars" aria-hidden="true">
         <i style={{ flexGrow: better_days }} /><i style={{ flexGrow: equal_days }} /><i style={{ flexGrow: worse_days }} />

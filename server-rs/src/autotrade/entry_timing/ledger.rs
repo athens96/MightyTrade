@@ -47,6 +47,7 @@ pub(super) struct Summary {
     included: usize,
     symbol_days: usize,
     quiet: usize,
+    early: usize,
     better: usize,
     worse: usize,
 }
@@ -68,6 +69,7 @@ impl Summary {
             rows.iter()
                 .all(|r| r.baseline.trades == 0 && r.delayed.trades == 0),
         );
+        self.early += usize::from(rows.iter().any(|r| r.baseline.before_30 > 0));
         self.better += usize::from(b - a > 1e-9);
         self.worse += usize::from(a - b > 1e-9);
     }
@@ -75,6 +77,7 @@ impl Summary {
         let n = self.included;
         json!({
             "included_days":n, "symbol_days":self.symbol_days, "no_trade_days":self.quiet,
+            "early_days":self.early,
             "better_days":self.better, "worse_days":self.worse,"equal_days":n-self.better-self.worse,
             "baseline":self.baseline.report(n),"delayed":self.delayed.report(n),
             "delta_pp":(n>0).then(||(self.delayed.sum-self.baseline.sum)/n as f64)

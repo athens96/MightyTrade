@@ -7,7 +7,7 @@ const leg: EntryTimingLeg = { mean_pct: null, worst_pct: null, trades: 0, wins: 
 const empty: EntryTimingReport = {
   first_decision_minutes: 15, wait_minutes: 30, flatten_minutes: 10, retention: 60,
   other_settings_days: 0, feed_configured: true, days: [],
-  summary: { included_days: 0, symbol_days: 0, no_trade_days: 0, better_days: 0, worse_days: 0, equal_days: 0,
+  summary: { included_days: 0, symbol_days: 0, no_trade_days: 0, early_days: 0, better_days: 0, worse_days: 0, equal_days: 0,
     baseline: leg, delayed: leg, delta_pp: null },
 }
 const day: EntryTimingDay = {
@@ -48,10 +48,12 @@ describe('개장 30분 매수 비교', () => {
     expect(markup({ ...empty, days: [{ ...day, status: 'processing' }] })).toContain('계산 중')
   })
   it('두 방식이 모두 손실이면 개선 폭을 수익으로 오인하지 않게 한다', () => {
-    const summary = { ...empty.summary, included_days: 1, symbol_days: 1, better_days: 1,
+    const summary = { ...empty.summary, included_days: 1, symbol_days: 1, better_days: 1, early_days: 1,
       baseline: { ...leg, trades: 2, before_30: 1, mean_pct: -0.0376, worst_pct: -0.0376 },
       delayed: { ...leg, trades: 1, mean_pct: -0.019, worst_pct: -0.019 }, delta_pp: 0.0186 }
     const html = markup({ ...empty, summary, days: [{ ...day, status: 'complete', matched: 1, result: summary }] })
+    expect(html).toContain('첫 30분 매수 1일')
+    expect(html).toContain('하루 결과')
     expect(html).toContain('두 방식 모두')
     expect(html).toContain('-0.0376%')
     expect(html).toContain('-0.0190%')
@@ -67,6 +69,7 @@ describe('개장 30분 매수 비교', () => {
       equal_days: 1, baseline: zero, delayed: zero, delta_pp: 0 }
     const html = markup({ ...empty, summary, days: [{ ...day, status: 'complete', matched: 1, result: summary }] })
     expect(html).toContain('무거래 1일')
+    expect(html).toContain('첫 30분에 매수한 날이 없어')
     expect(html).toContain('0.0000%p')
   })
 })

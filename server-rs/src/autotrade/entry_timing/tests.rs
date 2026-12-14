@@ -29,6 +29,7 @@ fn daily_and_symbol_weighting_uses_the_same_denominator_and_keeps_quiet_days() {
     assert_eq!(r["included_days"], 3);
     assert_eq!(r["symbol_days"], 4);
     assert_eq!(r["no_trade_days"], 1);
+    assert_eq!(r["early_days"], 0);
     assert_eq!(r["better_days"], 1);
     assert_eq!(r["worse_days"], 1);
     assert_eq!(r["equal_days"], 1);
@@ -308,6 +309,7 @@ async fn scheduler_closes_a_paper_sample_once_with_only_calendar_and_candle_requ
     let r = report(&state, &bot, d.close + 180).unwrap();
     assert_eq!(r["summary"]["included_days"], 1, "{r}");
     assert_eq!(r["summary"]["baseline"]["before_30"], 2);
+    assert_eq!(r["summary"]["early_days"], 1);
     assert_eq!(r["summary"]["delayed"]["trades"], 0);
     assert_eq!(feed.lookups.load(Ordering::Relaxed), 2);
     let after = bots::get(&state, "test1", "timing01").unwrap();
