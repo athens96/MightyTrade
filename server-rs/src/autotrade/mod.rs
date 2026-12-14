@@ -4,6 +4,7 @@ pub mod dca;
 pub mod executor;
 pub mod exposure;
 pub mod extractors;
+mod intraday;
 pub mod multi_daytrade;
 pub mod notifier;
 pub mod protections;

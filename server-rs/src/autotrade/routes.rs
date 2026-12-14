@@ -635,7 +635,7 @@ async fn run_bot_now(
     } else if executor::is_closing_bet(&bot) {
         executor::run_closing_bet(&state, &mut bot, &sess.0, now, sess.1, sess.2, true).await?
     } else if executor::is_intraday(&bot) {
-        executor::run_intraday(&state, &mut bot, &sess.0, now, sess.2).await?
+        executor::run_intraday(&state, &mut bot, &sess.0, now, sess.1, sess.2).await?
     } else {
         executor::run(&state, &mut bot, &sess.0).await?
     };

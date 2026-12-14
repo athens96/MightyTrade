@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::account::toss_account::account_client;
 use crate::autotrade::{bots, executor, protections};
+use crate::autotrade::intraday::{self, Session, Trigger};
 use crate::errors::{ApiError, ApiResult};
 use crate::market::extras::normalize;
 use crate::market::models::Market;
@@ -43,6 +44,54 @@ pub fn active_proposal(st: &Value, now: Option<DateTime<Utc>>) -> Option<Value> 
     }
 }
 
+// A multi-symbol condition becomes a market order only while the quote still satisfies it.
+// Single-symbol limits and stops stay native orders and must have a valid level.
+fn approval_valid(
+    item: &Value,
+    session: Option<Session>,
+    step: i64,
+    multi: bool,
+    quote: Option<f64>,
+) -> bool {
+    let buy = item["side"] == "BUY";
+    if buy
+        && !session.is_some_and(|s| {
+            item["signal_bar_time"]
+                .as_i64()
+                .is_some_and(|t| s.accepts_signal(t, step))
+        })
+    {
+        return false;
+    }
+    match item["kind"].as_str() {
+        Some("stop" | "limit") => !multi && item["level"].as_f64().is_some_and(intraday::positive),
+        Some("market") if !item["price_trigger"].is_null() => {
+            serde_json::from_value::<Trigger>(item["price_trigger"].clone())
+                .is_ok_and(|t| quote.is_some_and(|p| t.reached(p)))
+        }
+        Some("market") => !buy || !multi,
+        _ => false,
+    }
+}
+
+fn approval_deadline(staged: &[Value], step: Option<i64>, end: DateTime<Utc>) -> DateTime<Utc> {
+    let Some(step) = step else {
+        return end;
+    };
+    // A stale buy in a mixed proposal is rejected per order. Don't expire a protective exit.
+    if staged.iter().any(|o| o["side"] == "SELL") {
+        return end;
+    }
+    let cutoff = end - chrono::Duration::minutes(intraday::FLATTEN_MINUTES);
+    staged
+        .iter()
+        .filter_map(|o| {
+            let expiry = o["signal_bar_time"].as_i64()?.checked_add(2 * step)?;
+            DateTime::from_timestamp(expiry, 0)
+        })
+        .fold(cutoff, std::cmp::min)
+}
+
 pub async fn stage_from_scheduler(
     state: &AppState,
     bot: &mut Value,
@@ -50,6 +99,7 @@ pub async fn stage_from_scheduler(
     session_end: DateTime<Utc>,
     now: Option<DateTime<Utc>>,
 ) -> ApiResult<Value> {
+    let bar_step = intraday::strategy_step(bot);
     let is_intra = executor::is_intraday(bot);
     let is_scalp = executor::is_scalp(bot);
     let is_mdt = executor::is_multi_daytrade(bot);
@@ -69,8 +119,10 @@ pub async fn stage_from_scheduler(
         executor::preview(state, bot, today).await?
     };
     if is_intra && !is_scalp && !is_mdt {
-        let (_, bars, _, _) = executor::load_intraday(state, bot).await?;
-        let bar_time = *bars.time.last().unwrap_or(&0);
+        // Deduplicate on the exact closed bar used in this preview, including across a bar boundary.
+        let Some(bar_time) = pv["signal_bar_time"].as_i64() else {
+            return Ok(json!({ "skipped": "waiting_for_bar" }));
+        };
         if bot["state"][&sk]["last_bar_time"].as_i64() == Some(bar_time) {
             return Ok(json!({ "skipped": "already_staged_bar" }));
         }
@@ -170,10 +222,12 @@ pub async fn stage_from_scheduler(
             .await?
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
-        let cur_px = p_rows
+        let broker_px = p_rows
             .first()
             .and_then(|r| r.get("lastPrice"))
             .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .filter(|p| intraday::positive(*p));
+        let cur_px = broker_px
             .or_else(|| o.get("price").and_then(|v| v.as_f64()))
             .or_else(|| pv.get("last").and_then(|v| v.as_f64()))
             .unwrap_or(0.0);
@@ -190,6 +244,20 @@ pub async fn stage_from_scheduler(
             None
         };
 
+        if bar_step.is_some() {
+            if !o["price_trigger"].is_null() {
+                let Ok(trigger) = serde_json::from_value::<Trigger>(o["price_trigger"].clone())
+                else {
+                    continue;
+                };
+                if !broker_px.is_some_and(|px| trigger.reached(px)) {
+                    continue;
+                }
+            }
+            if (o_kind == "limit" || o_kind == "stop") && !level.is_some_and(intraday::positive) {
+                continue;
+            }
+        }
         let qty: i64 = if side == "BUY" {
             let ref_px = level.unwrap_or(cur_px);
             if ref_px <= 0.0 {
@@ -242,6 +310,8 @@ pub async fn stage_from_scheduler(
             "side": side,
             "kind": o_kind,
             "qty": qty,
+            "price_trigger": o.get("price_trigger"),
+            "signal_bar_time": o.get("signal_bar_time").or_else(|| pv.get("signal_bar_time")),
             "signal_price": (cur_px * 10000.0).round() / 10000.0,
             "level": level.map(|l| (l * 10000.0).round() / 10000.0),
             "reason": o.get("reason").and_then(|v| v.as_str()).unwrap_or(""),
@@ -269,7 +339,8 @@ pub async fn stage_from_scheduler(
         "id": app_id,
         "date": today,
         "created_at": created_at,
-        "expires_at": session_end.to_rfc3339(),
+        "expires_at": approval_deadline(&staged, bar_step, session_end).to_rfc3339(),
+        "intraday_step": bar_step,
         "reason": pv.get("reason").and_then(|v| v.as_str()).unwrap_or(""),
         "orders": staged,
     });
@@ -322,7 +393,7 @@ pub async fn approve_proposal(
         return Err(ApiError::new(
             410,
             "approval_expired",
-            "승인 가능 시간(정규장 마감)이 지나 자동 만료되었습니다",
+            "주문 신호의 승인 가능 시간이 지났습니다",
         ));
     }
 
@@ -340,6 +411,16 @@ pub async fn approve_proposal(
     let prop_id = prop["id"].as_str().unwrap_or("").to_string();
     let orders = prop["orders"].as_array().cloned().unwrap_or_default();
 
+    let bar_step = intraday::strategy_step(bot);
+    let session = if bar_step.is_some()
+        && orders
+            .iter()
+            .any(|o| o["side"] == "BUY" || !o["price_trigger"].is_null())
+    {
+        Session::for_preview(state, bot, &today).await
+    } else {
+        None
+    };
     let mut sent = 0usize;
     for (idx, item) in orders.iter().enumerate() {
         let sym = item["symbol"].as_str().unwrap_or("").to_string();
@@ -351,6 +432,55 @@ pub async fn approve_proposal(
         let order_cid = cid(&bot_id, &prop_id, idx);
 
         let res: ApiResult<()> = async {
+            let mut sig_px = sig_px;
+            if let Some(step) = bar_step {
+                if prop["intraday_step"].as_i64() != Some(step) {
+                    return Err(ApiError::conflict(
+                        "invalid_signal",
+                        "이전 설정의 신호입니다. 다음 점검을 기다려 주세요",
+                    ));
+                }
+                let market = Market::parse(&m)?;
+                if side == "BUY" {
+                    if let Some(reason) = protections::check_symbol_buy_allowed(
+                        state,
+                        bot,
+                        &bot["state"][&sk],
+                        &today,
+                        None,
+                        market,
+                        &sym,
+                    )
+                    .await
+                    {
+                        return Err(ApiError::conflict("buy_blocked", reason));
+                    }
+                }
+                let quote = if !item["price_trigger"].is_null() {
+                    Some(
+                        state
+                            .market_toss
+                            .get_quote(state, &uid, market, &sym)
+                            .await?,
+                    )
+                } else {
+                    None
+                };
+                let active = session.map(|s| Session {
+                    now: Utc::now().timestamp(),
+                    ..s
+                });
+                let price = quote
+                    .filter(|q| active.is_some_and(|s| s.valid_quote(q)))
+                    .map(|q| q.price);
+                if !approval_valid(item, active, step, kind == "multi_daytrade", price) {
+                    return Err(ApiError::conflict(
+                        "invalid_signal",
+                        "현재 시각이나 가격이 주문 조건을 벗어났습니다",
+                    ));
+                }
+                sig_px = price.unwrap_or(sig_px);
+            }
             if o_kind == "limit" && level.is_some() {
                 let px = round_price(&m, level.unwrap(), if side == "BUY" { "down" } else { "up" });
                 let payload = json!({
@@ -500,4 +630,63 @@ pub async fn skip_proposal(state: &AppState, bot: &mut Value) -> ApiResult<()> {
     .await;
     bots::save(state, bot);
     Ok(())
+}
+
+#[cfg(test)]
+mod intraday_tests {
+    use super::*;
+
+    #[test]
+    fn intraday_buy_expires_at_the_next_bar_or_before_flattening() {
+        let end = DateTime::from_timestamp(20_000, 0).unwrap();
+        let buy = json!({"side":"BUY","signal_bar_time":1000});
+        let late = json!({"side":"BUY","signal_bar_time":19_000});
+        let sell = json!({"side":"SELL"});
+        assert_eq!(
+            approval_deadline(&[buy.clone()], Some(300), end).timestamp(),
+            1600
+        );
+        assert_eq!(
+            approval_deadline(&[late], Some(300), end).timestamp(),
+            19_400
+        );
+        assert_eq!(approval_deadline(&[buy.clone()], None, end), end);
+        assert_eq!(approval_deadline(&[buy, sell], Some(300), end), end);
+    }
+
+    #[test]
+    fn intraday_approval_rechecks_time_price_and_exit_exemptions() {
+        let mut s = Session {
+            start: 1000,
+            now: 1310,
+            end: 20000,
+        };
+        let mut buy = json!({
+            "side":"BUY", "kind":"market", "signal_bar_time":1000,
+            "price_trigger":Trigger::AtOrAbove(10500.),
+        });
+        assert!(approval_valid(&buy, Some(s), 300, true, Some(10500.)));
+        assert!(!approval_valid(&buy, Some(s), 300, true, Some(10499.)));
+        assert!(!approval_valid(&buy, Some(s), 300, true, None));
+        assert!(!approval_valid(&buy, None, 300, true, Some(10600.)));
+        assert!(!approval_valid(&buy, Some(s), 300, true, Some(f64::NAN)));
+        s.now = 1600;
+        assert!(!approval_valid(&buy, Some(s), 300, true, Some(10600.)));
+        buy["signal_bar_time"] = json!(1300);
+        buy["price_trigger"] = Value::Null;
+        assert!(!approval_valid(&buy, Some(s), 300, true, Some(10600.)));
+        buy["kind"] = json!("stop");
+        assert!(!approval_valid(&buy, Some(s), 300, false, None));
+        buy["level"] = json!(10500.);
+        assert!(approval_valid(&buy, Some(s), 300, false, None));
+
+        s.now = 1010;
+        let mut sell = json!({"side":"SELL","kind":"market"});
+        assert!(approval_valid(&sell, Some(s), 300, true, None));
+        sell["price_trigger"] = json!(Trigger::AtOrBelow(9900.));
+        assert!(approval_valid(&sell, Some(s), 300, true, Some(9800.)));
+        assert!(!approval_valid(&sell, Some(s), 300, true, Some(10000.)));
+        sell["price_trigger"] = json!({"direction":"invalid"});
+        assert!(!approval_valid(&sell, Some(s), 300, true, Some(9800.)));
+    }
 }

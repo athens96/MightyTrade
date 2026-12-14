@@ -246,6 +246,10 @@ async fn refresh_live_held_prices(state: &AppState, bot: &mut Value, date: &str)
     updated
 }
 
+fn manage_from_open(bot: &Value, sk: &str) -> bool {
+    super::intraday::strategy_step(bot).is_some() && bots::has_open_position(bot, Some(sk))
+}
+
 async fn step(
     state: &AppState,
     bot: &mut Value,
@@ -295,11 +299,12 @@ async fn step(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
         let open_delay = Duration::minutes(OPEN_DELAY_MINS);
+        let wait_for_open = now < start + open_delay && !manage_from_open(bot, &sk);
         let err_backoff = Duration::minutes(ERROR_BACKOFF_MINS);
         let late_cutoff = Duration::hours(LATE_CUTOFF_HOURS);
 
         if mode == "semi" {
-            if now < start + open_delay || recent(last_err_at.as_deref(), err_backoff, now) {
+            if wait_for_open || recent(last_err_at.as_deref(), err_backoff, now) {
                 return Ok(());
             }
             if executor::is_closing_bet(bot) {
@@ -349,7 +354,7 @@ async fn step(
         }
 
         if executor::is_scalp(bot) {
-            if now < start + open_delay || recent(last_err_at.as_deref(), err_backoff, now) {
+            if wait_for_open || recent(last_err_at.as_deref(), err_backoff, now) {
                 return Ok(());
             }
             let _ = scalp::run_intraday(state, bot, date, now, start, end).await?;
@@ -360,7 +365,7 @@ async fn step(
         }
 
         if executor::is_multi_daytrade(bot) {
-            if now < start + open_delay || recent(last_err_at.as_deref(), err_backoff, now) {
+            if wait_for_open || recent(last_err_at.as_deref(), err_backoff, now) {
                 return Ok(());
             }
             let _ = multi_daytrade::run_step(state, bot, date, now, start, end, false).await?;
@@ -371,7 +376,7 @@ async fn step(
         }
 
         if executor::is_closing_bet(bot) {
-            if now < start + open_delay || recent(last_err_at.as_deref(), err_backoff, now) {
+            if wait_for_open || recent(last_err_at.as_deref(), err_backoff, now) {
                 return Ok(());
             }
             let _ = executor::run_closing_bet(state, bot, date, now, start, end, false).await?;
@@ -382,17 +387,17 @@ async fn step(
         }
 
         if executor::is_intraday(bot) {
-            if now < start + open_delay || recent(last_err_at.as_deref(), err_backoff, now) {
+            if wait_for_open || recent(last_err_at.as_deref(), err_backoff, now) {
                 return Ok(());
             }
-            let _ = executor::run_intraday(state, bot, date, now, end).await?;
+            let _ = executor::run_intraday(state, bot, date, now, start, end).await?;
             if let Some(m) = bot["state"][&sk].as_object_mut() {
                 m.remove("last_error");
             }
             return Ok(());
         }
 
-        if bot["state"][&sk]["last_run_date"].as_str() == Some(date) || now < start + open_delay {
+        if bot["state"][&sk]["last_run_date"].as_str() == Some(date) || wait_for_open {
             return Ok(());
         }
         if recent(last_err_at.as_deref(), err_backoff, now) {
@@ -466,4 +471,22 @@ pub fn maybe_start(state: AppState) -> bool {
         }
     });
     true
+}
+
+#[cfg(test)]
+mod intraday_tests {
+    use super::*;
+    #[test]
+    fn only_intraday_holders_skip_initial_wait() {
+        let mut bot = json!({"strategy":"red_to_green","mode":"paper","state":{"paper":{"position":{"qty":0}}}});
+        assert!(!manage_from_open(&bot, "paper"));
+        bot["state"]["paper"]["position"]["qty"] = json!(1);
+        assert!(manage_from_open(&bot, "paper"));
+        assert!(!manage_from_open(&bot, "live"));
+        bot["strategy"] = json!("gap_reversion");
+        assert!(!manage_from_open(&bot, "paper"));
+        let multi = json!({"strategy":"orb_breakout","kind":"multi_daytrade",
+            "state":{"live":{"positions":{"TEST":{"qty":2}}}}});
+        assert!(manage_from_open(&multi, "live"));
+    }
 }
