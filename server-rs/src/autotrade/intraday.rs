@@ -14,9 +14,10 @@ pub(super) fn strategy_step(bot: &Value) -> Option<i64> {
         return None;
     }
     let tf = bots::bot_timeframe(bot);
-    (tf != "1d")
-        .then(|| Interval::parse(tf).ok().map(|i| i.seconds()))
-        .flatten()
+    if tf == "1d" {
+        return None;
+    }
+    Interval::parse(tf).ok().map(|i| i.seconds())
 }
 
 /// Actual regular session from the broker calendar. All timestamps are UTC seconds.
@@ -57,16 +58,60 @@ impl Session {
                 .is_none_or(|t| self.contains(t) && self.now - t <= 900)
     }
 
-    /// Prevent pre-market or extended-hours rows from becoming today's opening range.
-    /// Retain historical bars for indicators with a previous-day lookback.
-    pub fn exclude_premarket(&self, market: Market, candles: &mut Vec<Candle>) {
-        let Some(start) = DateTime::from_timestamp(self.start, 0) else {
+    /// A print predating the completed signal cannot establish a subsequent breakout.
+    pub fn confirms_entry(&self, quote: &Quote, signal: i64, step: i64) -> bool {
+        self.accepts_signal(signal, step)
+            && self.valid_quote(quote)
+            && quote.reported_time.is_none_or(|t| t >= signal + step)
+    }
+
+    pub fn waiting_for_first_bar(&self, bot: &Value, code: &str) -> bool {
+        matches!(code, "stale_market_data" | "not_enough_data")
+            && self.contains(self.now)
+            && strategy_step(bot).is_some_and(|step| self.now < self.start + step)
+    }
+
+    /// Share the broker calendar used by the scheduler. The previous session's
+    /// auction print is retained but pre-market, after-hours and future rows are not signals.
+    pub async fn filter_candles(
+        &self,
+        state: &AppState,
+        uid: &str,
+        market: Market,
+        rows: &mut Vec<Candle>,
+        strategy: &str,
+    ) -> bool {
+        let previous = if market == Market::KR {
+            scheduler::sessions(state, uid, market.as_str())
+                .await
+                .ok()
+                .and_then(|all| scheduler::previous_regular(&all, self.start))
+        } else {
+            None
+        };
+        self.retain_regular(market, rows, previous);
+        // Red-to-green uses the preceding row as its price reference. Withhold entries
+        // if the calendar or closing print is missing, while allowing risk exits.
+        market != Market::KR
+            || strategy != "red_to_green"
+            || previous.is_some_and(|(open, close)| {
+                let last = rows.iter().rev().find(|r| r.time < self.start);
+                last.is_some_and(|bar| valid_previous_close(bar, open, close, 300))
+            })
+    }
+
+    fn retain_regular(&self, market: Market, rows: &mut Vec<Candle>, previous: Option<(i64, i64)>) {
+        let first_open = previous.map_or(self.start, |(t, _)| t);
+        let Some(start) = DateTime::from_timestamp(first_open, 0) else {
             return;
         };
-        let today = market.local_date(start);
-        candles.retain(|c| {
-            c.time >= self.start
-                || DateTime::from_timestamp(c.time, 0).is_some_and(|d| market.local_date(d) < today)
+        let earliest = market.local_date(start);
+        rows.retain(|r| {
+            self.contains(r.time)
+                || previous.is_some_and(|(s, e)| s <= r.time && r.time <= e)
+                || (r.time < first_open
+                    && DateTime::from_timestamp(r.time, 0)
+                        .is_some_and(|d| market.local_date(d) < earliest))
         });
     }
 
@@ -115,6 +160,14 @@ impl Session {
     }
 }
 
+/// Vendors label the closing auction either by its own timestamp or by the
+/// opening time of the last interval. Do not substitute an earlier intraday trade.
+pub(super) fn valid_previous_close(bar: &Candle, open: i64, close: i64, step: i64) -> bool {
+    bar.valid()
+        && bar.time >= open
+        && (bar.time == close || bar.time.checked_add(step) == Some(close))
+}
+
 pub(super) fn positive(price: f64) -> bool {
     price.is_finite() && price > 0.
 }
@@ -156,6 +209,15 @@ impl Trigger {
         } else {
             Self::AtOrBelow(level)
         })
+    }
+    /// When the open has crossed the threshold already, a fill exactly at the
+    /// threshold would be fictitious. Use the first available price in that bar.
+    pub fn fill(self, bar: &Candle) -> Option<f64> {
+        match self {
+            Self::Market => Some(bar.open),
+            Self::AtOrAbove(level) => self.reached(bar.high).then_some(bar.open.max(level)),
+            Self::AtOrBelow(level) => self.reached(bar.low).then_some(bar.open.min(level)),
+        }
     }
     pub fn reached(&self, price: f64) -> bool {
         positive(price)
@@ -205,10 +267,44 @@ mod tests {
         s.now = s.end - 600;
         assert!(!s.can_enter(s.now - 300, &bar(s.now), 300));
         let mut bars = vec![bar(OPEN - 86400), bar(OPEN), bar(start), bar(start + 300)];
-        s.exclude_premarket(Market::KR, &mut bars);
+        s.retain_regular(Market::KR, &mut bars, None);
         assert_eq!(
             bars.iter().map(|c| c.time).collect::<Vec<_>>(),
             [OPEN - 86400, start, start + 300]
+        );
+    }
+
+    #[test]
+    fn previous_auction_close_survives_after_hours_and_special_sessions() {
+        let previous_start = OPEN - 86400 + 3600; // delayed regular opening
+        let previous_end = previous_start + 23400;
+        let s = Session {
+            start: OPEN,
+            end: OPEN + 23400,
+            now: OPEN + 310,
+        };
+        let mut rows = vec![
+            bar(previous_start - 600),
+            bar(previous_start),
+            bar(previous_end - 900),
+            bar(previous_end),
+            bar(previous_end + 600),
+            bar(previous_end + 7200),
+            bar(OPEN - 1800),
+            bar(OPEN),
+            bar(OPEN + 300),
+            bar(OPEN + 900),
+        ];
+        s.retain_regular(Market::KR, &mut rows, Some((previous_start, previous_end)));
+        assert_eq!(
+            rows.iter().map(|r| r.time).collect::<Vec<_>>(),
+            [
+                previous_start,
+                previous_end - 900,
+                previous_end,
+                OPEN,
+                OPEN + 300,
+            ]
         );
     }
 

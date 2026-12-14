@@ -1,0 +1,57 @@
+.et-panel {
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid #2b3847;
+  border-radius: 9px;
+  color: #b4c1d0;
+  background: #10161e;
+  font-size: 13px;
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+}
+.et-row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 9px; }
+.et-panel .et-row h4 { margin: 0; font-size: 15px; color: #e6edf3; }
+.et-panel .et-row button { margin-left: auto; padding: 4px 9px; }
+.et-tag { background: #183148; color: #9dd2ff; font-size: 11px; padding: 1px 7px; border-radius: 5px; }
+.et-panel p { margin: 5px 0 0; }
+.et-panel b { color: #e6edf3; }
+.et-panel .et-rise { color: #ff8b89; }
+.et-panel .et-fall { color: #83b7ff; }
+.et-panel .et-caution { color: #f0c384; }
+.et-numbers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 9px; background: #161e29; border-radius: 6px; }
+.et-numbers > div { display: grid; align-content: start; padding: 10px 12px; }
+.et-numbers > div + div { border-left: 1px solid #293444; }
+.et-numbers strong { color: #e6edf3; font-size: clamp(16px, 3.8cqi, 21px); }
+.et-numbers small { color: #a5b4c6; font-size: 12px; }
+.et-bars { margin-top: 12px; display: flex; height: 5px; border-radius: 3px; overflow: hidden; }
+.et-bars i:nth-child(1) { background: #f1817d; }
+.et-bars i:nth-child(2) { background: #536377; }
+.et-bars i:nth-child(3) { background: #73a9ee; }
+.et-counts { margin-top: 7px; font-size: 12px; }
+.et-day { border-top: 1px solid #293444; margin-top: 12px; padding-top: 10px; font-size: 12px; }
+.et-day select { font: inherit; padding: 4px 6px; max-width: 100%; }
+.et-panel summary { font-size: 12px; color: #9fc9f8; cursor: pointer; padding-top: 6px; }
+.et-panel ul { padding-left: 18px; margin: 5px 0 0; }
+.et-panel li + li { margin-top: 4px; }
+.et-help { font-size: 12px; }
+@container (max-width: 480px) {
+  .et-numbers { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .et-numbers > div { padding: 8px; }
+  .et-numbers > div:last-child {
+    grid-column: 1 / -1;
+    border: 0;
+    border-top: 1px solid #293444;
+    grid-template-columns: auto auto;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .et-numbers > div:last-child > :nth-child(even) { text-align: right; }
+}
+@container (max-width: 265px) {
+  .et-numbers { grid-template-columns: minmax(0, 1fr); }
+  .et-numbers > div + div { border-left: none; border-top: 1px solid #293444; }
+}

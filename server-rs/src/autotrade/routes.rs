@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 use crate::auth::extractors::AuthUser;
 use crate::auth::otp;
 use crate::autotrade::{
-    analytics, bots, executor, exposure, extractors, multi_daytrade, protections, scalp, scheduler,
-    semi, telegram, webhook,
+    analytics, bots, entry_timing, executor, exposure, extractors, multi_daytrade, protections,
+    scalp, scheduler, semi, telegram, webhook,
 };
 use crate::errors::{ApiError, ApiResult};
 use crate::market::models::Market;
@@ -41,6 +41,7 @@ pub fn router() -> Router<AppState> {
         .route("/bots", get(list_bots).post(create_bot))
         .route("/bots/{bot_id}", get(get_bot).put(update_bot).delete(delete_bot))
         .route("/bots/{bot_id}/tearsheet", get(get_bot_tearsheet))
+        .route("/bots/{bot_id}/entry-comparison", get(get_entry_comparison))
         .route("/bots/{bot_id}/enable", post(enable_bot))
         .route("/bots/{bot_id}/disable", post(disable_bot))
         .route("/bots/{bot_id}/mode", post(set_mode))
@@ -275,6 +276,19 @@ async fn get_bot(
     let mut pb = bots::public(&bot);
     analytics::enrich_public_bot_names(&mut pb, &bot, &resolved);
     Ok(Json(json!({ "bot": pb, "events": evs })))
+}
+
+async fn get_entry_comparison(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(bot_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let bot = bots::get(&state, user["id"].as_str().unwrap_or(""), &bot_id)?;
+    Ok(Json(entry_timing::report(
+        &state,
+        &bot,
+        Utc::now().timestamp(),
+    )?))
 }
 
 #[derive(Deserialize)]
@@ -535,6 +549,7 @@ async fn approve_bot_order(
     need_toss(&state, uid)?;
     let u = fresh_user(&state, &user);
     let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    semi::check_approval_id(&bot, &body)?;
     let otp_code = body
         .get("otp_code")
         .and_then(|v| v.as_str())
@@ -554,9 +569,12 @@ async fn skip_bot_order(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path(bot_id): Path<String>,
+    body: Option<Json<Value>>,
 ) -> ApiResult<Json<Value>> {
     let uid = user["id"].as_str().unwrap_or("");
     let mut bot = bots::get(&state, uid, &bot_id)?;
+    let body = body.map(|Json(v)| v).unwrap_or_default();
+    semi::check_approval_id(&bot, &body)?;
     semi::skip_proposal(&state, &mut bot).await?;
     let fresh_bot = bots::get(&state, uid, &bot_id)?;
     Ok(Json(json!({ "bot": bots::public(&fresh_bot) })))
@@ -704,6 +722,7 @@ async fn reset_bot(
     } else {
         bots::empty_state(cap)
     };
+    entry_timing::clear(&state, &bot_id);
     bots::log(&state, &bot, "config", "모의 기록 초기화", "info", None).await;
     let saved = bots::save(&state, &mut bot);
     Ok(Json(json!({ "bot": bots::public(&saved) })))

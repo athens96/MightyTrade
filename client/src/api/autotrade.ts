@@ -131,6 +131,8 @@ export interface PendingApprovalOrder {
   kind: string
   qty: number
   signal_price: number
+  price_trigger?: { direction: 'market' } | { direction: 'at_or_above' | 'at_or_below'; level: number } | null
+  signal_expires_at?: string | null
   level: number | null
   reason: string
   text: string
@@ -141,6 +143,7 @@ export interface PendingApproval {
   date: string
   created_at: string
   expires_at: string
+  intraday_step?: number | null
   reason: string
   orders: PendingApprovalOrder[]
 }
@@ -544,6 +547,54 @@ export interface AutotradeOverview {
   exposure_guard?: ExposureGuardOverview
 }
 
+export interface EntryTimingLeg {
+  mean_pct: number | null
+  worst_pct: number | null
+  trades: number
+  wins: number
+  before_30: number
+  forced: number
+}
+
+export interface EntryTimingStats {
+  included_days: number
+  symbol_days: number
+  no_trade_days: number
+  better_days: number
+  worse_days: number
+  equal_days: number
+  baseline: EntryTimingLeg
+  delayed: EntryTimingLeg
+  delta_pp: number | null
+}
+
+export type TimingGap = 'not_closed' | 'calendar' | 'strategy' | 'costs' | 'history' | 'missing' | 'invalid' | 'unavailable'
+
+export interface EntryTimingDay {
+  date: string
+  open: number
+  close: number
+  observed_at: number
+  status: 'collecting' | 'processing' | 'complete' | 'incomplete' | 'late' | 'no_candidates'
+  expected: number
+  matched: number
+  symbols: string[]
+  missing: { symbol: string; reason: TimingGap | null }[]
+  costs: { commission_pct: number; slippage_pct: number; tax_pct: number }
+  result: EntryTimingStats | null
+}
+
+export interface EntryTimingReport {
+  days: EntryTimingDay[]
+  summary: EntryTimingStats
+  wait_minutes: number
+  first_decision_minutes: number
+  other_settings_days: number
+  retention: number
+  flatten_minutes: number
+  feed_configured: boolean
+}
+
 export const autotradeApi = {
   status: () => api<{ halted: boolean; scheduler: { running: boolean; last_tick: string | null; error: string | null } }>('/autotrade/status'),
   overview: () => api<AutotradeOverview>('/autotrade/overview'),
@@ -563,6 +614,8 @@ export const autotradeApi = {
   resume: (otp_code: string) => api<{ halted: boolean }>('/autotrade/resume', { method: 'POST', json: { otp_code } }),
   bots: () => api<{ items: Bot[] }>('/autotrade/bots'),
   bot: (id: string) => api<{ bot: Bot; events: BotEvent[] }>(`/autotrade/bots/${id}`),
+  entryComparison: (id: string, signal?: AbortSignal) =>
+    api<EntryTimingReport>(`/autotrade/bots/${id}/entry-comparison`, { signal }),
   tearsheet: (id: string, funding: 'real' | 'virtual' | 'active' = 'active') =>
     api<{ bot_id: string; funding: 'real' | 'virtual'; points: number; tearsheet: TearSheet }>(
       `/autotrade/bots/${id}/tearsheet?funding=${funding}`,
@@ -574,9 +627,9 @@ export const autotradeApi = {
   disable: (id: string) => api<{ bot: Bot }>(`/autotrade/bots/${id}/disable`, { method: 'POST' }),
   mode: (id: string, mode: BotMode, otp_code?: string) =>
     api<{ bot: Bot }>(`/autotrade/bots/${id}/mode`, { method: 'POST', json: { mode, otp_code } }),
-  approve: (id: string, otp_code?: string) =>
-    api<{ result: { sent: number }; bot: Bot }>(`/autotrade/bots/${id}/approve`, { method: 'POST', json: otp_code ? { otp_code } : {} }),
-  skip: (id: string) => api<{ bot: Bot }>(`/autotrade/bots/${id}/skip`, { method: 'POST' }),
+  approve: (id: string, approval_id: string, otp_code?: string) =>
+    api<{ result: { sent: number }; bot: Bot }>(`/autotrade/bots/${id}/approve`, { method: 'POST', json: { approval_id, otp_code } }),
+  skip: (id: string, approval_id: string) => api<{ bot: Bot }>(`/autotrade/bots/${id}/skip`, { method: 'POST', json: { approval_id } }),
   webhookSecret: (id: string, rotate = false) =>
     api<{ secret: string; bot: Bot }>(`/autotrade/bots/${id}/webhook-secret`, { method: 'POST', json: { rotate } }),
   sendTestWebhook: (id: string, secret: string, action: 'buy' | 'sell' | 'exit') =>

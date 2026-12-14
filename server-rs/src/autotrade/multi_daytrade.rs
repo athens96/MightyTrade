@@ -539,7 +539,19 @@ async fn evaluate_symbol_strategy(
                 }
             };
         if let Some(session) = tick.session {
-            session.exclude_premarket(market, &mut candles);
+            let ready = session
+                .filter_candles(state, uid, market, &mut candles, strat.id())
+                .await;
+            if !ready && held_pos.is_none() {
+                return MultiCandidateEval::base(
+                    cand,
+                    live_px,
+                    live_chg,
+                    "watch",
+                    "전 거래일 정규장 종가가 없어 매수를 보류했습니다",
+                    false,
+                );
+            }
         }
         if candles.len() < strat.warmup() + 2 {
             return MultiCandidateEval::base(
@@ -572,7 +584,25 @@ async fn evaluate_symbol_strategy(
             slot_cash,
             session: tick.session,
         };
-        return evaluate_intraday(input, &candles, strat.as_mut());
+        let mut ev = evaluate_intraday(input, &candles, strat.as_mut());
+        if ev.signal == "buy" {
+            let fresh = tick
+                .session
+                .zip(tick.quote.as_ref())
+                .zip(ev.bar_time)
+                .is_some_and(|((session, quote), bar)| {
+                    let active = Session {
+                        now: Utc::now().timestamp(),
+                        ..session
+                    };
+                    active.confirms_entry(quote, bar, interval.seconds())
+                });
+            if !fresh {
+                ev.signal = "watch".into();
+                ev.signal_reason = "매수 신호가 나온 뒤의 현재가를 기다립니다".into();
+            }
+        }
+        return ev;
     }
 
     // Daily-bar daytrade strategies: closing_bet, vol_breakout, gap_reversion
@@ -1150,7 +1180,9 @@ pub async fn preview_mut(
     let sk = bots::state_key(&mode).to_string();
     let cfg = cfg_of(bot);
     let session = if get_spec(&cfg.strategy_id).is_some_and(|s| s.timeframe != "1d") {
-        if bots::is_real_mode(&mode) && market::provider_name(state, market) == "mock" {
+        if bots::is_real_mode(&mode)
+            && !market::is_live_provider(&market::provider_name(state, market))
+        {
             return Err(ApiError::conflict(
                 "mock_market_data",
                 "분봉 매매에는 실제 시세 연결이 필요합니다",
@@ -1649,8 +1681,14 @@ pub async fn run_step(
         }
     }
 
-    if is_intraday && bots::is_real_mode(&mode) && market::provider_name(state, market) == "mock" {
-        return Err(ApiError::conflict("mock_market_data", "분봉 매매에는 실제 시세 연결이 필요합니다"));
+    if is_intraday
+        && bots::is_real_mode(&mode)
+        && !market::is_live_provider(&market::provider_name(state, market))
+    {
+        return Err(ApiError::conflict(
+            "mock_market_data",
+            "분봉 매매에는 실제 시세 연결이 필요합니다",
+        ));
     }
 
     // 2. Exit monitoring on ALL open positions (common risk stops + strategy exit + market timing)
@@ -1782,6 +1820,17 @@ pub async fn run_step(
         .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
 
+    // Capture before ranking by signal or P&L. No additional scans in the trading path.
+    if mode == "paper" {
+        if let Some(s) = session {
+            let observed = Session {
+                now: Utc::now().timestamp(),
+                ..s
+            };
+            let symbols: Vec<_> = extracted.iter().map(|c| c.symbol.as_str()).collect();
+            super::entry_timing::capture(state, bot, today, observed, c, &symbols);
+        }
+    }
     let mut scan_evals: Vec<MultiCandidateEval> = Vec::new();
     for cand in &extracted {
         if held_set.contains(&cand.symbol) {
@@ -1936,7 +1985,7 @@ pub async fn run_step(
                         };
                         if !ev
                             .bar_time
-                            .is_some_and(|t| active.accepts_signal(t, interval.seconds()))
+                            .is_some_and(|t| active.confirms_entry(&quote, t, interval.seconds()))
                             || !ev
                                 .price_trigger
                                 .is_some_and(|trigger| trigger.reached(quote.price))

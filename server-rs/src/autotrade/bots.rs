@@ -1101,6 +1101,7 @@ pub fn save(state: &AppState, bot: &mut Value) -> Value {
 
 pub fn delete(state: &AppState, bot_id: &str) {
     state.store.delete(BOTS, bot_id);
+    super::entry_timing::clear(state, bot_id);
     for e in find_where(state.store.as_ref(), EVENTS, |r| {
         r.get("bot_id").and_then(|v| v.as_str()) == Some(bot_id)
     }) {

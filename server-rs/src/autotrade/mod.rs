@@ -1,6 +1,7 @@
 pub mod analytics;
 pub mod bots;
 pub mod dca;
+pub mod entry_timing;
 pub mod executor;
 pub mod exposure;
 pub mod extractors;

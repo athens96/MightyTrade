@@ -25,7 +25,7 @@ pub fn provider_name(state: &AppState, market: Market) -> String {
         .unwrap_or_else(|| "mock".to_string())
 }
 
-fn is_live_provider(name: &str) -> bool {
+pub(crate) fn is_live_provider(name: &str) -> bool {
     matches!(name, "toss" | "kiwoom" | "broker")
 }
 

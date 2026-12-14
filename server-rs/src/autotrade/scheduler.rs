@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::time::{interval, Duration as TokioDuration};
 
-use crate::autotrade::{bots, executor, multi_daytrade, notifier, scalp, semi};
+use crate::autotrade::{bots, entry_timing, executor, multi_daytrade, notifier, scalp, semi};
 use crate::errors::ApiResult;
 use crate::market::{self, extras, models::Market};
 use crate::state::AppState;
@@ -98,6 +98,17 @@ pub async fn sessions(
     Ok(out)
 }
 
+pub(super) fn previous_regular(
+    sessions: &[(String, DateTime<Utc>, DateTime<Utc>)],
+    open: i64,
+) -> Option<(i64, i64)> {
+    sessions
+        .iter()
+        .filter(|(_, start, end)| start < end && end.timestamp() < open)
+        .max_by_key(|(_, _, end)| *end)
+        .map(|(_, start, end)| (start.timestamp(), end.timestamp()))
+}
+
 pub async fn active_session(
     state: &AppState,
     user_id: &str,
@@ -138,6 +149,7 @@ fn recent(iso: Option<&str>, within: Duration, now: DateTime<Utc>) -> bool {
 pub async fn tick(state: &AppState, now_opt: Option<DateTime<Utc>>) {
     let now = now_opt.unwrap_or_else(Utc::now);
     let enabled = bots::all_enabled(state);
+    let mut closing_reads = Vec::new();
     let mut by_user: HashMap<String, Vec<Value>> = HashMap::new();
     for b in enabled {
         let uid = b["user_id"].as_str().unwrap_or("").to_string();
@@ -183,14 +195,28 @@ pub async fn tick(state: &AppState, now_opt: Option<DateTime<Utc>>) {
                 {
                     step(state, &mut bot, &date, start, end, now).await;
                 }
-            } else if let Some((closed_date, _, _)) = all_sess.iter().find(|(_, _, e)| {
+            } else if let Some((closed_date, open, close)) = all_sess.iter().find(|(_, _, e)| {
                 now >= *e + Duration::minutes(BRIEFING_DELAY_MINS)
                     && now < *e + Duration::minutes(BRIEFING_WINDOW_MINS)
             }) {
                 let _ = notifier::maybe_send_daily_briefing(state, &uid, &market, closed_date).await;
+                if market == "KR" {
+                    let (previous_open, previous_close) =
+                        previous_regular(&all_sess, open.timestamp()).unwrap_or_default();
+                    let day = entry_timing::TradingDay {
+                        previous_open,
+                        previous_close,
+                        open: open.timestamp(),
+                        close: close.timestamp(),
+                    };
+                    closing_reads.extend(user_bots.iter().filter_map(|bot| {
+                        entry_timing::next_read(state, bot, day, now.timestamp())
+                    }));
+                }
             }
         }
     }
+    entry_timing::finish_tick(state, closing_reads).await;
 }
 
 /// Refreshes latest prices and today's equity snapshot for live/semi bots holding open positions
@@ -285,10 +311,9 @@ async fn step(
         if (mode == "live" || mode == "semi")
             && bots::has_open_position(bot, Some("live"))
             && !recent(last_px_sync.as_deref(), Duration::minutes(RECONCILE_EVERY_MINS), now)
+            && refresh_live_held_prices(state, bot, date).await
         {
-            if refresh_live_held_prices(state, bot, date).await {
-                bots::save(state, bot);
-            }
+            bots::save(state, bot);
         }
         if bots::bot_kind(bot) == "webhook" {
             return Ok(());
@@ -426,6 +451,13 @@ async fn step(
     .await;
 
     if let Err(e) = res {
+        // Semi-automatic previews wait for the first published bar without placing an order.
+        if mode == "semi"
+            && super::intraday::Session::from_times(start, end, now)
+                .waiting_for_first_bar(bot, &e.code)
+        {
+            return;
+        }
         bot["state"][&sk]["last_error"] = json!({
             "at": users::now_iso(),
             "message": e.message,

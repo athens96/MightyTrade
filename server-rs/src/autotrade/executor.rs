@@ -143,11 +143,19 @@ pub async fn load(
     Ok((candles, Bars::from_candles(&past), today_bar, strat))
 }
 
+struct LoadedIntraday {
+    bars: Bars,
+    last_done: Candle,
+    latest_bar: Candle,
+    strat: Box<dyn Strategy>,
+    entry_session: Option<Session>,
+}
+
 async fn load_intraday(
     state: &AppState,
     bot: &Value,
     session: Option<Session>,
-) -> ApiResult<(Vec<Candle>, Bars, Candle, Box<dyn Strategy>)> {
+) -> ApiResult<LoadedIntraday> {
     let sid = bot["strategy"].as_str().unwrap_or("");
     let spec = get_spec(sid).ok_or_else(|| ApiError::code_only(400, "unknown_strategy"))?;
     let empty_obj = json!({});
@@ -165,8 +173,14 @@ async fn load_intraday(
             "분봉 매매에는 실제 시세 연결이 필요합니다",
         ));
     }
+    let mut entry_session = session;
     if let Some(session) = session {
-        session.exclude_premarket(market, &mut candles);
+        if !session
+            .filter_candles(state, uid, market, &mut candles, sid)
+            .await
+        {
+            entry_session = None;
+        }
     }
     if candles.len() < strat.warmup() + 2 {
         return Err(ApiError::bad_request(
@@ -178,8 +192,13 @@ async fn load_intraday(
         .map_err(|msg| ApiError::conflict("stale_market_data", msg))?;
     // Drop the last unfinished candle so live trading sees the exact same finalized bars as backtest
     let bars = Bars::from_candles(&candles[..candles.len() - 1]);
-    let latest = candles[candles.len() - 1].clone();
-    Ok((candles, bars, latest, strat))
+    Ok(LoadedIntraday {
+        bars,
+        last_done: candles[candles.len() - 2].clone(),
+        latest_bar: candles[candles.len() - 1].clone(),
+        strat,
+        entry_session,
+    })
 }
 
 async fn apply_market_timing(
@@ -420,15 +439,21 @@ pub async fn preview(state: &AppState, bot: &Value, today: &str) -> ApiResult<Va
     }
     let d = if is_intraday(bot) {
         let session = Session::for_preview(state, bot, today).await;
-        let (_, bars, latest, mut strat) = load_intraday(state, bot, session).await?;
+        let LoadedIntraday {
+            bars,
+            latest_bar,
+            mut strat,
+            entry_session,
+            ..
+        } = load_intraday(state, bot, session).await?;
         decide_with_loaded(
             state,
             bot,
             today,
             &bars,
-            Some(latest),
+            Some(latest_bar),
             strat.as_mut(),
-            session,
+            entry_session,
         )
         .await
     } else {
@@ -474,7 +499,11 @@ fn bot_risk(bot: &Value) -> RiskRules {
     RiskRules::from_value(bot.get("risk")).unwrap_or_default()
 }
 
-fn risk_levels(risk: &RiskRules, entry_price: f64, peak_price: f64) -> (Option<f64>, String, Option<f64>) {
+pub(super) fn risk_levels(
+    risk: &RiskRules,
+    entry_price: f64,
+    peak_price: f64,
+) -> (Option<f64>, String, Option<f64>) {
     let mut eff_stop: Option<f64> = None;
     let mut stop_reason = String::new();
     if risk.stop_loss_pct > 0.0 {
@@ -660,10 +689,11 @@ async fn settle_paper(state: &AppState, bot: &mut Value, candles: &[Candle], tod
         let mut days: Vec<String> = by_day.keys().cloned().collect();
         days.sort();
         for d_str in days {
-            if d_str >= start_after && d_str.as_str() < today {
-                if settle_paper_risk_on_bar(state, bot, by_day[&d_str], &d_str, c, true).await {
-                    break;
-                }
+            if d_str >= start_after
+                && d_str.as_str() < today
+                && settle_paper_risk_on_bar(state, bot, by_day[&d_str], &d_str, c, true).await
+            {
+                break;
             }
         }
     }
@@ -2240,11 +2270,72 @@ pub async fn run_intraday(
     }
 
     let session = Session::from_times(session_start, session_end, now);
-    let (candles, bars, latest_bar, mut strat) = load_intraday(state, bot, Some(session)).await?;
+    if mode == "paper" {
+        let observed = Session {
+            now: Utc::now().timestamp(),
+            ..session
+        };
+        super::entry_timing::capture(state, bot, today, observed, c, &[&sym]);
+    }
+    let LoadedIntraday {
+        bars,
+        last_done,
+        latest_bar,
+        mut strat,
+        entry_session,
+    } = match load_intraday(state, bot, Some(session)).await {
+        Ok(data) => data,
+        Err(err) if session.waiting_for_first_bar(bot, &err.code) => {
+            // Quotes can start arriving before the first chart bucket. Do not advance
+            // last_bar_time or schedule a ten-minute failure backoff in that interval.
+            if mode == "paper" {
+                if let Some(pending) = bot["state"]["paper"]["pending"].as_array_mut() {
+                    pending.retain(|p| p["active_date"].as_str() == Some(today));
+                }
+            }
+            if bots::has_open_position(bot, Some(&sk)) && bot_risk(bot).enabled() {
+                let quote = market::get_quote(state, &uid, market, &sym).await.ok();
+                let active = Session {
+                    now: Utc::now().timestamp(),
+                    ..session
+                };
+                if let Some(q) = quote.filter(|q| active.valid_quote(q)) {
+                    if mode == "paper" {
+                        let point = Candle {
+                            time: active.now,
+                            open: q.price,
+                            high: q.price,
+                            low: q.price,
+                            close: q.price,
+                            volume: 0.,
+                        };
+                        if settle_paper_risk_on_bar(state, bot, &point, today, c, false).await {
+                            bot["state"]["paper"]["pending"] = json!([]);
+                            protections::evaluate_after_step(state, bot, today).await;
+                            bots::save(state, bot);
+                            return Ok(json!({"protected":today}));
+                        }
+                    } else if mode == "live" {
+                        if bot["state"]["live"]["pending"]
+                            .as_array()
+                            .is_some_and(|p| !p.is_empty())
+                        {
+                            reconcile_live(state, bot, today).await?;
+                        } else {
+                            sync_live_protection(state, bot, today, Some(q.price)).await?;
+                        }
+                    }
+                }
+            }
+            bots::save(state, bot);
+            return Ok(json!({"skipped":"waiting_for_opening_bar"}));
+        }
+        Err(err) => return Err(err),
+    };
     let bar_time = *bars.time.last().unwrap_or(&0);
     // Before the first bar closes, never settle a new day's orders on yesterday's high or low.
     // Use the current bar for a carried position's common price protection, even on repeated ticks.
-    let current_day_bar = session.contains(bar_time) && candles[candles.len() - 2].valid();
+    let current_day_bar = session.contains(bar_time) && last_done.valid();
     if mode == "paper"
         && !current_day_bar
         && session.contains(latest_bar.time)
@@ -2266,9 +2357,8 @@ pub async fn run_intraday(
     }
 
     if mode == "paper" {
-        let last_done = &candles[candles.len() - 2];
         if current_day_bar {
-            settle_paper_risk_on_bar(state, bot, last_done, today, c, true).await;
+            settle_paper_risk_on_bar(state, bot, &last_done, today, c, true).await;
         }
         let pend = bot["state"]["paper"]["pending"].as_array().cloned().unwrap_or_default();
         for p in pend {
@@ -2282,38 +2372,82 @@ pub async fn run_intraday(
                 .as_f64()
                 .unwrap_or(0.0)
                 > 0.0;
-            let pk = p.get("kind").and_then(|v| v.as_str()).unwrap_or("stop");
             let side = p["side"].as_str().unwrap_or("");
-            let p_qty = p.get("qty").and_then(|v| v.as_f64());
-            let reason = p.get("reason").and_then(|v| v.as_str()).unwrap_or("");
-            if pk == "limit" {
-                if side == "buy" && !holding && last_done.low <= lvl {
-                    let fill = last_done.open.min(lvl);
-                    let qty = paper_qty(&bot["state"]["paper"], p_qty, fill, c, 1.0);
-                    if qty > 0 {
-                        paper_buy(&mut bot["state"]["paper"], qty, fill, c, today, reason, None, None);
-                        bot["state"]["paper"]["entry_bar_time"] = json!(bar_time);
-                        bots::log(state, bot, "fill", &format!("[모의/분봉] 지정가 매수 {qty}주 @ {fill:.2}"), "info", None).await;
-                    }
-                } else if side == "sell" && holding && last_done.high >= lvl {
-                    let fill = last_done.open.max(lvl);
-                    paper_sell(&mut bot["state"]["paper"], fill, c, today, reason);
-                    if let Some(obj) = bot["state"]["paper"].as_object_mut() { obj.remove("entry_bar_time"); }
-                    bots::log(state, bot, "fill", &format!("[모의/분봉] 지정가 매도 @ {fill:.2}"), "info", None).await;
+            let kind = p["kind"].as_str().unwrap_or("");
+            let trigger = match (side, kind) {
+                ("buy", "stop") | ("sell", "limit") => Trigger::AtOrAbove(lvl),
+                ("buy", "limit") | ("sell", "stop") => Trigger::AtOrBelow(lvl),
+                _ => continue,
+            };
+            let Some(fill) = trigger.fill(&last_done) else {
+                continue;
+            };
+            let reason = p["reason"].as_str().unwrap_or("");
+            if side == "buy" && !holding {
+                // Missed polls must not extend a one-bar entry into an unrelated later bar.
+                let expected = p["active_bar_time"].as_i64().or_else(|| {
+                    let signal = bot["state"]["paper"]["last_bar_time"].as_i64()?;
+                    signal.checked_add(intraday::strategy_step(bot)?)
+                });
+                if expected != Some(bar_time) || entry_session.is_none() {
+                    continue;
                 }
-            } else if side == "buy" && !holding && last_done.high >= lvl {
-                let fill = last_done.open.max(lvl);
-                let qty = paper_qty(&bot["state"]["paper"], p_qty, fill, c, 1.0);
+                let ledger = &bot["state"]["paper"];
+                if protections::check_symbol_buy_allowed(
+                    state,
+                    bot,
+                    ledger,
+                    today,
+                    ledger["cash"].as_f64(),
+                    market,
+                    &sym,
+                )
+                .await
+                .is_some()
+                {
+                    continue;
+                }
+                let raw_qty = paper_qty(ledger, p["qty"].as_f64(), fill, c, 1.);
+                let unit_cost =
+                    fill * (1. + c.slippage_pct / 100.) * (1. + c.commission_pct / 100.);
+                let qty = exposure::cap_buy_qty_and_log(state, bot, &sym, raw_qty, unit_cost).await;
                 if qty > 0 {
                     paper_buy(&mut bot["state"]["paper"], qty, fill, c, today, reason, None, None);
                     bot["state"]["paper"]["entry_bar_time"] = json!(bar_time);
-                    bots::log(state, bot, "fill", &format!("[모의/분봉] 돌파 매수 {qty}주 @ {fill:.2}"), "info", None).await;
+                    let label = if kind == "limit" {
+                        "지정가"
+                    } else {
+                        "돌파"
+                    };
+                    bots::log(
+                        state,
+                        bot,
+                        "fill",
+                        &format!("[모의/분봉] {label} 매수 {qty}주 @ {fill:.2}"),
+                        "info",
+                        None,
+                    )
+                    .await;
                 }
-            } else if side == "sell" && holding && last_done.low <= lvl {
-                let fill = last_done.open.min(lvl);
+            } else if side == "sell" && holding {
                 paper_sell(&mut bot["state"]["paper"], fill, c, today, reason);
-                if let Some(obj) = bot["state"]["paper"].as_object_mut() { obj.remove("entry_bar_time"); }
-                bots::log(state, bot, "fill", &format!("[모의/분봉] 스톱 매도 @ {fill:.2}"), "info", None).await;
+                if let Some(obj) = bot["state"]["paper"].as_object_mut() {
+                    obj.remove("entry_bar_time");
+                }
+                let label = if kind == "limit" {
+                    "지정가"
+                } else {
+                    "스톱"
+                };
+                bots::log(
+                    state,
+                    bot,
+                    "fill",
+                    &format!("[모의/분봉] {label} 매도 @ {fill:.2}"),
+                    "info",
+                    None,
+                )
+                .await;
             }
         }
         bot["state"]["paper"]["pending"] = json!([]);
@@ -2324,7 +2458,7 @@ pub async fn run_intraday(
             &bars,
             Some(latest_bar.clone()),
             strat.as_mut(),
-            Some(session),
+            entry_session,
         )
         .await;
         let px = latest_bar.open;
@@ -2364,15 +2498,23 @@ pub async fn run_intraday(
                     bots::log(state, bot, "fill", &format!("[모의/분봉] 매도 @ {px:.2} — {}", o.reason), "info", None).await;
                 }
             } else {
-                let lvl = if o.kind == "limit" { o.limit.unwrap_or(px) } else { order_level(o, px) };
-                bot["state"]["paper"]["pending"].as_array_mut().unwrap().push(json!({
-                    "active_date": today,
-                    "kind": o.kind,
-                    "side": o.side,
-                    "level": lvl,
-                    "qty": o.qty,
-                    "reason": o.reason,
-                }));
+                let lvl = if o.kind == "limit" {
+                    o.limit.unwrap_or(px)
+                } else {
+                    order_level(o, px)
+                };
+                bot["state"]["paper"]["pending"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({
+                        "active_date": today,
+                        "active_bar_time": latest_bar.time,
+                        "kind": o.kind,
+                        "side": o.side,
+                        "level": lvl,
+                        "qty": o.qty,
+                        "reason": o.reason,
+                    }));
             }
         }
         bot["state"]["paper"]["last_bar_time"] = json!(bar_time);
@@ -2395,7 +2537,7 @@ pub async fn run_intraday(
         &bars,
         Some(latest_bar.clone()),
         strat.as_mut(),
-        Some(session),
+        entry_session,
     )
     .await;
     // Never infer that a stop was crossed from a candle close or from a missing broker price.
@@ -2410,7 +2552,12 @@ pub async fn run_intraday(
             now: Utc::now().timestamp(),
             ..session
         };
-        if !active.valid_quote(&quote) {
+        let buys = d.orders.iter().any(|o| o.side == "buy");
+        if !active.valid_quote(&quote)
+            || (buys
+                && !intraday::strategy_step(bot)
+                    .is_some_and(|step| active.confirms_entry(&quote, bar_time, step)))
+        {
             return Ok(json!({ "skipped": "waiting_for_quote" }));
         }
         quote.price

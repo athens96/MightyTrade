@@ -7,7 +7,9 @@ import { quantApi, type PortfolioModelMeta, type StrategyMeta, type TearSheet } 
 import { priceFormatter } from '../components/chart/format'
 import CommitteePanel from '../components/ai/CommitteePanel'
 import BotForm from '../components/autotrade/BotForm'
+import { ApprovalDetails, approvalTime, approvalWarning } from '../components/autotrade/ApprovalDetails'
 import OverviewPanel from '../components/autotrade/OverviewPanel'
+import EntryTiming, { supportsEntryTiming } from '../components/autotrade/EntryTiming'
 import { FeatureGuideBox, StrategyGuideBox } from '../components/GuideBox'
 import TearSheetPanel from '../components/quant/TearSheetPanel'
 import UnlockBar from '../components/trading/UnlockBar'
@@ -284,6 +286,12 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
       alive = false
     }
   }, [bot.id, bot.mode, bot.updated_at, ledgerTab])
+
+  const proposal = bot.state.pending_approval
+  useEffect(() => {
+    setApproveOtp('')
+    setShowStockCheck(false)
+  }, [bot.id, proposal?.id])
 
   const act = async (label: string, fn: () => Promise<{ bot?: Bot } | void>) => {
     setBusy(label)
@@ -640,19 +648,20 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
           })()}
         </div>
       )}
-      {s.pending_approval && (
+      {proposal && (
         <div className="panel" style={{ borderColor: '#388bfd', marginBottom: 12 }}>
           <div className="account-head">
-            <h4>✋ 1클릭 승인 대기 주문 ({s.pending_approval.date})</h4>
-            <span className="muted small">만료: {new Date(s.pending_approval.expires_at).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', hour12: false })}</span>
+            <h4>✋ 1클릭 승인 대기 주문 ({proposal.date})</h4>
+            <span className="muted small">승인 만료 {approvalTime(proposal.expires_at)} (한국 시간)</span>
             <div className="spacer" />
             <UnlockBar />
           </div>
-          {s.pending_approval.reason && <p className="small muted">{s.pending_approval.reason}</p>}
+          {proposal.reason && <p className="small muted">{proposal.reason}</p>}
           <ul>
-            {s.pending_approval.orders.map((o, idx) => (
+            {proposal.orders.map((o, idx) => (
               <li key={idx} className={o.side === 'BUY' ? 'up' : 'down'}>
                 <b>{o.symbol}</b> {o.side === 'BUY' ? '매수' : '매도'} {o.qty.toLocaleString()}주 ({o.kind === 'limit' && o.level ? `지정가 ${money(bot, o.level)}` : o.kind === 'stop' && o.level ? `조건가 ${money(bot, o.level)}` : '시장가'}) — {o.text}
+                <ApprovalDetails order={o} market={bot.market} />
               </li>
             ))}
           </ul>
@@ -669,10 +678,12 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
             <button
               className="primary"
               disabled={!!busy}
-              title="준비된 주문 수량과 가격을 확인하고 토스증권으로 즉시 주문을 전송합니다"
+              title={proposal.intraday_step ? '유효 시간과 가격 조건을 다시 확인하고 통과한 주문을 전송합니다. 시장가 체결 가격은 달라질 수 있습니다.' : '준비된 주문 수량과 가격을 확인하고 토스증권으로 주문을 전송합니다'}
               onClick={() => act('approve', async () => {
-                const r = await autotradeApi.approve(bot.id, approveOtp || undefined)
+                const code = approveOtp || undefined
                 setApproveOtp('')
+                const r = await autotradeApi.approve(bot.id, proposal.id, code)
+                setError(approvalWarning(r.result.sent, proposal.orders.length))
                 return r
               })}
             >
@@ -680,12 +691,12 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
             </button>
             <button
               disabled={!!busy}
-              title="오늘 발생한 신호는 주문하지 않고 건너뜁니다"
-              onClick={() => act('skip', () => autotradeApi.skip(bot.id))}
+              title="화면에 표시된 주문 제안을 건너뜁니다"
+              onClick={() => act('skip', () => autotradeApi.skip(bot.id, proposal.id))}
             >
-              오늘 건너뛰기
+              이번 주문 건너뛰기
             </button>
-            {s.pending_approval.orders.length > 0 && (
+            {proposal.orders.length > 0 && (
               <button
                 type="button"
                 className={showStockCheck ? 'active' : ''}
@@ -696,16 +707,16 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
               </button>
             )}
           </div>
-          {showStockCheck && s.pending_approval.orders[0] && (
+          {showStockCheck && proposal.orders[0] && (
             <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
               <CommitteePanel
                 market={bot.market}
-                symbol={s.pending_approval.orders[0].symbol}
+                symbol={proposal.orders[0].symbol}
                 orderContext={{
-                  side: s.pending_approval.orders[0].side,
-                  qty: s.pending_approval.orders[0].qty,
-                  price: s.pending_approval.orders[0].level ?? s.pending_approval.orders[0].signal_price,
-                  reason: s.pending_approval.orders[0].text,
+                  side: proposal.orders[0].side,
+                  qty: proposal.orders[0].qty,
+                  price: proposal.orders[0].level ?? proposal.orders[0].signal_price,
+                  reason: proposal.orders[0].text,
                 }}
                 autoRun
               />
@@ -718,7 +729,7 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
           <b>🛑 서킷브레이커 자동 보호 작동 ({s.tripped.date}):</b> {s.tripped.reason}. 상태를 점검한 뒤 오른쪽 위 <b>켜기</b>를 누르면 잠금이 해제되고 새 기준점부터 감시를 재개합니다.
         </p>
       )}
-      {error && <p className="error">{error}</p>}
+      {error && <p className="error" role="alert">{error}</p>}
 
       <div className="stat-tiles">
         <div className="stat-tile">
@@ -806,7 +817,7 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
             <button
               disabled={!!busy}
               title="이 봇의 가상 보유 수량과 모의 수익 기록을 모두 지우고 처음 원금 상태로 초기화합니다"
-              onClick={() => confirm('모의 기록을 모두 지울까요?') && act('reset', () => autotradeApi.reset(bot.id))}
+              onClick={() => confirm(supportsEntryTiming(bot) ? '모의 기록과 매수 시각 비교 기록을 모두 지울까요?' : '모의 기록을 모두 지울까요?') && act('reset', () => autotradeApi.reset(bot.id))}
             >
               모의 초기화
             </button>
@@ -822,6 +833,10 @@ function BotDetail({ bot, strategies, portfolioModels, extractors, onChanged, on
           삭제
         </button>
       </div>
+
+      {supportsEntryTiming(bot) && (
+        <EntryTiming key={`${bot.id}-${bot.strategy}`} bot={bot} />
+      )}
 
       {evaluation && (
         <div className="panel">

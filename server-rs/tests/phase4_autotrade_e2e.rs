@@ -453,6 +453,19 @@ async fn autotrade_all_6_bot_categories_protections_semi_webhook_killswitch() {
         .unwrap();
         assert_eq!(stage["staged"], 1, "expected 1 staged order: {stage}");
     }
+    // A stale page must not act on a newly staged proposal, even after the same bot is refreshed.
+    for action in ["skip", "approve"] {
+        let (st, stale) = c
+            .req(
+                "POST",
+                &format!("/api/autotrade/bots/{dca_id}/{action}"),
+                Some(json!({ "approval_id": "an-older-proposal" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "stale {action}: {stale}");
+        let bot = bots::get(&state, &uid, &dca_id).unwrap();
+        assert!(semi::active_proposal(&bot["state"]["live"], None).is_some());
+    }
     let (st, app_r) = c
         .req(
             "POST",
@@ -641,6 +654,33 @@ async fn autotrade_all_6_bot_categories_protections_semi_webhook_killswitch() {
         "symbol_names should be populated on create"
     );
     let mdt_id = b_mdt["bot"]["id"].as_str().unwrap().to_string();
+
+    let timing_path = format!("/api/autotrade/bots/{mdt_id}/entry-comparison");
+    let before = fake_toss.calls.lock().len();
+    let (status, comparison) = c.req("GET", &timing_path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(comparison["wait_minutes"], 30);
+    assert_eq!(comparison["feed_configured"], false);
+    assert!(comparison["summary"]["delta_pp"].is_null());
+    assert_eq!(comparison["days"], json!([]));
+    assert_eq!(
+        fake_toss.calls.lock().len(),
+        before,
+        "GET must not request prices or submit an order"
+    );
+    let mut other = bots::get(&state, &uid, &mdt_id).unwrap();
+    other["id"] = json!("different-owner");
+    other["user_id"] = json!("someone-else");
+    bots::save(&state, &mut other);
+    let (status, _) = c
+        .req(
+            "GET",
+            "/api/autotrade/bots/different-owner/entry-comparison",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    bots::delete(&state, "different-owner");
 
     let (st, mdt_eval) = c
         .req("POST", &format!("/api/autotrade/bots/{mdt_id}/evaluate"), None)

@@ -74,6 +74,23 @@ fn approval_valid(
     }
 }
 
+// Bind web actions to the proposal the user reviewed. Legacy clients may still
+// omit the id for proposals without the short, rolling intraday window.
+pub(super) fn check_approval_id(bot: &Value, request: &Value) -> ApiResult<()> {
+    let sk = bots::state_key(bot["mode"].as_str().unwrap_or("semi"));
+    let pending = &bot["state"][sk]["pending_approval"];
+    if !request["approval_id"].is_null() || pending["intraday_step"].is_number() {
+        let id = request["approval_id"].as_str().filter(|id| !id.is_empty());
+        if id.is_none() || id != pending["id"].as_str() {
+            return Err(ApiError::conflict(
+                "approval_changed",
+                "승인 대기 주문이 바뀌었습니다. 새로고침 후 종목과 주문 조건을 다시 확인해 주세요.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn approval_deadline(staged: &[Value], step: Option<i64>, end: DateTime<Utc>) -> DateTime<Utc> {
     let Some(step) = step else {
         return end;
@@ -335,6 +352,12 @@ pub async fn stage_from_scheduler(
 
     let app_id = Uuid::new_v4().simple().to_string()[..12].to_string();
     let created_at = now.unwrap_or_else(Utc::now).to_rfc3339();
+    for item in &mut staged {
+        if bar_step.is_some() && item["side"] == "BUY" {
+            let expires = approval_deadline(std::slice::from_ref(item), bar_step, session_end);
+            item["signal_expires_at"] = json!(expires.to_rfc3339());
+        }
+    }
     let proposal = json!({
         "id": app_id,
         "date": today,
@@ -456,7 +479,9 @@ pub async fn approve_proposal(
                         return Err(ApiError::conflict("buy_blocked", reason));
                     }
                 }
-                let quote = if !item["price_trigger"].is_null() {
+                let needs_price =
+                    !item["price_trigger"].is_null() || (side == "BUY" && o_kind == "market");
+                let quote = if needs_price {
                     Some(
                         state
                             .market_toss
@@ -471,9 +496,21 @@ pub async fn approve_proposal(
                     ..s
                 });
                 let price = quote
-                    .filter(|q| active.is_some_and(|s| s.valid_quote(q)))
+                    .filter(|q| {
+                        active.is_some_and(|s| {
+                            if side == "BUY" {
+                                item["signal_bar_time"]
+                                    .as_i64()
+                                    .is_some_and(|t| s.confirms_entry(q, t, step))
+                            } else {
+                                s.valid_quote(q)
+                            }
+                        })
+                    })
                     .map(|q| q.price);
-                if !approval_valid(item, active, step, kind == "multi_daytrade", price) {
+                if (needs_price && price.is_none())
+                    || !approval_valid(item, active, step, kind == "multi_daytrade", price)
+                {
                     return Err(ApiError::conflict(
                         "invalid_signal",
                         "현재 시각이나 가격이 주문 조건을 벗어났습니다",
@@ -481,8 +518,8 @@ pub async fn approve_proposal(
                 }
                 sig_px = price.unwrap_or(sig_px);
             }
-            if o_kind == "limit" && level.is_some() {
-                let px = round_price(&m, level.unwrap(), if side == "BUY" { "down" } else { "up" });
+            if let ("limit", Some(limit)) = (o_kind, level) {
+                let px = round_price(&m, limit, if side == "BUY" { "down" } else { "up" });
                 let payload = json!({
                     "clientOrderId": order_cid,
                     "symbol": sym,
@@ -508,8 +545,7 @@ pub async fn approve_proposal(
                     "synced": 0.0,
                     "signal_price": px,
                 }));
-            } else if o_kind == "stop" && level.is_some() {
-                let lvl = level.unwrap();
+            } else if let ("stop", Some(lvl)) = (o_kind, level) {
                 let r = executor::send_conditional(state, bot, &side, qty, lvl, &today, &order_cid).await?;
                 bot["state"][&sk]["pending"].as_array_mut().unwrap().push(json!({
                     "kind": "conditional",
@@ -637,20 +673,43 @@ mod intraday_tests {
     use super::*;
 
     #[test]
+    fn rolling_intraday_proposals_require_the_reviewed_id() {
+        let mut bot = json!({"mode":"semi","state":{"live":{"pending_approval":{
+            "id":"new-proposal","intraday_step":300
+        }}}});
+        for request in [
+            json!({}),
+            json!({"approval_id":"old"}),
+            json!({"approval_id":42}),
+        ] {
+            assert_eq!(
+                check_approval_id(&bot, &request).unwrap_err().code,
+                "approval_changed"
+            );
+        }
+        assert!(check_approval_id(&bot, &json!({"approval_id":"new-proposal"})).is_ok());
+        bot["state"]["live"]["pending_approval"] = Value::Null;
+        assert!(check_approval_id(&bot, &json!({"approval_id":"new-proposal"})).is_err());
+    }
+
+    #[test]
     fn intraday_buy_expires_at_the_next_bar_or_before_flattening() {
         let end = DateTime::from_timestamp(20_000, 0).unwrap();
         let buy = json!({"side":"BUY","signal_bar_time":1000});
         let late = json!({"side":"BUY","signal_bar_time":19_000});
         let sell = json!({"side":"SELL"});
         assert_eq!(
-            approval_deadline(&[buy.clone()], Some(300), end).timestamp(),
+            approval_deadline(std::slice::from_ref(&buy), Some(300), end).timestamp(),
             1600
         );
         assert_eq!(
             approval_deadline(&[late], Some(300), end).timestamp(),
             19_400
         );
-        assert_eq!(approval_deadline(&[buy.clone()], None, end), end);
+        assert_eq!(
+            approval_deadline(std::slice::from_ref(&buy), None, end),
+            end
+        );
         assert_eq!(approval_deadline(&[buy, sell], Some(300), end), end);
     }
 
