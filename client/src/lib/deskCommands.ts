@@ -5,6 +5,7 @@ const shortcuts = [
   ...deskSections.map(s => ({ name: s.name, to: deskPath(s.id), keywords: s.keywords })),
   { name: '시세와 차트', to: '/', keywords: '호가 주가 차트' },
   { name: '퀀트 랩', to: '/quant', keywords: '종목 발굴 스크리너 백테스트 전략' },
+  { name: '실거래 현황', to: '/positions', keywords: '보유종목 보유 수익률 수익율 평가손익 현재가 포지션 실거래봇' },
   { name: '계좌', to: '/account', keywords: '보유 잔고 미체결' },
   { name: '자동매매', to: '/auto', keywords: '봇 모의' },
   { name: '설정', to: '/settings', keywords: '연결 증권사' },

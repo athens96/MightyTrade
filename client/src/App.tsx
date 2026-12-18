@@ -10,6 +10,7 @@ import OtpPage from './pages/OtpPage'
 const DashboardPage = lazy(() => import('./pages/DashboardPage'))
 const MarketDeskPage = lazy(() => import('./pages/MarketDeskPage'))
 const AccountPage = lazy(() => import('./pages/AccountPage'))
+const PositionsPage = lazy(() => import('./pages/PositionsPage'))
 const AdminPage = lazy(() => import('./pages/AdminPage'))
 const AutoTradePage = lazy(() => import('./pages/AutoTradePage'))
 const SettingsPage = lazy(() => import('./pages/SettingsPage'))
@@ -33,6 +34,7 @@ export default function App() {
             <Route path="/desk" element={page(<MarketDeskPage />)} />
             <Route path="/quant" element={page(<QuantPage />)} />
             <Route path="/account" element={page(<AccountPage />)} />
+            <Route path="/positions" element={page(<PositionsPage />)} />
             <Route path="/admin" element={page(<AdminPage />)} />
             <Route path="/orders" element={<Navigate to="/account" replace />} />
             <Route path="/auto" element={page(<AutoTradePage />)} />

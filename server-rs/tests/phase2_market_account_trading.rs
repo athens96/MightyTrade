@@ -57,9 +57,13 @@ impl TossHttpOverride for FakeToss {
                     "symbol": "005930",
                     "name": "삼성전자",
                     "quantity": "10",
+                    "currency": "KRW",
+                    "averagePurchasePrice": "68000",
+                    "lastPrice": "71570",
+                    "accountNo": "private",
                     "rate": "0.0525",
                     "rateAfterCost": "0.05"
-                }]
+                }, { "symbol": "000660", "currency": "KRW", "quantity": "0" }]
             }))),
             ("GET", "/api/v1/buying-power") => {
                 let cur = params
@@ -129,6 +133,9 @@ impl Client {
         };
         let resp = self.app.clone().oneshot(req).await.unwrap();
         let st = resp.status();
+        if uri == "/api/account/positions" && st.is_success() {
+            assert_eq!(resp.headers()[header::CACHE_CONTROL], "private, no-store");
+        }
         for hv in resp.headers().get_all(header::SET_COOKIE) {
             if let Ok(s) = hv.to_str() {
                 if let Some(first) = s.split(';').next() {
@@ -161,6 +168,9 @@ async fn market_account_and_trading_safety_rails() {
     let app = build_router(state.clone());
 
     let mut c = Client::new(app);
+    let (st, _) = c.req("GET", "/api/account/positions", None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert!(fake_toss.calls.lock().is_empty());
     let (st, _) = c.req("GET", "/api/trading/submissions", None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     // Admin logs in directly (auto-approved)
@@ -240,6 +250,20 @@ async fn market_account_and_trading_safety_rails() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(acc["buying_power"]["KRW"], 10000000.0);
     assert_eq!(acc["holdings"]["holdings"][0]["ratePct"], 5.25);
+
+    // A screen refresh must not read cash balances or submit any orders.
+    let before = fake_toss.calls.lock().len();
+    let (st, positions) = c.req("GET", "/api/account/positions", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(positions["broker"], "toss");
+    assert!(positions["as_of"].is_string());
+    assert!(positions.get("buying_power").is_none());
+    assert_eq!(positions["holdings"]["items"], json!([{
+        "symbol":"005930", "name":"삼성전자", "quantity":10.0, "currency":"KRW",
+        "averagePurchasePrice":68000.0, "lastPrice":71570.0
+    }]));
+    assert_eq!(&fake_toss.calls.lock()[before..],
+        &[("GET".to_string(), "/api/v1/holdings".to_string(), None)]);
 
     // 4. Manual order defaults to dry_run=true; live requires OTP unlock
     let order_body = json!({

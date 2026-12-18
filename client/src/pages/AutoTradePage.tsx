@@ -1493,6 +1493,7 @@ export default function AutoTradePage() {
     <div className="autotrade">
       <div className="account-head autotrade-head">
         <h2>자동매매</h2>
+        <Link className="positions-link" to="/positions" title="실제 계좌에서 보유한 주식의 가격, 수익률과 같은 종목을 보유한 봇을 확인합니다.">실거래 현황 →</Link>
         {status && (
           <span className="small muted">
             <i className={`dot ${status.scheduler.running && !status.halted ? 'on' : ''}`} /> 스케줄러 {status.scheduler.running ? '동작 중' : '정지'}

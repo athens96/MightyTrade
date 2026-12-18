@@ -406,6 +406,14 @@ async fn kiwoom_rest_account_market_trading_and_conditions_e2e() {
     assert_eq!(acc["holdings"]["items"][0]["symbol"], json!("005930"));
     assert_eq!(acc["holdings"]["items"][1]["symbol"], json!("AAPL"));
 
+    let before = fake_kw.calls.lock().len();
+    let (st, positions) = c.req("GET", "/api/account/positions", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(positions["broker"], "kiwoom");
+    assert_eq!(positions["kiwoom_mock"], true);
+    assert_eq!(positions["holdings"]["items"], json!([]));
+    assert_eq!(fake_kw.calls.lock().len(), before);
+
     let (st, cond) = c.req("GET", "/api/account/conditional-orders?status=OPEN", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(cond["items"].as_array().unwrap().len(), 0);
@@ -633,12 +641,30 @@ async fn kiwoom_rest_account_market_trading_and_conditions_e2e() {
     assert!(single_bot["state"]["live"]["pending"].as_array().unwrap().is_empty());
 
     // Verify all TR calls used mock mode as configured and hit official KR + US TR IDs
+    let before = {
+        let calls = fake_kw.calls.lock();
+        assert!(calls.iter().all(|(is_mock, _, _, _)| *is_mock));
+        for tr in [
+            "kt10000", "kt10003", "usa10098", "usa10099", "usa20100", "usa20101", "usa20151",
+            "usa06011", "usa06012", "ust21070", "ust21110", "ust21510", "ust20000", "ust20003",
+        ] {
+            assert!(calls.iter().any(|(_, _, id, _)| id == tr), "missing expected TR {tr}");
+        }
+        calls.len()
+    };
+
+    // The HTTP override also models switching to a real account. Only read its positions.
+    credentials::save_kiwoom(&state, &uid, "fixture-live", "fixture-secret", "1234", false, true);
+    let (st, live) = c.req("GET", "/api/account/positions", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(live["kiwoom_mock"], false);
+    assert_eq!(live["warnings"], json!([]));
+    let items = &live["holdings"]["items"];
+    assert_eq!(items[0]["lastPrice"], 72000.0);
+    assert_eq!(items[1]["currency"], "USD");
+    assert_eq!(items[1]["averagePurchasePrice"], 220.0);
+    assert_eq!(items[1]["lastPrice"], 230.5);
     let calls = fake_kw.calls.lock();
-    assert!(calls.iter().all(|(is_mock, _, _, _)| *is_mock));
-    for tr in [
-        "kt10000", "kt10003", "usa10098", "usa10099", "usa20100", "usa20101", "usa20151",
-        "usa06011", "usa06012", "ust21070", "ust21110", "ust21510", "ust20000", "ust20003",
-    ] {
-        assert!(calls.iter().any(|(_, _, id, _)| id == tr), "missing expected TR {tr}");
-    }
+    let reads: Vec<_> = calls[before..].iter().map(|r| (r.0, r.2.as_str())).collect();
+    assert_eq!(reads, [(false, "kt00018"), (false, "ust21070")]);
 }

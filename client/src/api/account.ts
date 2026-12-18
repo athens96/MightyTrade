@@ -1,6 +1,6 @@
 import { api } from './client'
 import type { Market } from './types'
-import { accountSummary, orderRows } from '../lib/accountSummary'
+import { accountSummary, orderRows, positionsSnapshot } from '../lib/accountSummary'
 
 type N = number | null
 export type KrwUsd = { krw: N; usd: N }
@@ -86,6 +86,7 @@ export interface OcoResponse {
 }
 
 export const accountApi = {
+  positions: (signal: AbortSignal) => api<unknown>('/account/positions', { cache: 'no-store', signal }).then(positionsSnapshot),
   summary: (signal?: AbortSignal) => api<unknown>('/account/summary', { cache: 'no-store', signal }).then(accountSummary),
   conditionalOrders: (status: 'OPEN' | 'CLOSED', signal?: AbortSignal) => api<{ items: ConditionalOrder[] }>(`/account/conditional-orders?status=${status}`, { cache: 'no-store', signal }).then(r => ({ items: orderRows(r, 'conditionalOrderId') })),
   oco: (req: OcoRequest) => api<OcoResponse>('/account/conditional-orders/oco', { method: 'POST', json: req }),

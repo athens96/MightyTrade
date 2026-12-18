@@ -57,6 +57,25 @@ export function accountSummary(raw: unknown): AccountSummary {
   }
 }
 
+export function positionsSnapshot(raw: unknown) {
+  const data = obj(raw)
+  const broker = data.broker
+  if ((broker !== 'toss' && broker !== 'kiwoom') ||
+      (broker === 'kiwoom' && typeof data.kiwoom_mock !== 'boolean') ||
+      (broker === 'toss' && data.kiwoom_mock === true)) {
+    throw new Error('실거래 계좌인지 확인할 수 없습니다. 증권사 연결을 확인해 주세요.')
+  }
+  if (typeof data.as_of !== 'string' || !Number.isFinite(Date.parse(data.as_of))) {
+    throw new Error('보유 종목을 조회한 시각을 확인할 수 없습니다.')
+  }
+  const mock = data.kiwoom_mock === true
+  const warnings = Array.isArray(data.warnings) ? data.warnings.filter((w): w is string => typeof w === 'string') : []
+  const items = mock ? [] : accountSummary(raw).holdings.items
+  return { broker, mock, asOf: data.as_of, items, warnings }
+}
+
+export type PositionsSnapshot = ReturnType<typeof positionsSnapshot>
+
 export type OcoHolding = Holding & { lastPrice: number; currency: 'KRW' | 'USD' }
 
 export function canSetOco(summary: AccountSummary | null, row: Holding): row is OcoHolding {

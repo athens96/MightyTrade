@@ -39,15 +39,19 @@ pub fn account_client(state: &AppState, user_id: &str) -> ApiResult<(BrokerClien
     Ok((BrokerClient::Toss(client), seq))
 }
 
-pub async fn summary(state: &AppState, user_id: &str) -> ApiResult<Value> {
-    let (client, seq) = account_client(state, user_id)?;
-    let holdings = normalize(
+pub(super) async fn read_holdings(client: &BrokerClient, seq: i64) -> ApiResult<Value> {
+    Ok(normalize(
         client
             .request("GET", "/api/v1/holdings", None, None, Some(seq))
             .await?
             .unwrap_or_else(|| json!({})),
         "",
-    );
+    ))
+}
+
+pub async fn summary(state: &AppState, user_id: &str) -> ApiResult<Value> {
+    let (client, seq) = account_client(state, user_id)?;
+    let holdings = read_holdings(&client, seq).await?;
     let mut bp = serde_json::Map::new();
     for cur in ["KRW", "USD"] {
         let mut params = HashMap::new();

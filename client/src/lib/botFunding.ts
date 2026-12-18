@@ -281,6 +281,22 @@ function botTrackedEntries(
   return [...out.values()]
 }
 
+/** Holdings only. Watch lists and open orders must never count as a position. */
+export function realBotHoldings(bots: readonly Bot[]) {
+  const byStock = new Map<string, { id: string; name: string; quantity: number; enabled: boolean }[]>()
+  for (const bot of bots) {
+    if (!isRealMode(bot.mode)) continue
+    for (const entry of botTrackedEntries(bot, undefined, { activeOnly: true })) {
+      if (!Number.isFinite(entry.qty) || entry.qty <= 0) continue
+      const key = bot.market + ':' + entry.symbol
+      const held = byStock.get(key) ?? []
+      held.push({ id: bot.id, name: bot.name, quantity: entry.qty, enabled: bot.enabled })
+      byStock.set(key, held)
+    }
+  }
+  return byStock
+}
+
 export function collectMarketBotSymbols(
   bots: readonly Bot[],
   market: Market,

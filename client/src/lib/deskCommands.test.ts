@@ -14,7 +14,9 @@ describe('마켓 데스크 통합 검색', () => {
       ['종목비교','종목 비교'],['공시 재무','공시·재무'],['금리경제','금리·경제'],['호가','시세와 차트']]) {
       expect(commandPages(q)[0]?.name).toBe(name)
     }
-    expect(commandPages('')).toHaveLength(12)
+    expect(commandPages('실거래 현황')[0]).toMatchObject({ to: '/positions' })
+    expect(commandPages('수익률').some(p => p.to === '/positions')).toBe(true)
+    expect(commandPages('')).toHaveLength(13)
   })
   it('확인된 종목명, 코드, 시장 접두어로 검색할 시장과 이동할 화면을 분리한다', () => {
     expect(parseCommand('  aapl   공시 ', 'KR', watch)).toEqual({ market:'US', term:'aapl', view:'disclosures' })

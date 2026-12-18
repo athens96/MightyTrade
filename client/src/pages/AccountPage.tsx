@@ -112,6 +112,7 @@ function AccountView() {
     <div className="account">
       <div className="account-head">
         <h2>계좌</h2>
+        <Link className="positions-link" to="/positions" title="현재 보유한 주식의 가격과 수익률만 모아 봅니다.">실거래 현황 →</Link>
         {summary?.broker && (
           <span className={`status-badge ${isKiwoom && summary.kiwoom_mock ? 'in_review' : 'approved'}`}>
             {isKiwoom ? (summary.kiwoom_mock ? '키움 모의' : summary.kiwoom_mock === false ? '키움 실전' : '키움 · 계좌 구분 확인 필요') : '🏦 토스증권'}

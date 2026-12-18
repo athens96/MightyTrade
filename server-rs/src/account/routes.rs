@@ -1,4 +1,6 @@
 use axum::extract::{Path, Query, State};
+use axum::http::header;
+use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -19,9 +21,19 @@ use crate::trading::{
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/summary", get(summary))
+        .route("/positions", get(positions))
         .route("/conditional-orders", get(list_conditional))
         .route("/conditional-orders/oco", post(create_oco))
         .route("/conditional-orders/{order_id}", delete(cancel_conditional))
+}
+
+async fn positions(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> ApiResult<impl IntoResponse> {
+    let uid = user["id"].as_str().unwrap_or("");
+    let snapshot = super::positions::snapshot(&state, uid).await?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(snapshot)))
 }
 
 #[derive(Deserialize)]

@@ -39,6 +39,21 @@ const KIWOOM_MAX_ATTEMPTS: usize = 4;
 const KIWOOM_MAX_RETRY_AFTER_SECS: f64 = 5.0;
 const TOKEN_MARGIN_SECS: f64 = 300.0;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoldingsPurpose {
+    Display,
+    SellCheck,
+}
+
+impl HoldingsPurpose {
+    fn quantity(self, raw: Option<&Value>) -> Option<f64> {
+        match self {
+            Self::Display => parse_kiwoom_signed(raw).filter(|n| *n >= 0.0),
+            Self::SellCheck => parse_kiwoom_abs(raw),
+        }
+    }
+}
+
 fn parse_rps_env(var: &str, default: usize) -> usize {
     std::env::var(var)
         .ok()
@@ -1298,7 +1313,7 @@ impl KiwoomClient {
         }
 
         if method == "GET" && path == "/api/v1/holdings" {
-            return Ok(Some(self.fetch_holdings().await?));
+            return Ok(Some(self.fetch_holdings(HoldingsPurpose::Display).await?));
         }
 
         if method == "GET" && path == "/api/v1/buying-power" {
@@ -2068,38 +2083,81 @@ impl KiwoomClient {
         Ok(json!({ "records": records }))
     }
 
-    async fn fetch_holdings(&self) -> ApiResult<Value> {
-        let (v, _, _) = self
-            .tr_post(
-                "/api/dostk/acnt",
-                "kt00018",
-                &json!({ "qry_tp": "1", "dmst_stex_tp": "KRX" }),
-                "N",
-                "",
-            )
-            .await?;
+    // Account totals belong to the first page. Only concatenate position rows.
+    async fn holding_pages(
+        &self,
+        path: &str,
+        api_id: &str,
+        body: Value,
+        keys: &[&str],
+        page_limit: usize,
+    ) -> ApiResult<(Value, Vec<Value>, bool)> {
+        let (first, mut more, mut key) = self.tr_post(path, api_id, &body, "N", "").await?;
+        let has_rows = |v: &Value| keys.iter().any(|k| v[*k].is_array());
+        if !has_rows(&first) {
+            return Ok((first, vec![], false));
+        }
+        let mut rows = first_arr(&first, keys).to_vec();
+        let mut seen = HashSet::new();
+        while more == "Y" {
+            if seen.len() + 1 >= page_limit || key.trim().is_empty() || !seen.insert(key.clone()) {
+                return Ok((first, rows, false));
+            }
+            let Ok((page, next, cursor)) = self.tr_post(path, api_id, &body, "Y", &key).await else {
+                return Ok((first, rows, false));
+            };
+            if !has_rows(&page) || (next == "Y" && seen.contains(&cursor)) {
+                return Ok((first, rows, false));
+            }
+            rows.extend_from_slice(first_arr(&page, keys));
+            more = next;
+            key = cursor;
+        }
+        Ok((first, rows, true))
+    }
 
-        let raw_items = first_arr(
-            &v,
-            &["acnt_evlu_remn_indv_tot", "acnt_evlu_remn_indict", "stk_acnt_evlt_prst", "output"],
-        );
+    async fn fetch_holdings(&self, purpose: HoldingsPurpose) -> ApiResult<Value> {
+        let mut domestic = vec![
+            "acnt_evlu_remn_indv_tot", "acnt_evlu_remn_indict", "stk_acnt_evlt_prst", "output",
+        ];
+        // An extra source of *owned* shares must not expand the fallback for sellable shares.
+        let page_limit = match purpose {
+            HoldingsPurpose::Display => {
+                domestic.insert(0, "acnt_evlt_remn_indv_tot");
+                10
+            }
+            HoldingsPurpose::SellCheck => 1,
+        };
+        let (v, raw_items, kr_complete) = self.holding_pages(
+            "/api/dostk/acnt", "kt00018",
+            json!({ "qry_tp": "1", "dmst_stex_tp": "KRX" }),
+            &domestic,
+            page_limit,
+        ).await?;
+        let mut incomplete = std::collections::BTreeSet::new();
+        if !kr_complete {
+            incomplete.insert("KR");
+        }
 
         let mut items = Vec::new();
         let mut krw_mv = 0.0;
         let mut krw_pl = 0.0;
         let mut krw_cost = 0.0;
 
-        for r in raw_items {
-            let qty = parse_kiwoom_abs(r.get("rmnd_qty").or_else(|| r.get("hldg_qty"))).unwrap_or(0.0);
+        for r in &raw_items {
+            let Some(qty) = purpose.quantity(r.get("rmnd_qty").or_else(|| r.get("hldg_qty"))) else {
+                incomplete.insert("KR");
+                continue;
+            };
             if qty <= 0.0 {
                 continue;
             }
             let sym = first_str(r, &["stk_cd"]).map(strip_kr_prefix).unwrap_or_default();
             let name = first_str(r, &["stk_nm"]).unwrap_or(&sym).to_string();
             let avg_px = parse_kiwoom_abs(r.get("pur_pric").or_else(|| r.get("pchs_avg_uv"))).unwrap_or(0.0);
-            let cur_px = parse_kiwoom_abs(r.get("cur_prc")).unwrap_or(avg_px);
+            let cur_px = parse_kiwoom_abs(r.get("cur_prc")).filter(|v| *v > 0.0);
             let mv = parse_kiwoom_abs(r.get("evlt_amt").or_else(|| r.get("evlu_amt")))
-                .unwrap_or(qty * cur_px);
+                .unwrap_or(qty * cur_px.unwrap_or(avg_px));
             let pl = parse_kiwoom_signed(r.get("evltv_prft").or_else(|| r.get("evlu_pfls_amt")))
                 .unwrap_or(mv - qty * avg_px);
             let rate = parse_kiwoom_signed(r.get("prft_rt").or_else(|| r.get("earn_rt")))
@@ -2133,25 +2191,24 @@ impl KiwoomClient {
         // Official Kiwoom US holdings (`ust21070`, graceful skip if US account not activated)
         let mut usd_mv: Option<f64> = None;
         let mut usd_pl: Option<f64> = None;
-        if let Ok((usv, _, _)) = self
-            .tr_post(
-                "/api/us/acnt",
-                "ust21070",
-                &json!({ "stex_tp": "", "stk_cd": "" }),
-                "N",
-                "",
-            )
-            .await
-        {
-            let us_rows = first_arr(&usv, &["result_list", "result_lsit", "output", "list"]);
-            for r in us_rows {
-                let qty = parse_kiwoom_abs(
+        if let Ok((usv, us_rows, us_complete)) = self.holding_pages(
+            "/api/us/acnt", "ust21070",
+            json!({ "stex_tp": "", "stk_cd": "" }),
+            &["result_list", "result_lsit", "output", "list"], page_limit,
+        ).await {
+            if !us_complete {
+                incomplete.insert("US");
+            }
+            for r in &us_rows {
+                let Some(qty) = purpose.quantity(
                     r.get("poss_qty")
                         .or_else(|| r.get("qty"))
                         .or_else(|| r.get("rmnd_qty"))
                         .or_else(|| r.get("hldg_qty")),
-                )
-                .unwrap_or(0.0);
+                ) else {
+                    incomplete.insert("US");
+                    continue;
+                };
                 if qty <= 0.0 {
                     continue;
                 }
@@ -2163,9 +2220,9 @@ impl KiwoomClient {
                         .or_else(|| r.get("pchs_avg_uv")),
                 )
                 .unwrap_or(0.0);
-                let cur_px = parse_kiwoom_abs(r.get("now_pric").or_else(|| r.get("cur_prc"))).unwrap_or(avg_px);
+                let cur_px = parse_kiwoom_abs(r.get("now_pric").or_else(|| r.get("cur_prc"))).filter(|v| *v > 0.0);
                 let mv = parse_kiwoom_abs(r.get("evlt_amt").or_else(|| r.get("evlu_amt")))
-                    .unwrap_or(qty * cur_px);
+                    .unwrap_or(qty * cur_px.unwrap_or(avg_px));
                 let pl = parse_kiwoom_signed(
                     r.get("pl_amt")
                         .or_else(|| r.get("evltv_prft"))
@@ -2201,6 +2258,8 @@ impl KiwoomClient {
             if usd_pl.is_none() {
                 usd_pl = parse_kiwoom_signed(usv.get("tot_pl_amt"));
             }
+        } else {
+            incomplete.insert("US");
         }
 
         let tot_mv = parse_kiwoom_abs(v.get("tot_evlt_amt").or_else(|| v.get("evlu_amt"))).unwrap_or(krw_mv);
@@ -2225,6 +2284,7 @@ impl KiwoomClient {
                 "rate": 0.0,
             },
             "items": items,
+            "incomplete_markets": incomplete,
         }))
     }
 
@@ -2295,7 +2355,8 @@ impl KiwoomClient {
                 Err(_) => {}
             }
         }
-        let holdings = self.fetch_holdings().await?;
+        // Keep the order preflight fallback at its original single page per market.
+        let holdings = self.fetch_holdings(HoldingsPurpose::SellCheck).await?;
         let qty = holdings
             .get("items")
             .and_then(|v| v.as_array())
@@ -3195,6 +3256,44 @@ mod tests {
         assert_eq!(find_order(&partial, "one").unwrap_err().code, "order_lookup_incomplete");
         let both = json!({"orders":[{"orderId":"one","currency":"KRW"},{"orderId":"one","currency":"USD"}]});
         assert_eq!(find_order(&both, "one").unwrap_err().code, "ambiguous_order");
+    }
+
+    struct PagedHoldings;
+
+    #[async_trait]
+    impl KiwoomHttpOverride for PagedHoldings {
+        async fn tr_post(&self, _: bool, _: &str, api_id: &str, _: &Value, cont: &str, key: &str) -> ApiResult<Value> {
+            match (api_id, cont, key) {
+                ("kt00018", "N", "") => Ok(json!({
+                    "cont_yn":"Y", "next_key":"more",
+                    "acnt_evlt_remn_indv_tot":[{"stk_cd":"A005930","rmnd_qty":"5","pur_pric":"72000"}],
+                })),
+                ("kt00018", "Y", "more") => Ok(json!({
+                    "acnt_evlu_remn_indv_tot":[
+                        {"stk_cd":"A000660","rmnd_qty":"2","cur_prc":"-145000"},
+                        {"stk_cd":"A012345","rmnd_qty":"-5","cur_prc":"11000"},
+                    ],
+                })),
+                ("ust21070", "N", "") => Err(ApiError::bad_gateway("unavailable", "outside test market")),
+                _ => panic!("unexpected holdings request"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn holdings_missing_prices_are_not_entry_prices_and_partial_markets_are_visible() {
+        let (_dir, store, crypto) = test_store_and_crypto();
+        let client = KiwoomClient::new(
+            "fake".into(), "fake".into(), "1234".into(), false, store, crypto,
+            Client::new(), Some(Arc::new(PagedHoldings)),
+        ).unwrap();
+        let report = client.fetch_holdings(HoldingsPurpose::Display).await.unwrap();
+        assert_eq!(report["items"].as_array().unwrap().len(), 2);
+        assert!(report["items"][0]["lastPrice"].is_null());
+        assert_eq!(report["items"][1]["lastPrice"], 145000.0);
+        assert_eq!(report["incomplete_markets"], json!(["KR", "US"]));
+        let sellable = client.fetch_sellable_quantity("005930").await.unwrap();
+        assert_eq!(sellable["sellableQuantity"], 0.0);
     }
 
     struct RateLimitedOverride {
